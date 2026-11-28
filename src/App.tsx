@@ -1,0 +1,764 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  Bell,
+  CalendarDays,
+  FileLock2,
+  Lock,
+  Pill,
+  Settings,
+  X,
+} from 'lucide-react';
+import {
+  AppVaultData,
+  DailyLog,
+  EncryptedVaultEnvelope,
+  MedicationReminder,
+  SavedRegimenItem,
+  ThemePreference,
+} from './types/health';
+import {
+  DEFAULT_THEME_PREFERENCE,
+  applyThemeToDocument,
+  getSwatchById,
+} from './data/themes';
+import { storageService } from './services/storageService';
+import {
+  decryptVault,
+  deriveKeyFromPin,
+  encryptVault,
+  generateSalt,
+} from './services/cryptoService';
+import {
+  DEFAULT_DISCREET_NOTIFICATION_TEXT,
+  notificationService,
+} from './services/notificationService';
+import {
+  BulkLogCycleDaysOptions,
+  analyzeClinicalInsights,
+  buildBulkUpdatedLogs,
+  calculateDailyBleedMl,
+  createEmptyDailyLog,
+  formatLocalDateISO,
+  hasAnyLoggedData,
+} from './services/clinicalAnalytics';
+import { PinLockScreen } from './components/PinLockScreen';
+import { DailyLogView } from './components/DailyLogView';
+import { InsightsView } from './components/InsightsView';
+import { MedicationsTab } from './components/tabs/MedicationsTab';
+import { ExportView } from './components/ExportView';
+import { SettingsView } from './components/SettingsView';
+import { AppIcon, installAppFavicons } from './components/AppIcon';
+
+type BottomTab = 'log' | 'insights' | 'meds' | 'export' | 'settings';
+
+const AUTO_LOCK_MS = 2 * 60 * 1000; // 2 minutes
+const MAX_REMINDERS = 12;
+
+export function deduplicateReminders(
+  list: MedicationReminder[]
+): MedicationReminder[] {
+  const seen = new Set<string>();
+  const cleaned: MedicationReminder[] = [];
+  for (const r of list) {
+    const time = (r.time || '').trim();
+    const label = (r.label || 'Daily Dose').trim();
+    if (!time) continue;
+    const key = `${time}::${label.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push({ ...r, time, label });
+    if (cleaned.length >= MAX_REMINDERS) break;
+  }
+  return cleaned;
+}
+
+function createInitialVault(): AppVaultData {
+  return {
+    version: 1,
+    aliasIdentifier: '',
+    logs: {},
+    reminders: [],
+    savedRegimen: [],
+    discreetNotificationText: DEFAULT_DISCREET_NOTIFICATION_TEXT,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export default function App() {
+  const [isBooting, setIsBooting] = useState(true);
+  const [hasVault, setHasVault] = useState(false);
+  const [isLocked, setIsLocked] = useState(true);
+  const [lockReason, setLockReason] = useState<string | null>(null);
+
+  const [themePref, setThemePref] = useState<ThemePreference>(DEFAULT_THEME_PREFERENCE);
+  const [vaultData, setVaultData] = useState<AppVaultData | null>(null);
+  const [activeTab, setActiveTab] = useState<BottomTab>('log');
+  const [selectedDate, setSelectedDate] = useState<string>(() =>
+    formatLocalDateISO(new Date())
+  );
+  const [activeReminderBanner, setActiveReminderBanner] = useState<string | null>(null);
+
+  // Decrypted key & salt held strictly in memory; wiped immediately on lock
+  const cryptoKeyRef = useRef<CryptoKey | null>(null);
+  const saltRef = useRef<Uint8Array | null>(null);
+  const lastFiredMinuteRef = useRef<string>('');
+  const inactivityTimerRef = useRef<number | null>(null);
+
+  // Boot: load non-sensitive theme preference + check vault existence + install icons
+  useEffect(() => {
+    installAppFavicons();
+    let mounted = true;
+    (async () => {
+      const [pref, vaultExists] = await Promise.all([
+        storageService.loadThemePreference(),
+        storageService.hasEncryptedVault(),
+      ]);
+      if (!mounted) return;
+      setThemePref(pref);
+      applyThemeToDocument(pref);
+      setHasVault(vaultExists);
+      setIsBooting(false);
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const lockApp = useCallback((reason?: string) => {
+    cryptoKeyRef.current = null;
+    saltRef.current = null;
+    setVaultData(null);
+    setIsLocked(true);
+    setActiveReminderBanner(null);
+    if (reason) setLockReason(reason);
+  }, []);
+
+  // Auto-lock after 2 minutes of inactivity & on background transition
+  useEffect(() => {
+    if (isLocked) return;
+
+    const resetInactivityTimer = () => {
+      if (inactivityTimerRef.current !== null) {
+        window.clearTimeout(inactivityTimerRef.current);
+      }
+      inactivityTimerRef.current = window.setTimeout(() => {
+        lockApp('Locked automatically after 2 minutes of inactivity.');
+      }, AUTO_LOCK_MS);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        lockApp('Locked automatically when moved to background.');
+      }
+    };
+
+    const handlePageHide = () => {
+      lockApp('Locked automatically.');
+    };
+
+    resetInactivityTimer();
+    const events: (keyof WindowEventMap)[] = [
+      'pointerdown',
+      'keydown',
+      'touchstart',
+      'scroll',
+    ];
+    for (const ev of events) {
+      window.addEventListener(ev, resetInactivityTimer, { passive: true });
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+
+    // Native Capacitor App background listener (only when running inside native shell)
+    let capHandle: { remove?: () => Promise<void> | void } | null = null;
+    let isCleanedUp = false;
+    const cap = (window as unknown as {
+      Capacitor?: {
+        isNativePlatform?: () => boolean;
+        Plugins?: {
+          App?: {
+            addListener?: (
+              event: string,
+              cb: (state: { isActive: boolean }) => void
+            ) => Promise<{ remove: () => Promise<void> | void }> | { remove: () => Promise<void> | void };
+          };
+        };
+      };
+    }).Capacitor;
+
+    const isNative =
+      typeof cap?.isNativePlatform === 'function' ? cap.isNativePlatform() : false;
+    if (isNative && cap?.Plugins?.App?.addListener) {
+      try {
+        const res = cap.Plugins.App.addListener('appStateChange', (state) => {
+          if (!state.isActive) {
+            lockApp('Locked automatically when moved to background.');
+          }
+        });
+        Promise.resolve(res)
+          .then((handle) => {
+            if (isCleanedUp) {
+              void handle?.remove?.();
+            } else {
+              capHandle = handle ?? null;
+            }
+          })
+          .catch(() => {
+            // Ignore listener errors in restricted WebViews
+          });
+      } catch {
+        // Ignore if plugin unavailable
+      }
+    }
+
+    return () => {
+      isCleanedUp = true;
+      if (inactivityTimerRef.current !== null) {
+        window.clearTimeout(inactivityTimerRef.current);
+      }
+      for (const ev of events) {
+        window.removeEventListener(ev, resetInactivityTimer);
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      if (capHandle?.remove) {
+        void capHandle.remove();
+      }
+    };
+  }, [isLocked, lockApp]);
+
+  // Persist encrypted vault whenever vaultData changes
+  const persistVault = useCallback(async (nextData: AppVaultData) => {
+    const key = cryptoKeyRef.current;
+    const salt = saltRef.current;
+    if (!key || !salt) return;
+    const envelope = await encryptVault(nextData, key, salt);
+    await storageService.saveEncryptedVault(envelope);
+  }, []);
+
+  const updateVault = useCallback(
+    (updater: (prev: AppVaultData) => AppVaultData) => {
+      setVaultData((prev) => {
+        if (!prev) return prev;
+        const next = updater(prev);
+        void persistVault(next);
+        return next;
+      });
+    },
+    [persistVault]
+  );
+
+  // Sync Capacitor local notifications when reminders or discreet text change
+  useEffect(() => {
+    if (!vaultData) return;
+    void notificationService.syncScheduledReminders(
+      vaultData.reminders,
+      vaultData.discreetNotificationText
+    );
+  }, [vaultData?.reminders, vaultData?.discreetNotificationText]);
+
+  // In-app discreet reminder check every 15 seconds
+  useEffect(() => {
+    if (isLocked || !vaultData) return;
+    const checkReminders = () => {
+      const now = new Date();
+      const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(
+        now.getMinutes()
+      ).padStart(2, '0')}`;
+      const minuteStamp = `${formatLocalDateISO(now)}-${hhmm}`;
+      if (lastFiredMinuteRef.current === minuteStamp) return;
+
+      const due = vaultData.reminders.some((r) => r.enabled && r.time === hhmm);
+      if (due) {
+        lastFiredMinuteRef.current = minuteStamp;
+        const text =
+          vaultData.discreetNotificationText.trim() ||
+          DEFAULT_DISCREET_NOTIFICATION_TEXT;
+        setActiveReminderBanner(text);
+        notificationService.triggerDiscreetBrowserAlert(text);
+      }
+    };
+    checkReminders();
+    const id = window.setInterval(checkReminders, 15000);
+    return () => window.clearInterval(id);
+  }, [isLocked, vaultData]);
+
+  // PIN handlers
+  const handleCreatePin = async (pin: string) => {
+    const salt = generateSalt();
+    const key = await deriveKeyFromPin(pin, salt);
+    const initial = createInitialVault();
+    const envelope = await encryptVault(initial, key, salt);
+    await storageService.saveEncryptedVault(envelope);
+
+    cryptoKeyRef.current = key;
+    saltRef.current = salt;
+    setVaultData(initial);
+    setHasVault(true);
+    setIsLocked(false);
+    setLockReason(null);
+  };
+
+  const handleUnlockPin = async (pin: string): Promise<boolean> => {
+    const envelope = await storageService.loadEncryptedVault();
+    if (!envelope) return false;
+    try {
+      const { data, key, salt } = await decryptVault(envelope, pin);
+      const rawReminders = Array.isArray(data.reminders) ? data.reminders : [];
+      const dedupedReminders = deduplicateReminders(rawReminders);
+      const cleanedData: AppVaultData =
+        dedupedReminders.length !== rawReminders.length
+          ? {
+              ...data,
+              reminders: dedupedReminders,
+              updatedAt: new Date().toISOString(),
+            }
+          : data;
+
+      if (cleanedData !== data) {
+        const cleanedEnvelope = await encryptVault(cleanedData, key, salt);
+        await storageService.saveEncryptedVault(cleanedEnvelope);
+      }
+
+      cryptoKeyRef.current = key;
+      saltRef.current = salt;
+      setVaultData(cleanedData);
+      setIsLocked(false);
+      setLockReason(null);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleResetVault = async () => {
+    await storageService.clearEncryptedVault();
+    cryptoKeyRef.current = null;
+    saltRef.current = null;
+    setVaultData(null);
+    setHasVault(false);
+    setIsLocked(true);
+    setLockReason(null);
+  };
+
+  const handleChangePin = async (
+    currentPin: string,
+    newPin: string
+  ): Promise<boolean> => {
+    const envelope = await storageService.loadEncryptedVault();
+    if (!envelope) return false;
+    try {
+      const { data } = await decryptVault(envelope, currentPin);
+      const newSalt = generateSalt();
+      const newKey = await deriveKeyFromPin(newPin, newSalt);
+      const newEnvelope = await encryptVault(data, newKey, newSalt);
+      await storageService.saveEncryptedVault(newEnvelope);
+      cryptoKeyRef.current = newKey;
+      saltRef.current = newSalt;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleGetEncryptedEnvelope =
+    useCallback(async (): Promise<EncryptedVaultEnvelope | null> => {
+      if (vaultData && cryptoKeyRef.current && saltRef.current) {
+        const envelope = await encryptVault(
+          vaultData,
+          cryptoKeyRef.current,
+          saltRef.current
+        );
+        await storageService.saveEncryptedVault(envelope);
+        return envelope;
+      }
+      return storageService.loadEncryptedVault();
+    }, [vaultData]);
+
+  const handleRestoreVault = useCallback(
+    async (
+      envelope: EncryptedVaultEnvelope,
+      decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array }
+    ): Promise<void> => {
+      await storageService.saveEncryptedVault(envelope);
+      const rawReminders = Array.isArray(decrypted.data.reminders)
+        ? decrypted.data.reminders
+        : [];
+      const cleanedData: AppVaultData = {
+        ...decrypted.data,
+        reminders: deduplicateReminders(rawReminders),
+      };
+      cryptoKeyRef.current = decrypted.key;
+      saltRef.current = decrypted.salt;
+      setVaultData(cleanedData);
+      setHasVault(true);
+    },
+    []
+  );
+
+  const handleBulkLogCycleDays = useCallback(
+    async (
+      options: Omit<BulkLogCycleDaysOptions, 'savedRegimen'>
+    ): Promise<number> => {
+      if (!vaultData || !cryptoKeyRef.current || !saltRef.current) {
+        return 0;
+      }
+      const { nextLogs, updatedCount } = buildBulkUpdatedLogs(vaultData.logs, {
+        ...options,
+        savedRegimen: vaultData.savedRegimen ?? [],
+      });
+      if (updatedCount === 0) return 0;
+
+      const nextVault: AppVaultData = {
+        ...vaultData,
+        logs: nextLogs,
+        updatedAt: new Date().toISOString(),
+      };
+      const envelope = await encryptVault(
+        nextVault,
+        cryptoKeyRef.current,
+        saltRef.current
+      );
+      await storageService.saveEncryptedVault(envelope);
+      setVaultData(nextVault);
+      return updatedCount;
+    },
+    [vaultData]
+  );
+
+  const handleChangeTheme = (nextPref: ThemePreference) => {
+    setThemePref(nextPref);
+    applyThemeToDocument(nextPref);
+    void storageService.saveThemePreference(nextPref);
+  };
+
+  const currentLog: DailyLog = useMemo(() => {
+    if (!vaultData) return createEmptyDailyLog(selectedDate);
+    return vaultData.logs[selectedDate] ?? createEmptyDailyLog(selectedDate);
+  }, [vaultData, selectedDate]);
+
+  const loggedDateSet = useMemo(() => {
+    const set = new Set<string>();
+    if (!vaultData) return set;
+    for (const [date, log] of Object.entries(vaultData.logs)) {
+      if (hasAnyLoggedData(log)) set.add(date);
+    }
+    return set;
+  }, [vaultData]);
+
+  const bleedingDateSet = useMemo(() => {
+    const set = new Set<string>();
+    if (!vaultData) return set;
+    for (const [date, log] of Object.entries(vaultData.logs)) {
+      const bleedMl = calculateDailyBleedMl(log.bleeding);
+      if (
+        bleedMl > 0 ||
+        log.bleeding.largeClots ||
+        log.bleeding.intermenstrual ||
+        log.bleeding.postcoital
+      ) {
+        set.add(date);
+      }
+    }
+    return set;
+  }, [vaultData]);
+
+  const clinicalReport = useMemo(() => {
+    return analyzeClinicalInsights(vaultData?.logs ?? {});
+  }, [vaultData?.logs]);
+
+  const activeSwatch = useMemo(
+    () => getSwatchById(themePref.colorId),
+    [themePref.colorId]
+  );
+
+  if (isBooting) {
+    return (
+      <div className="min-h-dvh bg-[var(--bg-canvas)] flex items-center justify-center">
+        <p className="text-sm text-[var(--text-muted)]">Loading Interval Log...</p>
+      </div>
+    );
+  }
+
+  if (isLocked || !vaultData) {
+    return (
+      <PinLockScreen
+        mode={hasVault ? 'unlock' : 'create'}
+        onCreatePin={handleCreatePin}
+        onUnlockPin={handleUnlockPin}
+        onResetVault={handleResetVault}
+        lockReason={lockReason}
+      />
+    );
+  }
+
+  const NAV_ITEMS: {
+    id: BottomTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: 'log', label: 'Log', icon: CalendarDays },
+    { id: 'meds', label: 'Meds', icon: Pill },
+    { id: 'insights', label: 'Insights', icon: BarChart3 },
+    { id: 'export', label: 'Export', icon: FileLock2 },
+    { id: 'settings', label: 'Settings', icon: Settings },
+  ];
+
+  return (
+    <div className="min-h-dvh flex flex-col bg-[var(--bg-app)] text-[var(--text-primary)]">
+      {/* Compact Discreet Sticky Top Header with Tinted Wash & Colored Border */}
+      <header
+        className="sticky top-0 z-30 pt-safe backdrop-blur-md border-b"
+        style={{
+          backgroundColor: 'var(--chrome-bg)',
+          borderColor: 'var(--accent-border)',
+        }}
+      >
+        <div className="max-w-lg mx-auto w-full h-14 px-4 flex items-center justify-between gap-4">
+          <div className="min-w-0 flex items-center gap-2.5">
+            <div
+              className="rounded-lg overflow-hidden shrink-0"
+              style={{ border: '1px solid var(--accent-border)' }}
+            >
+              <AppIcon size={30} />
+            </div>
+            <div className="min-w-0 flex items-baseline gap-2">
+              <span className="text-base font-bold tracking-tight whitespace-nowrap">
+                Interval Log
+              </span>
+              <span className="hidden sm:inline text-xs text-[var(--text-muted)] truncate">
+                Personal Pattern &amp; Interval Tracker
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => lockApp('Session locked.')}
+            aria-label="Lock Now"
+            title="Lock Now"
+            className="min-h-[44px] min-w-[44px] px-3 rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold hover:opacity-90 active:scale-95 transition-transform shrink-0"
+            style={{
+              backgroundColor: 'var(--accent-soft-bg)',
+              border: '1.5px solid var(--accent-border)',
+              color: 'var(--accent-text)',
+            }}
+          >
+            <Lock className="w-4 h-4" />
+            <span className="hidden sm:inline">Lock Now</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Discreet In-App Reminder Banner */}
+      {activeReminderBanner && (
+        <div className="max-w-lg w-full mx-auto px-4 pt-3">
+          <div
+            className="rounded-2xl px-4 py-3 flex items-center justify-between gap-3"
+            style={{
+              backgroundColor: 'var(--accent-soft-bg)',
+              border: '1.5px solid var(--accent-border)',
+            }}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Bell className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+              <p className="text-xs font-semibold text-[var(--accent-text)] truncate">
+                {activeReminderBanner}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveReminderBanner(null)}
+              aria-label="Dismiss reminder"
+              className="min-h-[44px] min-w-[44px] -my-2 -mr-2 flex items-center justify-center text-[var(--accent-text)]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Scrollable Content */}
+      <main className="flex-1 w-full max-w-lg mx-auto px-4 pt-4 pb-24">
+        {activeTab === 'log' && (
+          <DailyLogView
+            selectedDate={selectedDate}
+            onSelectDate={setSelectedDate}
+            currentLog={currentLog}
+            allLogs={vaultData.logs}
+            onUpdateLog={(updated) =>
+              updateVault((prev) => ({
+                ...prev,
+                logs: { ...prev.logs, [selectedDate]: updated },
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+            onBulkLogCycleDays={handleBulkLogCycleDays}
+            loggedDateSet={loggedDateSet}
+            bleedingDateSet={bleedingDateSet}
+            savedRegimen={vaultData.savedRegimen ?? []}
+            onChangeSavedRegimen={(savedRegimen: SavedRegimenItem[]) =>
+              updateVault((prev) => ({
+                ...prev,
+                savedRegimen,
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+            reminders={vaultData.reminders}
+            onChangeReminders={(reminders: MedicationReminder[]) =>
+              updateVault((prev) => ({
+                ...prev,
+                reminders: deduplicateReminders(reminders),
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+            discreetNotificationText={vaultData.discreetNotificationText}
+            onChangeDiscreetText={(discreetNotificationText: string) =>
+              updateVault((prev) => ({
+                ...prev,
+                discreetNotificationText,
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+          />
+        )}
+
+        {activeTab === 'insights' && (
+          <InsightsView
+            report={clinicalReport}
+            accentHex={activeSwatch.primary}
+            onGoToExport={() => setActiveTab('export')}
+          />
+        )}
+
+        {activeTab === 'meds' && (
+          <MedicationsTab
+            selectedDate={selectedDate}
+            medications={currentLog.medications}
+            onChangeMedications={(medications) =>
+              updateVault((prev) => ({
+                ...prev,
+                logs: {
+                  ...prev.logs,
+                  [selectedDate]: {
+                    ...(prev.logs[selectedDate] ?? createEmptyDailyLog(selectedDate)),
+                    medications,
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+            savedRegimen={vaultData.savedRegimen ?? []}
+            onChangeSavedRegimen={(savedRegimen) =>
+              updateVault((prev) => ({
+                ...prev,
+                savedRegimen,
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+            reminders={vaultData.reminders}
+            onChangeReminders={(reminders) =>
+              updateVault((prev) => ({
+                ...prev,
+                reminders: deduplicateReminders(reminders),
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+            discreetNotificationText={vaultData.discreetNotificationText}
+            onChangeDiscreetText={(discreetNotificationText) =>
+              updateVault((prev) => ({
+                ...prev,
+                discreetNotificationText,
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+          />
+        )}
+
+        {activeTab === 'export' && (
+          <ExportView
+            report={clinicalReport}
+            vault={vaultData}
+            accentHex={activeSwatch.primary}
+            onGetEncryptedEnvelope={handleGetEncryptedEnvelope}
+            onRestoreVault={handleRestoreVault}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            themePref={themePref}
+            onChangeTheme={handleChangeTheme}
+            aliasIdentifier={vaultData.aliasIdentifier}
+            onChangeAlias={(aliasIdentifier) =>
+              updateVault((prev) => ({
+                ...prev,
+                aliasIdentifier,
+                updatedAt: new Date().toISOString(),
+              }))
+            }
+            onChangePin={handleChangePin}
+            onClearAllData={async () => {
+              updateVault((prev) => ({
+                ...prev,
+                aliasIdentifier: '',
+                logs: {},
+                reminders: [],
+                savedRegimen: [],
+                discreetNotificationText: DEFAULT_DISCREET_NOTIFICATION_TEXT,
+                updatedAt: new Date().toISOString(),
+              }));
+            }}
+            onQuickLock={() => lockApp('Session locked.')}
+          />
+        )}
+      </main>
+
+      {/* Native Mobile Bottom Tab Bar with Tinted Wash & Active Pill Highlight */}
+      <nav
+        aria-label="Primary navigation"
+        className="fixed bottom-0 left-0 right-0 z-40 pb-safe backdrop-blur-md border-t"
+        style={{
+          backgroundColor: 'var(--chrome-bg)',
+          borderColor: 'var(--accent-border)',
+        }}
+      >
+        <div className="max-w-lg mx-auto w-full grid grid-cols-5 h-16 px-2 items-center gap-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className="min-h-[44px] py-1.5 rounded-2xl flex flex-col items-center justify-center gap-0.5 transition-colors"
+                style={
+                  active
+                    ? {
+                        backgroundColor: 'var(--accent-soft-bg)',
+                        border: '1px solid var(--accent-border)',
+                        color: 'var(--accent-nav-active)',
+                      }
+                    : {
+                        backgroundColor: 'transparent',
+                        border: '1px solid transparent',
+                        color: 'var(--text-muted)',
+                      }
+                }
+              >
+                <Icon className="w-[20px] h-[20px]" />
+                <span className="text-[11px] font-semibold tracking-tight whitespace-nowrap">
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+    </div>
+  );
+}
