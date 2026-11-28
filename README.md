@@ -24,26 +24,9 @@ Interval Log helps individuals track menstrual bleeding, localized pelvic pain, 
 
 ---
 
-## Local Development & Mobile Builds
+## Download
 
-### Prerequisites
-* [Node.js](https://nodejs.org) (v20+)
-* [Capacitor CLI](https://capacitorjs.com) (for iOS and Android native builds)
-
-### Run Web Preview Locally
-```bash
-npm install --legacy-peer-deps
-npm run dev
-```
-
-### Build & Sync Native Mobile Projects
-```bash
-npm run build
-npx cap sync
-```
-
-* **Android:** Open the `android/` directory in Android Studio (or run `npx cap open android`) to compile and run on a device.
-* **iOS:** Open the `ios/` directory in Xcode on macOS (`npx cap open ios`) to sign and deploy to an iPhone.
+**[Download Interval Log for Android (.apk)](https://github.com)**
 
 ---
 
