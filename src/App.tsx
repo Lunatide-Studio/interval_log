@@ -31,6 +31,7 @@ import {
 } from './services/cryptoService';
 import {
   DEFAULT_DISCREET_NOTIFICATION_TEXT,
+  computeReminderNotificationId,
   notificationService,
 } from './services/notificationService';
 import {
@@ -53,12 +54,12 @@ import { AppIcon, installAppFavicons } from './components/AppIcon';
 type BottomTab = 'log' | 'insights' | 'meds' | 'export' | 'settings';
 
 const AUTO_LOCK_MS = 2 * 60 * 1000; // 2 minutes
-const MAX_REMINDERS = 12;
 
 export function deduplicateReminders(
   list: MedicationReminder[]
 ): MedicationReminder[] {
   const seen = new Set<string>();
+  const usedNotificationIds = new Set<number>();
   const cleaned: MedicationReminder[] = [];
   for (const r of list) {
     const time = (r.time || '').trim();
@@ -67,22 +68,36 @@ export function deduplicateReminders(
     const key = `${time}::${label.toLowerCase()}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    cleaned.push({ ...r, time, label });
-    if (cleaned.length >= MAX_REMINDERS) break;
+    const id = r.id || `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const notificationId = computeReminderNotificationId(
+      { id, time, label, notificationId: r.notificationId },
+      usedNotificationIds
+    );
+    cleaned.push({ ...r, id, time, label, notificationId });
   }
-  return cleaned;
+  return cleaned.sort((a, b) => {
+    const timeCmp = a.time.localeCompare(b.time);
+    return timeCmp !== 0 ? timeCmp : a.label.localeCompare(b.label);
+  });
 }
 
-function createInitialVault(): AppVaultData {
+function createInitialVault(aliasIdentifier = ''): AppVaultData {
   return {
     version: 1,
-    aliasIdentifier: '',
+    aliasIdentifier: aliasIdentifier.trim(),
     logs: {},
     reminders: [],
     savedRegimen: [],
     discreetNotificationText: DEFAULT_DISCREET_NOTIFICATION_TEXT,
     updatedAt: new Date().toISOString(),
   };
+}
+
+function getTimeOfDayGreeting(now: Date): string {
+  const hour = now.getHours();
+  if (hour >= 5 && hour < 12) return 'Good morning';
+  if (hour >= 12 && hour < 17) return 'Good afternoon';
+  return 'Good evening';
 }
 
 export default function App() {
@@ -96,6 +111,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<BottomTab>('log');
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     formatLocalDateISO(new Date())
+  );
+  const [greeting, setGreeting] = useState<string>(() =>
+    getTimeOfDayGreeting(new Date())
   );
   const [activeReminderBanner, setActiveReminderBanner] = useState<string | null>(null);
 
@@ -280,15 +298,19 @@ export default function App() {
       }
     };
     checkReminders();
-    const id = window.setInterval(checkReminders, 15000);
+    setGreeting(getTimeOfDayGreeting(new Date()));
+    const id = window.setInterval(() => {
+      checkReminders();
+      setGreeting(getTimeOfDayGreeting(new Date()));
+    }, 15000);
     return () => window.clearInterval(id);
   }, [isLocked, vaultData]);
 
   // PIN handlers
-  const handleCreatePin = async (pin: string) => {
+  const handleCreatePin = async (pin: string, preferredName?: string) => {
     const salt = generateSalt();
     const key = await deriveKeyFromPin(pin, salt);
-    const initial = createInitialVault();
+    const initial = createInitialVault(preferredName ?? '');
     const envelope = await encryptVault(initial, key, salt);
     await storageService.saveEncryptedVault(envelope);
 
@@ -456,6 +478,7 @@ export default function App() {
         bleedMl > 0 ||
         log.bleeding.largeClots ||
         log.bleeding.intermenstrual ||
+        log.bleeding.bleedingContext === 'intermenstrual' ||
         log.bleeding.postcoital
       ) {
         set.add(date);
@@ -513,6 +536,7 @@ export default function App() {
         style={{
           backgroundColor: 'var(--chrome-bg)',
           borderColor: 'var(--accent-border)',
+          paddingTop: 'env(safe-area-inset-top, 0px)',
         }}
       >
         <div className="max-w-lg mx-auto w-full h-14 px-4 flex items-center justify-between gap-4">
@@ -524,12 +548,17 @@ export default function App() {
               <AppIcon size={30} />
             </div>
             <div className="min-w-0 flex items-baseline gap-2">
-              <span className="text-base font-bold tracking-tight whitespace-nowrap">
+              <span className="text-base font-bold tracking-tight whitespace-nowrap shrink-0">
                 Interval Log
               </span>
-              <span className="hidden sm:inline text-xs text-[var(--text-muted)] truncate">
-                Personal Pattern &amp; Interval Tracker
-              </span>
+              {vaultData.aliasIdentifier.trim() && (
+                <span
+                  className="text-xs font-medium text-[var(--text-secondary)] truncate max-w-[160px] sm:max-w-[220px]"
+                  title={`${greeting}, ${vaultData.aliasIdentifier.trim()}`}
+                >
+                  {greeting}, {vaultData.aliasIdentifier.trim()}
+                </span>
+              )}
             </div>
           </div>
 
@@ -580,7 +609,7 @@ export default function App() {
       )}
 
       {/* Main Scrollable Content */}
-      <main className="flex-1 w-full max-w-lg mx-auto px-4 pt-4 pb-24">
+      <main className="flex-1 w-full max-w-lg mx-auto px-4 pt-4 pb-nav-safe">
         {activeTab === 'log' && (
           <DailyLogView
             selectedDate={selectedDate}
@@ -636,6 +665,7 @@ export default function App() {
           <MedicationsTab
             selectedDate={selectedDate}
             medications={currentLog.medications}
+            allLogs={vaultData.logs}
             onChangeMedications={(medications) =>
               updateVault((prev) => ({
                 ...prev,
@@ -723,6 +753,7 @@ export default function App() {
         style={{
           backgroundColor: 'var(--chrome-bg)',
           borderColor: 'var(--accent-border)',
+          paddingBottom: 'env(safe-area-inset-bottom, 0px)',
         }}
       >
         <div className="max-w-lg mx-auto w-full grid grid-cols-5 h-16 px-2 items-center gap-1">

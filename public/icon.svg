@@ -1,0 +1,10 @@
+<svg width="512" height="512" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Interval Log Icon">
+  <rect width="100" height="100" fill="#F8F9FA"/>
+  <path d="M 50 13 A 34 34 0 1 0 79 64 A 27 27 0 1 1 50 13 Z" fill="#F4EF9E"/>
+  <path d="M 14 61 L 21 61 L 23.5 57.5 L 26.5 50 L 29.5 69 L 32 61 L 81 61" stroke="#F8F9FA" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 24 76 L 73 76 L 75 73 L 77.5 67 L 80 82 L 82 76 L 86 76" stroke="#F8F9FA" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 14 61 L 21 61 L 23.5 57.5 L 26.5 50 L 29.5 69 L 32 61 L 81 61" stroke="#0D3562" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="83.5" cy="61" r="2.6" fill="#F8F9FA" stroke="#0D3562" stroke-width="2.2"/>
+  <circle cx="21.5" cy="76" r="2.6" fill="#F8F9FA" stroke="#0D3562" stroke-width="2.2"/>
+  <path d="M 24 76 L 73 76 L 75 73 L 77.5 67 L 80 82 L 82 76 L 86 76" stroke="#0D3562" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -7,12 +7,21 @@ import {
   EncryptedVaultEnvelope,
 } from '../types/health';
 import {
+  BLEED_ML_WEIGHTS,
   HORMONAL_CLUE_LABELS,
   PAIN_QUALITY_LABELS,
   PELVIC_ZONE_LABELS,
   POST_BLEED_SYMPTOM_LABELS,
   SYSTEMIC_BODY_ZONE_LABELS,
   SYSTEMIC_FLARE_LABELS,
+  TREATMENT_CATEGORY_LABELS,
+  TREATMENT_ROUTE_SHORT_LABELS,
+  formatCadenceSummary,
+  formatDoseTime24h,
+  getNormalizedDayMedications,
+  resolveBleedingContext,
+  resolveTreatmentCategory,
+  resolveTreatmentRoute,
 } from './clinicalAnalytics';
 
 configure({ useWebWorkers: false });
@@ -371,11 +380,23 @@ export function renderTimelineChartDataUrl(
   return canvas.toDataURL('image/png');
 }
 
+export function getSafetyNoteLogs(logs: AppVaultData['logs']) {
+  return Object.values(logs)
+    .filter(
+      (log) =>
+        Boolean(log.clinicianSafetyFlag) ||
+        (log.clinicianSafetyTags?.length ?? 0) > 0 ||
+        (log.clinicianSafetyNote?.trim().length ?? 0) > 0
+    )
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
 export function generateEncryptedPdfBlob(
   report: ClinicalInsightsReport,
   vault: AppVaultData,
   password: string,
-  accentHex: string
+  accentHex: string,
+  includeSafetyNotes = false
 ): Blob {
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -497,6 +518,134 @@ export function generateEncryptedPdfBlob(
     y += 8.2;
   }
 
+  // Full-width Bleeding Product Breakdown row in Section 1
+  const totalLinersCount = report.annotatedDays.reduce(
+    (sum, d) => sum + (d.log.bleeding.liners ?? 0),
+    0
+  );
+  const totalRegPads = report.annotatedDays.reduce((s, d) => s + d.log.bleeding.padsRegular, 0);
+  const totalSuperPads = report.annotatedDays.reduce((s, d) => s + d.log.bleeding.padsSuper, 0);
+  const totalOvernightPads = report.annotatedDays.reduce(
+    (s, d) => s + d.log.bleeding.padsOvernight,
+    0
+  );
+  const totalTamponsCount = report.annotatedDays.reduce(
+    (s, d) =>
+      s +
+      d.log.bleeding.tamponsLight +
+      d.log.bleeding.tamponsRegular +
+      d.log.bleeding.tamponsSuper +
+      d.log.bleeding.tamponsSuperPlus,
+    0
+  );
+  const totalCupMlCount = report.annotatedDays.reduce((s, d) => s + d.log.bleeding.cupDiscMl, 0);
+  const totalReusLight = report.annotatedDays.reduce(
+    (s, d) => s + (d.log.bleeding.reusablePadLight ?? 0),
+    0
+  );
+  const totalReusRegular = report.annotatedDays.reduce(
+    (s, d) => s + (d.log.bleeding.reusablePadRegular ?? 0),
+    0
+  );
+  const totalReusHeavy = report.annotatedDays.reduce(
+    (s, d) => s + (d.log.bleeding.reusablePadHeavy ?? 0),
+    0
+  );
+  const totalUnderwearLight = report.annotatedDays.reduce(
+    (s, d) => s + (d.log.bleeding.periodUnderwearLight ?? 0),
+    0
+  );
+  const totalUnderwearHeavy = report.annotatedDays.reduce(
+    (s, d) => s + (d.log.bleeding.periodUnderwearHeavy ?? 0),
+    0
+  );
+  const totalPadsCount = totalRegPads + totalSuperPads + totalOvernightPads;
+  const totalReusablePadsCount = totalReusLight + totalReusRegular + totalReusHeavy;
+  const totalReusablePadsMl =
+    totalReusLight * BLEED_ML_WEIGHTS.reusablePadLight +
+    totalReusRegular * BLEED_ML_WEIGHTS.reusablePadRegular +
+    totalReusHeavy * BLEED_ML_WEIGHTS.reusablePadHeavy;
+  const totalUnderwearCount = totalUnderwearLight + totalUnderwearHeavy;
+  const totalUnderwearMl =
+    totalUnderwearLight * BLEED_ML_WEIGHTS.periodUnderwearLight +
+    totalUnderwearHeavy * BLEED_ML_WEIGHTS.periodUnderwearHeavy;
+
+  const breakdownParts: string[] = [];
+  if (totalLinersCount > 0) {
+    breakdownParts.push(
+      `Liners: ${totalLinersCount} (${totalLinersCount * BLEED_ML_WEIGHTS.liners} mL)`
+    );
+  }
+  if (totalPadsCount > 0) {
+    breakdownParts.push(
+      `Pads: ${totalPadsCount} (Reg ${totalRegPads}, Sup ${totalSuperPads}, Ovn ${totalOvernightPads})`
+    );
+  }
+  if (totalTamponsCount > 0) {
+    breakdownParts.push(`Tampons: ${totalTamponsCount}`);
+  }
+  if (totalCupMlCount > 0) {
+    breakdownParts.push(`Cup/Disc: ${totalCupMlCount} mL`);
+  }
+  if (totalReusablePadsCount > 0) {
+    breakdownParts.push(
+      `Cloth Pads: ${totalReusablePadsCount} (Lt ${totalReusLight}, Reg ${totalReusRegular}, Hvy ${totalReusHeavy} · ${totalReusablePadsMl} mL)`
+    );
+  }
+  if (totalUnderwearCount > 0) {
+    breakdownParts.push(
+      `Period Underwear: ${totalUnderwearCount} (Lt ${totalUnderwearLight}, Hvy ${totalUnderwearHeavy} · ${totalUnderwearMl} mL)`
+    );
+  }
+  const breakdownSummary =
+    breakdownParts.length > 0 ? breakdownParts.join(' · ') : 'No bleeding products logged';
+
+  const breakdownLines = doc.splitTextToSize(
+    breakdownSummary,
+    colW * 3 - 4
+  ) as string[];
+  const breakdownRowH = Math.max(8.2, breakdownLines.length * 4 + 4.2);
+
+  doc.setDrawColor(229, 231, 235);
+  doc.rect(margin, y, pageW - margin * 2, breakdownRowH, 'S');
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(75, 85, 99);
+  doc.text('Bleeding Breakdown', margin + 2, y + 5.3);
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(17, 24, 39);
+  doc.text(breakdownLines, margin + colW + 2, y + 5.3);
+  y += breakdownRowH;
+
+  // Full-width Unscheduled / Intermenstrual Bleeding row in Section 1
+  const unscheduledSummary =
+    report.unscheduledBleedDays.length > 0
+      ? `${report.unscheduledBleedDays.length} ${
+          report.unscheduledBleedDays.length === 1 ? 'day' : 'days'
+        }: ${report.unscheduledBleedDays
+          .map(
+            (d) =>
+              `${d.date} (${d.cycleDay !== null ? `CD ${d.cycleDay}` : 'Unassigned'}${
+                d.bleedMl > 0 ? `, ${d.bleedMl} mL` : ''
+              })`
+          )
+          .join(', ')}`
+      : 'None logged';
+  const unscheduledLines = doc.splitTextToSize(
+    unscheduledSummary,
+    colW * 3 - 4
+  ) as string[];
+  const unscheduledRowH = Math.max(8.2, unscheduledLines.length * 4 + 4.2);
+
+  doc.setDrawColor(229, 231, 235);
+  doc.rect(margin, y, pageW - margin * 2, unscheduledRowH, 'S');
+  doc.setFont('helvetica', 'bold');
+  doc.setTextColor(75, 85, 99);
+  doc.text('Unscheduled Bleeds', margin + 2, y + 5.3);
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(17, 24, 39);
+  doc.text(unscheduledLines, margin + colW + 2, y + 5.3);
+  y += unscheduledRowH;
+
   y += 6;
 
   // Flagged Clinical Thresholds Box (Page 1)
@@ -522,7 +671,7 @@ export function generateEncryptedPdfBlob(
   }
   if (report.isAubCombinedFlag) {
     flags.push(
-      `[FLAG] Abnormal Uterine Bleeding (FIGO AUB / PALM-COEIN): Pattern consistent with Abnormal Uterine Bleeding — Heavy & Intermenstrual/Irregular (FIGO AUB; formerly termed menometrorrhagia) — recommend structural/endocrine evaluation (PALM-COEIN). (${report.aubHeavyReasons.join('; ')} + ${report.aubIrregularReasons.join('; ')}).`
+      `[FLAG] Abnormal Uterine Bleeding (FIGO AUB-IMB / PALM-COEIN): Pattern consistent with Abnormal Uterine Bleeding — Heavy & Intermenstrual/Irregular (FIGO AUB-IMB; formerly termed menometrorrhagia) — recommend structural/endocrine evaluation (PALM-COEIN). (${report.aubHeavyReasons.join('; ')} + ${report.aubIrregularReasons.join('; ')}).`
     );
   }
   if (report.isPmosPatternFlag) {
@@ -654,14 +803,14 @@ export function generateEncryptedPdfBlob(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
   doc.setTextColor(17, 24, 39);
-  doc.text('4. Medication, Regimen & Symptom Relief Log', margin, y);
+  doc.text('4. Medications, Treatments & Symptom Relief', margin, y);
   y += 4;
 
   if (report.medicationEfficacy.length === 0) {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(75, 85, 99);
-    doc.text('No medications logged during this period.', margin, y + 4);
+    doc.text('No medications or treatments logged during this period.', margin, y + 4);
     y += 8;
   } else {
     doc.setFillColor(241, 243, 245);
@@ -669,10 +818,10 @@ export function generateEncryptedPdfBlob(
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(8.2);
     doc.setTextColor(31, 41, 55);
-    doc.text('Medication', margin + 2, y + 5);
-    doc.text('Dosage(s)', margin + 60, y + 5);
-    doc.text('Daily / PRN', margin + 96, y + 5);
-    doc.text('Relief (Yes / Part / No / Early)', margin + 124, y + 5);
+    doc.text('Medication / Treatment', margin + 2, y + 5);
+    doc.text('Dosage(s)', margin + 62, y + 5);
+    doc.text('Sched / As-Needed', margin + 95, y + 5);
+    doc.text('Relief (Yes / Part / No / Early)', margin + 128, y + 5);
     y += 7.5;
 
     doc.setFont('helvetica', 'normal');
@@ -684,14 +833,124 @@ export function generateEncryptedPdfBlob(
       doc.setDrawColor(229, 231, 235);
       doc.rect(margin, y, pageW - margin * 2, 7, 'S');
       doc.text(row.name.slice(0, 30), margin + 2, y + 4.8);
-      doc.text((row.dosages.join(', ') || '—').slice(0, 18), margin + 60, y + 4.8);
-      doc.text(`${row.dailyCount}D / ${row.prnCount}P`, margin + 96, y + 4.8);
+      doc.text((row.dosages.join(', ') || '—').slice(0, 17), margin + 62, y + 4.8);
+      doc.text(`${row.dailyCount}S / ${row.prnCount}AN`, margin + 95, y + 4.8);
       doc.text(
         `${row.yesCount} Yes · ${row.partiallyCount} Partial · ${row.noCount} No · ${row.tooSoonCount} Soon`,
-        margin + 124,
+        margin + 128,
         y + 4.8
       );
       y += 7;
+    }
+
+    if (report.timestampedDoses.length > 0) {
+      y += 5;
+      if (y + 14 > currentMaxY()) {
+        doc.addPage();
+        y = 18;
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(17, 24, 39);
+      doc.text('Grouped Treatment & Timestamped Dose Log', margin, y);
+      y += 4.5;
+
+      const reliefLabels: Record<string, string> = {
+        yes: 'Helped',
+        partially: 'Partial',
+        no: 'No relief',
+        too_soon: 'Pending',
+      };
+
+      type DoseGroupKey = 'prescriptions' | 'infusions' | 'supplements' | 'breakthrough';
+      const groupDefs: { key: DoseGroupKey; title: string }[] = [
+        { key: 'prescriptions', title: 'Prescriptions' },
+        { key: 'infusions', title: 'Infusions & Injections' },
+        { key: 'supplements', title: 'Vitamins & Supplements' },
+        { key: 'breakthrough', title: 'Breakthrough / As-Needed (PRN) Doses' },
+      ];
+
+      const groupedByCat: Record<DoseGroupKey, typeof report.timestampedDoses> = {
+        prescriptions: [],
+        infusions: [],
+        supplements: [],
+        breakthrough: [],
+      };
+
+      for (const dose of report.timestampedDoses) {
+        const resolvedCat = resolveTreatmentCategory({
+          category: dose.category,
+          isBreakthrough: dose.isBreakthrough,
+          route: dose.route,
+        });
+        const resolvedRoute = resolveTreatmentRoute({
+          route: dose.route,
+          category: resolvedCat,
+        });
+        if (dose.isBreakthrough || resolvedCat === 'as_needed') {
+          groupedByCat.breakthrough.push(dose);
+        } else if (
+          resolvedCat === 'infusion' ||
+          resolvedRoute === 'infusion' ||
+          resolvedRoute === 'injection'
+        ) {
+          groupedByCat.infusions.push(dose);
+        } else if (resolvedCat === 'supplement') {
+          groupedByCat.supplements.push(dose);
+        } else {
+          groupedByCat.prescriptions.push(dose);
+        }
+      }
+
+      for (const grp of groupDefs) {
+        const items = groupedByCat[grp.key];
+        if (items.length === 0) continue;
+
+        if (y + 10 > currentMaxY()) {
+          doc.addPage();
+          y = 18;
+        }
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.5);
+        doc.setTextColor(55, 65, 81);
+        doc.text(`${grp.title} (${items.length})`, margin + 2, y);
+        y += 4;
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8.1);
+        doc.setTextColor(31, 41, 55);
+
+        for (const d of items) {
+          const time24 = formatDoseTime24h(d.timestamp) || 'Time N/A';
+          const dosePart = d.dosageMg ? ` ${d.dosageMg}` : '';
+          const routeLabel =
+            TREATMENT_ROUTE_SHORT_LABELS[
+              resolveTreatmentRoute({ route: d.route, category: d.category })
+            ];
+          const cadenceLabel =
+            d.cadence && d.cadence !== 'daily' && d.cadence !== 'as_needed'
+              ? ` · ${formatCadenceSummary(d.cadence, d.intervalDays, d.cycleDays)}`
+              : '';
+          const contextParts: string[] = [];
+          if (d.cycleDay !== null) contextParts.push(`CD ${d.cycleDay}`);
+          if (d.painSeverity > 0) contextParts.push(`Pelvic ${d.painSeverity}/10`);
+          if (d.systemicSeverity > 0) contextParts.push(`Systemic ${d.systemicSeverity}/10`);
+          const contextSuffix =
+            contextParts.length > 0 ? ` [${contextParts.join(' · ')}]` : '';
+          const reliefNote =
+            d.relief !== 'too_soon' ? ` · Relief: ${reliefLabels[d.relief] ?? d.relief}` : '';
+
+          const lineText = `${d.date} · ${time24} — ${d.medicationName}${dosePart} (${routeLabel}${cadenceLabel})${reliefNote}${contextSuffix}`;
+          const wrapped = doc.splitTextToSize(lineText, pageW - margin * 2 - 8) as string[];
+          if (y + wrapped.length * 4 > currentMaxY()) {
+            doc.addPage();
+            y = 18;
+          }
+          doc.text(wrapped, margin + 5, y);
+          y += wrapped.length * 3.9 + 1;
+        }
+        y += 2;
+      }
     }
   }
 
@@ -733,6 +992,85 @@ export function generateEncryptedPdfBlob(
     }
   }
 
+  // Opt-in Confidential Patient-Flagged Notes for Clinician Review (only when explicitly checked)
+  if (includeSafetyNotes) {
+    const safetyEntries = getSafetyNoteLogs(vault.logs);
+    if (safetyEntries.length > 0) {
+      const annotatedByDate = new Map(report.annotatedDays.map((d) => [d.date, d]));
+      const formattedItems = safetyEntries.map((entry) => {
+        const ann = annotatedByDate.get(entry.date);
+        const dateLabel = ann?.cycleDay
+          ? `${entry.date} (Day ${ann.cycleDay} · ${ann.phase})`
+          : entry.date;
+        const tags = entry.clinicianSafetyTags ?? [];
+        const noteText = (entry.clinicianSafetyNote ?? '').trim().replace(/\s+/g, ' ');
+        const parts: string[] = [];
+        if (tags.length > 0) parts.push(`Tags: ${tags.join(', ')}`);
+        if (noteText) parts.push(noteText);
+        if (parts.length === 0) parts.push('Flagged for private clinician discussion.');
+        return `${dateLabel} — ${parts.join(' | ')}`;
+      });
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.4);
+      const wrappedItems = formattedItems.map(
+        (txt) => doc.splitTextToSize(txt, pageW - margin * 2 - 8) as string[]
+      );
+      const estimatedBoxH =
+        11 +
+        wrappedItems.reduce((sum, lines) => sum + lines.length * 4.2 + 2.2, 0) +
+        4;
+
+      y += 6;
+      if (y + Math.min(estimatedBoxH, 34) > currentMaxY()) {
+        doc.addPage();
+        y = 18;
+      }
+
+      const boxStartY = y;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.setTextColor(17, 24, 39);
+      doc.text('Confidential Patient-Flagged Notes for Clinician Review', margin + 3, y + 6);
+      y += 10.5;
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.3);
+      doc.setTextColor(31, 41, 55);
+
+      let segmentStartY = boxStartY;
+      for (const lines of wrappedItems) {
+        const entryH = lines.length * 4.2 + 2.2;
+        if (y + entryH + 3 > currentMaxY()) {
+          // Close box on current page and continue cleanly on next page
+          doc.setDrawColor(180, 188, 198);
+          doc.rect(margin, segmentStartY, pageW - margin * 2, y - segmentStartY + 2, 'S');
+          doc.addPage();
+          y = 18;
+          segmentStartY = y;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(10.5);
+          doc.setTextColor(17, 24, 39);
+          doc.text(
+            'Confidential Patient-Flagged Notes for Clinician Review (cont.)',
+            margin + 3,
+            y + 6
+          );
+          y += 10.5;
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(8.3);
+          doc.setTextColor(31, 41, 55);
+        }
+        doc.text(lines, margin + 4, y);
+        y += entryH;
+      }
+
+      doc.setDrawColor(180, 188, 198);
+      doc.rect(margin, segmentStartY, pageW - margin * 2, y - segmentStartY + 2.5, 'S');
+      y += 5;
+    }
+  }
+
   // Page 1 Clinical Reference Methodology Footnote
   doc.setPage(1);
   doc.setDrawColor(215, 220, 226);
@@ -766,6 +1104,11 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
     'Cycle_Day',
     'Phase',
     'Bleed_mL',
+    'Bleeding_Context',
+    'Panty_Liners',
+    'Reusable_Cloth_Pads',
+    'Period_Underwear',
+    'Bleeding_Breakdown',
     'Large_Clots',
     'Intermenstrual',
     'Postcoital',
@@ -779,6 +1122,13 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
     'DRSP_MoodSwings',
     'DRSP_Irritability',
     'Medications',
+    'Category',
+    'Route',
+    'Dose_Unit',
+    'Timestamp',
+    'Breakthrough_As_Needed',
+    'Medication_Time',
+    'Breakthrough_PRN',
     'Relief',
     'Journal_Notes',
     'Systemic_Pain_0_10',
@@ -795,21 +1145,73 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
 
   for (const day of report.annotatedDays) {
     const { log } = day;
+    const b = log.bleeding;
+    const linersCount = b.liners ?? 0;
+    const reusLight = b.reusablePadLight ?? 0;
+    const reusReg = b.reusablePadRegular ?? 0;
+    const reusHeavy = b.reusablePadHeavy ?? 0;
+    const uwLight = b.periodUnderwearLight ?? 0;
+    const uwHeavy = b.periodUnderwearHeavy ?? 0;
+    const reusablePadsDayCount = reusLight + reusReg + reusHeavy;
+    const periodUnderwearDayCount = uwLight + uwHeavy;
+    const dayBreakdownParts: string[] = [];
+    if (linersCount > 0) dayBreakdownParts.push(`Liners:${linersCount}`);
+    if (b.padsRegular > 0) dayBreakdownParts.push(`RegPad:${b.padsRegular}`);
+    if (b.padsSuper > 0) dayBreakdownParts.push(`SuperPad:${b.padsSuper}`);
+    if (b.padsOvernight > 0) dayBreakdownParts.push(`OvernightPad:${b.padsOvernight}`);
+    if (b.tamponsLight > 0) dayBreakdownParts.push(`LightTampon:${b.tamponsLight}`);
+    if (b.tamponsRegular > 0) dayBreakdownParts.push(`RegTampon:${b.tamponsRegular}`);
+    if (b.tamponsSuper > 0) dayBreakdownParts.push(`SuperTampon:${b.tamponsSuper}`);
+    if (b.tamponsSuperPlus > 0) dayBreakdownParts.push(`SuperPlusTampon:${b.tamponsSuperPlus}`);
+    if (b.cupDiscMl > 0) dayBreakdownParts.push(`CupDisc:${b.cupDiscMl}mL`);
+    if (reusLight > 0) dayBreakdownParts.push(`ClothLinerLight:${reusLight}`);
+    if (reusReg > 0) dayBreakdownParts.push(`ClothPadReg:${reusReg}`);
+    if (reusHeavy > 0) dayBreakdownParts.push(`ClothPadHeavy:${reusHeavy}`);
+    if (uwLight > 0) dayBreakdownParts.push(`UnderwearLight:${uwLight}`);
+    if (uwHeavy > 0) dayBreakdownParts.push(`UnderwearHeavy:${uwHeavy}`);
+    const dayBleedBreakdownStr = dayBreakdownParts.join('; ');
     const painZonesStr = log.pain.zones.map((z) => PELVIC_ZONE_LABELS[z]).join('; ');
     const bowelBladder = log.pain.painfulBowelMovement || log.pain.painfulUrination;
-    const medsStr = log.medications
+    const normalizedMeds = getNormalizedDayMedications(log);
+    const medsStr = normalizedMeds
       .map((m) => {
-        const reg = (m.regimenType ?? 'daily') === 'prn' ? ' [PRN]' : ' [Daily]';
-        return m.dosageMg ? `${m.name} (${m.dosageMg} mg)${reg}` : `${m.name}${reg}`;
+        const isBreakthrough = m.isBreakthrough === true || m.regimenType === 'prn';
+        const reg = isBreakthrough ? ' [Breakthrough/As-Needed]' : ' [Scheduled]';
+        return m.dosageMg ? `${m.name} (${m.dosageMg})${reg}` : `${m.name}${reg}`;
       })
       .join('; ');
-    const reliefStr = log.medications.map((m) => m.relief).join('; ');
+    const medCategoryStr = normalizedMeds
+      .map((m) => TREATMENT_CATEGORY_LABELS[resolveTreatmentCategory(m)])
+      .join('; ');
+    const medRouteStr = normalizedMeds
+      .map(
+        (m) =>
+          TREATMENT_ROUTE_SHORT_LABELS[
+            resolveTreatmentRoute({ route: m.route, category: m.category })
+          ]
+      )
+      .join('; ');
+    const medDoseUnitStr = normalizedMeds
+      .map((m) => m.dosageMg || (m.dosageAmount ? `${m.dosageAmount} ${m.dosageUnit ?? ''}`.trim() : 'Unrecorded'))
+      .join('; ');
+    const medTimestampStr = normalizedMeds
+      .map((m) => m.timestamp || formatDoseTime24h(m.timestamp) || 'Unrecorded')
+      .join('; ');
+    const medTimesStr = normalizedMeds
+      .map((m) => formatDoseTime24h(m.timestamp) || 'Unrecorded')
+      .join('; ');
+    const medBreakthroughStr = normalizedMeds
+      .map((m) => (m.isBreakthrough === true || m.regimenType === 'prn' ? 'Yes' : 'No'))
+      .join('; ');
+    const reliefStr = normalizedMeds.map((m) => m.relief).join('; ');
     const notesStr = (log.journalNotes ?? '').trim().replace(/\r?\n/g, ' ');
     const systemicPain = log.pain.systemicSeverity ?? 0;
     const systemicFlareStr = (log.pain.systemicFlares ?? [])
       .map((fl) => SYSTEMIC_FLARE_LABELS[fl])
       .join('; ');
-    const prnCount = log.medications.filter((m) => m.regimenType === 'prn').length;
+    const prnCount = normalizedMeds.filter(
+      (m) => m.isBreakthrough === true || m.regimenType === 'prn'
+    ).length;
     const postBleedWindowStr = day.isPostBleedWindow ? 'Yes' : 'No';
     const postBleedSympList: string[] = [];
     if (log.pain.postBleedExhaustion) {
@@ -831,13 +1233,23 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
       .map((q) => PAIN_QUALITY_LABELS[q])
       .join('; ');
 
+    const bleedingContextLabel =
+      resolveBleedingContext(b) === 'intermenstrual' ? 'Between Cycles' : 'Period';
+    const isIntermenstrualExport =
+      resolveBleedingContext(b) === 'intermenstrual' || log.bleeding.intermenstrual;
+
     const row = [
       log.date,
       day.cycleDay ?? '',
       day.phase,
       day.bleedMl,
+      bleedingContextLabel,
+      linersCount,
+      reusablePadsDayCount,
+      periodUnderwearDayCount,
+      dayBleedBreakdownStr,
       log.bleeding.largeClots ? 'Yes' : 'No',
-      log.bleeding.intermenstrual ? 'Yes' : 'No',
+      isIntermenstrualExport ? 'Yes' : 'No',
       log.bleeding.postcoital ? 'Yes' : 'No',
       log.pain.severity,
       painZonesStr,
@@ -849,6 +1261,13 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
       log.mood.moodSwings,
       log.mood.irritability,
       medsStr,
+      medCategoryStr,
+      medRouteStr,
+      medDoseUnitStr,
+      medTimestampStr,
+      medBreakthroughStr,
+      medTimesStr,
+      medBreakthroughStr,
       reliefStr,
       notesStr,
       systemicPain,

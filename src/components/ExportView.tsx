@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Download,
   Eye,
@@ -20,6 +21,7 @@ import {
   exportEncryptedVaultBackupFile,
   generateEncryptedCsvZipBlob,
   generateEncryptedPdfBlob,
+  getSafetyNoteLogs,
   parseEncryptedVaultBackup,
   saveOrShareFile,
 } from '../services/exportService';
@@ -59,9 +61,21 @@ export const ExportView: React.FC<ExportViewProps> = ({
   const [exportPassword, setExportPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [includeSafetyNotes, setIncludeSafetyNotes] = useState(false);
   const [busyType, setBusyType] = useState<'pdf' | 'csv' | 'backup' | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const safetyEntriesCount = useMemo(
+    () => getSafetyNoteLogs(vault.logs).length,
+    [vault.logs]
+  );
+
+  useEffect(() => {
+    if (safetyEntriesCount === 0 && includeSafetyNotes) {
+      setIncludeSafetyNotes(false);
+    }
+  }, [safetyEntriesCount, includeSafetyNotes]);
 
   // Encrypted Vault Backup & Restore state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -102,7 +116,13 @@ export const ExportView: React.FC<ExportViewProps> = ({
     if (!validatePassword()) return;
     setBusyType('pdf');
     try {
-      const blob = generateEncryptedPdfBlob(report, vault, exportPassword, accentHex);
+      const blob = generateEncryptedPdfBlob(
+        report,
+        vault,
+        exportPassword,
+        accentHex,
+        includeSafetyNotes
+      );
       const filename = `Interval_Log_Clinical_Report_${formatLocalDateISO(new Date())}.pdf`;
       const outcome = await saveOrShareFile(
         blob,
@@ -356,6 +376,43 @@ export const ExportView: React.FC<ExportViewProps> = ({
             <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
             <span>{statusMsg}</span>
           </div>
+        )}
+
+        {safetyEntriesCount > 0 && (
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={includeSafetyNotes}
+            onClick={() => setIncludeSafetyNotes((prev) => !prev)}
+            className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-start gap-3 text-left"
+          >
+            <span
+              className="w-5 h-5 mt-0.5 rounded-md flex items-center justify-center border shrink-0"
+              style={
+                includeSafetyNotes
+                  ? {
+                      backgroundColor: 'var(--accent-primary)',
+                      borderColor: 'var(--accent-primary)',
+                      color: '#FFFFFF',
+                    }
+                  : {
+                      backgroundColor: 'var(--bg-subtle)',
+                      borderColor: 'var(--border-hairline)',
+                    }
+              }
+            >
+              {includeSafetyNotes && <Check className="w-3.5 h-3.5" />}
+            </span>
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-[var(--text-primary)] tabular-nums">
+                Include confidential provider notes ({safetyEntriesCount}{' '}
+                {safetyEntriesCount === 1 ? 'entry' : 'entries'})
+              </p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                Unchecked by default. Included only inside the password-protected Doctor PDF.
+              </p>
+            </div>
+          </button>
         )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">

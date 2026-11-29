@@ -40,6 +40,40 @@ export type SymptomReliefOption = 'yes' | 'partially' | 'no' | 'too_soon';
 
 export type MedicationRegimenType = 'daily' | 'prn';
 
+export type TreatmentCategory =
+  | 'prescription'
+  | 'supplement'
+  | 'infusion'
+  | 'as_needed';
+
+export type TreatmentRoute =
+  | 'oral'
+  | 'inhaler'
+  | 'injection'
+  | 'infusion'
+  | 'patch'
+  | 'topical'
+  | 'suppository'
+  | 'other';
+
+export type DosageUnit =
+  | 'mg'
+  | 'mcg'
+  | 'g'
+  | 'mL'
+  | 'IU'
+  | 'units'
+  | 'patch'
+  | 'drops'
+  | 'other';
+
+export type TreatmentCadence =
+  | 'daily'
+  | 'interval'
+  | 'weekly'
+  | 'cyclic'
+  | 'as_needed';
+
 export type MedicationCategory =
   | 'Hormonal'
   | 'Bleeding'
@@ -47,9 +81,19 @@ export type MedicationCategory =
   | 'General Chronic Pain'
   | 'PMDD / Mood'
   | 'Fertility'
-  | 'Vitamin / Supplement';
+  | 'Vitamin / Supplement'
+  | 'Infusion / Biologic'
+  | 'Dysautonomia / MCAS'
+  | 'GI / Nausea Rescue'
+  | 'Metabolic / GLP-1'
+  | 'Asthma / Respiratory'
+  | 'Cardiovascular / Cholesterol';
+
+export type BleedingContext = 'period' | 'intermenstrual';
 
 export interface BleedingLog {
+  bleedingContext?: BleedingContext;
+  liners: number;
   padsRegular: number;
   padsSuper: number;
   padsOvernight: number;
@@ -58,6 +102,11 @@ export interface BleedingLog {
   tamponsSuper: number;
   tamponsSuperPlus: number;
   cupDiscMl: number;
+  reusablePadLight: number;
+  reusablePadRegular: number;
+  reusablePadHeavy: number;
+  periodUnderwearLight: number;
+  periodUnderwearHeavy: number;
   largeClots: boolean;
   intermenstrual: boolean;
   postcoital: boolean;
@@ -93,6 +142,32 @@ export interface LoggedMedication {
   dosageMg: string;
   relief: SymptomReliefOption;
   regimenType?: MedicationRegimenType;
+  timestamp?: string; // ISO 8601 timestamp or HH:MM
+  isBreakthrough?: boolean;
+  category?: TreatmentCategory;
+  route?: TreatmentRoute;
+  dosageAmount?: string;
+  dosageUnit?: DosageUnit;
+  cadence?: TreatmentCadence;
+  intervalDays?: number;
+  cycleDays?: string;
+}
+
+export interface MedicationDoseLog {
+  id: string;
+  medicationName: string;
+  dose?: string;
+  timestamp: string;
+  isBreakthrough?: boolean;
+  relief?: SymptomReliefOption;
+  regimenType?: MedicationRegimenType;
+  category?: TreatmentCategory;
+  route?: TreatmentRoute;
+  dosageAmount?: string;
+  dosageUnit?: DosageUnit;
+  cadence?: TreatmentCadence;
+  intervalDays?: number;
+  cycleDays?: string;
 }
 
 export interface SavedRegimenItem {
@@ -100,6 +175,13 @@ export interface SavedRegimenItem {
   name: string;
   dosageMg: string;
   regimenType: MedicationRegimenType;
+  category?: TreatmentCategory;
+  route?: TreatmentRoute;
+  dosageAmount?: string;
+  dosageUnit?: DosageUnit;
+  cadence?: TreatmentCadence;
+  intervalDays?: number;
+  cycleDays?: string;
 }
 
 export type HormonalCycleClue =
@@ -109,14 +191,24 @@ export type HormonalCycleClue =
   | 'vasomotor_hot_flashes'
   | 'ovulation_pain';
 
+export type ClinicianSafetyTag =
+  | 'Medication / care interference'
+  | 'Contraceptive coercion'
+  | 'Home / relationship safety concern'
+  | 'Request private room / speak alone';
+
 export interface DailyLog {
   date: string; // YYYY-MM-DD
   bleeding: BleedingLog;
   pain: PainLog;
   mood: MoodDrspLog;
   medications: LoggedMedication[];
+  medicationLogs?: MedicationDoseLog[];
   hormonalClues?: HormonalCycleClue[];
   journalNotes?: string;
+  clinicianSafetyFlag?: boolean;
+  clinicianSafetyTags?: ClinicianSafetyTag[];
+  clinicianSafetyNote?: string;
   updatedAt: string;
 }
 
@@ -125,6 +217,7 @@ export interface MedicationReminder {
   time: string; // HH:MM 24h
   label: string;
   enabled: boolean;
+  notificationId?: number;
 }
 
 export interface MedicationCatalogItem {
@@ -177,6 +270,13 @@ export interface AnnotatedDay {
   isPostBleedWindow?: boolean;
 }
 
+export interface UnscheduledBleedDay {
+  date: string;
+  cycleNumber: number | null;
+  cycleDay: number | null;
+  bleedMl: number;
+}
+
 export interface CycleSummary {
   cycleNumber: number;
   startDate: string;
@@ -184,6 +284,9 @@ export interface CycleSummary {
   lengthDays: number | null; // null if current in-progress cycle
   bleedDurationDays: number;
   totalBleedMl: number;
+  unscheduledBleedDaysCount: number;
+  unscheduledCycleDays: number[];
+  unscheduledBleedMl: number;
   largeClotDays: number;
   lutealDrspMean: number | null;
   earlyBleedDrspMean: number | null;
@@ -201,6 +304,8 @@ export interface CycleSummary {
 export interface MedicationEfficacyRow {
   name: string;
   dosages: string[];
+  categories: TreatmentCategory[];
+  routes: TreatmentRoute[];
   totalLogs: number;
   dailyCount: number;
   prnCount: number;
@@ -208,6 +313,27 @@ export interface MedicationEfficacyRow {
   partiallyCount: number;
   noCount: number;
   tooSoonCount: number;
+}
+
+export interface TimestampedDoseRecord {
+  id: string;
+  date: string;
+  cycleDay: number | null;
+  phase: CyclePhase;
+  painSeverity: number;
+  systemicSeverity: number;
+  medicationName: string;
+  dosageMg: string;
+  dosageAmount?: string;
+  dosageUnit?: DosageUnit;
+  category: TreatmentCategory;
+  route: TreatmentRoute;
+  cadence?: TreatmentCadence;
+  intervalDays?: number;
+  cycleDays?: string;
+  timestamp?: string;
+  isBreakthrough: boolean;
+  relief: SymptomReliefOption;
 }
 
 export interface SystemicPhaseStat {
@@ -238,6 +364,7 @@ export interface ClinicalInsightsReport {
   aubHeavyReasons: string[];
   aubIrregularReasons: string[];
   intermenstrualDaysCount: number;
+  unscheduledBleedDays: UnscheduledBleedDay[];
   postcoitalDaysCount: number;
   isPmddPatternFlag: boolean;
   pmddConsecutiveCycles: number;
@@ -275,4 +402,5 @@ export interface ClinicalInsightsReport {
   cycles: CycleSummary[];
   annotatedDays: AnnotatedDay[];
   medicationEfficacy: MedicationEfficacyRow[];
+  timestampedDoses: TimestampedDoseRecord[];
 }

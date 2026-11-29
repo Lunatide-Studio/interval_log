@@ -33,6 +33,39 @@ function getCapacitorNotifications(): CapacitorLocalNotificationsPlugin | null {
   return null;
 }
 
+export function computeReminderNotificationId(
+  reminder: Pick<MedicationReminder, 'id' | 'time' | 'label' | 'notificationId'>,
+  usedIds?: Set<number>
+): number {
+  const MIN_ID = 10000;
+  const RANGE = 2000000000;
+
+  if (
+    typeof reminder.notificationId === 'number' &&
+    Number.isSafeInteger(reminder.notificationId) &&
+    reminder.notificationId > 0 &&
+    (!usedIds || !usedIds.has(reminder.notificationId))
+  ) {
+    usedIds?.add(reminder.notificationId);
+    return reminder.notificationId;
+  }
+
+  const seed = `${reminder.id}|${reminder.time}|${reminder.label}`;
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  let candidate = MIN_ID + ((hash >>> 0) % RANGE);
+  if (usedIds) {
+    while (usedIds.has(candidate)) {
+      candidate = candidate + 1 >= MIN_ID + RANGE ? MIN_ID : candidate + 1;
+    }
+    usedIds.add(candidate);
+  }
+  return candidate;
+}
+
 export const notificationService = {
   isWebNotificationSupported(): boolean {
     return typeof window !== 'undefined' && 'Notification' in window;
@@ -68,14 +101,19 @@ export const notificationService = {
       if (pending.notifications.length > 0) {
         await nativePlugin.cancel({ notifications: pending.notifications });
       }
-      const enabled = reminders.filter((r) => r.enabled);
+      const enabled = reminders
+        .filter((r) => r.enabled)
+        .slice()
+        .sort((a, b) => a.time.localeCompare(b.time));
       if (enabled.length === 0) return;
 
+      const usedIds = new Set<number>();
       await nativePlugin.schedule({
-        notifications: enabled.map((reminder, idx) => {
+        notifications: enabled.map((reminder) => {
           const [hourStr, minStr] = reminder.time.split(':');
+          const id = computeReminderNotificationId(reminder, usedIds);
           return {
-            id: 1000 + idx,
+            id,
             title: 'Interval Log',
             body: bodyText, // Never include medication names on lock screen
             schedule: {

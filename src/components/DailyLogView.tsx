@@ -19,8 +19,12 @@ import {
   POST_BLEED_SYMPTOM_LABELS,
   SYSTEMIC_BODY_ZONE_LABELS,
   SYSTEMIC_FLARE_LABELS,
+  TREATMENT_CADENCE_LABELS,
+  TREATMENT_CATEGORY_LABELS,
+  TREATMENT_ROUTE_LABELS,
   calculateDailyBleedMl,
   calculateDrspMean,
+  getNormalizedDayMedications,
   hasAnyLoggedData,
 } from '../services/clinicalAnalytics';
 import { DateStrip } from './DateStrip';
@@ -65,10 +69,18 @@ const LOG_TABS: {
 ];
 
 function buildSearchableText(log: DailyLog): string {
+  const normalizedMeds = getNormalizedDayMedications(log);
   const parts: string[] = [
     log.date,
     log.journalNotes ?? '',
-    ...log.medications.map((m) => `${m.name} ${m.dosageMg} ${m.relief} ${m.regimenType ?? ''}`),
+    ...normalizedMeds.map(
+      (m) =>
+        `${m.name} ${m.dosageMg} ${m.relief} ${m.regimenType ?? ''} ${
+          m.category ? TREATMENT_CATEGORY_LABELS[m.category] : ''
+        } ${m.route ? TREATMENT_ROUTE_LABELS[m.route] : ''} ${
+          m.cadence ? TREATMENT_CADENCE_LABELS[m.cadence] : ''
+        } ${m.isBreakthrough ? 'breakthrough prn as needed' : ''}`
+    ),
     ...log.pain.zones.map((z) => PELVIC_ZONE_LABELS[z]),
     ...(log.pain.systemicFlares ?? []).map((fl) => SYSTEMIC_FLARE_LABELS[fl]),
     ...(log.pain.systemicPainZones ?? []).map((z) => SYSTEMIC_BODY_ZONE_LABELS[z]),
@@ -194,11 +206,12 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
                           </span>
                           <span className="text-[var(--text-muted)] tabular-nums truncate">
                             {bleedMl} mL · Pain {log.pain.severity}/10 · DRSP {drspMean}
-                            {log.medications.length > 0
-                              ? ` · ${log.medications.length} med${
-                                  log.medications.length > 1 ? 's' : ''
-                                }`
-                              : ''}
+                            {(() => {
+                              const medCount = getNormalizedDayMedications(log).length;
+                              return medCount > 0
+                                ? ` · ${medCount} med${medCount > 1 ? 's' : ''}`
+                                : '';
+                            })()}
                           </span>
                         </div>
                         {note && (
@@ -325,6 +338,7 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
         <MedicationsTab
           selectedDate={selectedDate}
           medications={currentLog.medications}
+          allLogs={allLogs}
           onChangeMedications={(medications) =>
             onUpdateLog({
               ...currentLog,
@@ -343,6 +357,7 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
 
       {activeSubTab === 'journal' && (
         <JournalTab
+          key={selectedDate}
           selectedDate={selectedDate}
           notes={currentLog.journalNotes ?? ''}
           onChange={(journalNotes) =>
@@ -360,13 +375,25 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
               updatedAt: new Date().toISOString(),
             })
           }
+          clinicianSafetyFlag={Boolean(currentLog.clinicianSafetyFlag)}
+          clinicianSafetyTags={currentLog.clinicianSafetyTags ?? []}
+          clinicianSafetyNote={currentLog.clinicianSafetyNote ?? ''}
+          onChangeClinicianSafety={(update) =>
+            onUpdateLog({
+              ...currentLog,
+              clinicianSafetyFlag: update.clinicianSafetyFlag,
+              clinicianSafetyTags: update.clinicianSafetyTags,
+              clinicianSafetyNote: update.clinicianSafetyNote,
+              updatedAt: new Date().toISOString(),
+            })
+          }
         />
       )}
       {bulkToast && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md px-4 py-3 rounded-2xl shadow-lg flex items-center gap-2.5 text-xs font-semibold text-white"
+          className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md px-4 py-3 rounded-2xl shadow-lg flex items-center gap-2.5 text-xs font-semibold text-white"
           style={{ backgroundColor: 'var(--accent-primary)' }}
         >
           <CheckCircle2 className="w-4 h-4 shrink-0" />

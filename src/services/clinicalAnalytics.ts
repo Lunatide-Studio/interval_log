@@ -1,10 +1,12 @@
 import {
   AnnotatedDay,
+  BleedingContext,
   BleedingLog,
   ClinicalInsightsReport,
   CyclePhase,
   CycleSummary,
   DailyLog,
+  DosageUnit,
   HormonalCycleClue,
   LoggedMedication,
   MedicationEfficacyRow,
@@ -14,9 +16,15 @@ import {
   SystemicFlareType,
   SystemicPainZone,
   SystemicPhaseStat,
+  TimestampedDoseRecord,
+  TreatmentCadence,
+  TreatmentCategory,
+  TreatmentRoute,
+  UnscheduledBleedDay,
 } from '../types/health';
 
 export const BLEED_ML_WEIGHTS = {
+  liners: 2,
   padsRegular: 5,
   padsSuper: 10,
   padsOvernight: 15,
@@ -24,6 +32,11 @@ export const BLEED_ML_WEIGHTS = {
   tamponsRegular: 5,
   tamponsSuper: 10,
   tamponsSuperPlus: 12,
+  reusablePadLight: 3,
+  reusablePadRegular: 10,
+  reusablePadHeavy: 18,
+  periodUnderwearLight: 10,
+  periodUnderwearHeavy: 20,
 } as const;
 
 export const PELVIC_ZONE_LABELS: Record<PelvicPainZone, string> = {
@@ -80,6 +93,55 @@ export const PAIN_QUALITY_LABELS: Record<PainQualityType, string> = {
   tight_spasming: 'Tight / Spasming',
 };
 
+export const TREATMENT_CATEGORY_LABELS: Record<TreatmentCategory, string> = {
+  prescription: 'Prescription',
+  supplement: 'Supplement / Vitamin',
+  infusion: 'Infusion / Injection',
+  as_needed: 'As Needed',
+};
+
+export const TREATMENT_ROUTE_LABELS: Record<TreatmentRoute, string> = {
+  oral: 'Oral (Pill / Liquid)',
+  inhaler: 'Inhaler / Nebulizer',
+  injection: 'Injection',
+  infusion: 'Infusion (IV)',
+  patch: 'Patch',
+  topical: 'Topical',
+  suppository: 'Suppository',
+  other: 'Other',
+};
+
+export const TREATMENT_ROUTE_SHORT_LABELS: Record<TreatmentRoute, string> = {
+  oral: 'Oral',
+  inhaler: 'Inhaler / Neb',
+  injection: 'Injection',
+  infusion: 'Infusion',
+  patch: 'Patch',
+  topical: 'Topical',
+  suppository: 'Suppository',
+  other: 'Other',
+};
+
+export const TREATMENT_CADENCE_LABELS: Record<TreatmentCadence, string> = {
+  daily: 'Daily',
+  interval: 'Every X Days',
+  weekly: 'Weekly',
+  cyclic: 'Cycle Days',
+  as_needed: 'As Needed',
+};
+
+export const DOSAGE_UNITS: DosageUnit[] = [
+  'mg',
+  'mcg',
+  'g',
+  'mL',
+  'IU',
+  'units',
+  'patch',
+  'drops',
+  'other',
+];
+
 export function formatLocalDateISO(date: Date): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
@@ -108,6 +170,8 @@ export function createEmptyDailyLog(date: string): DailyLog {
   return {
     date,
     bleeding: {
+      bleedingContext: 'period',
+      liners: 0,
       padsRegular: 0,
       padsSuper: 0,
       padsOvernight: 0,
@@ -116,6 +180,11 @@ export function createEmptyDailyLog(date: string): DailyLog {
       tamponsSuper: 0,
       tamponsSuperPlus: 0,
       cupDiscMl: 0,
+      reusablePadLight: 0,
+      reusablePadRegular: 0,
+      reusablePadHeavy: 0,
+      periodUnderwearLight: 0,
+      periodUnderwearHeavy: 0,
       largeClots: false,
       intermenstrual: false,
       postcoital: false,
@@ -145,12 +214,16 @@ export function createEmptyDailyLog(date: string): DailyLog {
     medications: [],
     hormonalClues: [],
     journalNotes: '',
+    clinicianSafetyFlag: false,
+    clinicianSafetyTags: [],
+    clinicianSafetyNote: '',
     updatedAt: new Date().toISOString(),
   };
 }
 
 export function calculateDailyBleedMl(b: BleedingLog): number {
   return (
+    (b.liners ?? 0) * BLEED_ML_WEIGHTS.liners +
     b.padsRegular * BLEED_ML_WEIGHTS.padsRegular +
     b.padsSuper * BLEED_ML_WEIGHTS.padsSuper +
     b.padsOvernight * BLEED_ML_WEIGHTS.padsOvernight +
@@ -158,6 +231,11 @@ export function calculateDailyBleedMl(b: BleedingLog): number {
     b.tamponsRegular * BLEED_ML_WEIGHTS.tamponsRegular +
     b.tamponsSuper * BLEED_ML_WEIGHTS.tamponsSuper +
     b.tamponsSuperPlus * BLEED_ML_WEIGHTS.tamponsSuperPlus +
+    (b.reusablePadLight ?? 0) * BLEED_ML_WEIGHTS.reusablePadLight +
+    (b.reusablePadRegular ?? 0) * BLEED_ML_WEIGHTS.reusablePadRegular +
+    (b.reusablePadHeavy ?? 0) * BLEED_ML_WEIGHTS.reusablePadHeavy +
+    (b.periodUnderwearLight ?? 0) * BLEED_ML_WEIGHTS.periodUnderwearLight +
+    (b.periodUnderwearHeavy ?? 0) * BLEED_ML_WEIGHTS.periodUnderwearHeavy +
     Math.max(0, b.cupDiscMl)
   );
 }
@@ -182,11 +260,312 @@ export function calculatePostBleedPhysicalScore(log: DailyLog): number {
   return Number((1 + (raw10 / 10) * 5).toFixed(2));
 }
 
+export function resolveBleedingContext(b: BleedingLog): BleedingContext {
+  if (b.bleedingContext === 'intermenstrual' || b.bleedingContext === 'period') {
+    return b.bleedingContext;
+  }
+  return b.intermenstrual ? 'intermenstrual' : 'period';
+}
+
+export function formatCycleDayRanges(cycleDays: number[]): string {
+  if (cycleDays.length === 0) return '';
+  const sorted = Array.from(new Set(cycleDays)).sort((a, b) => a - b);
+  const ranges: string[] = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === prev + 1) {
+      prev = sorted[i];
+    } else {
+      ranges.push(start === prev ? `${start}` : `${start}–${prev}`);
+      start = sorted[i];
+      prev = sorted[i];
+    }
+  }
+  ranges.push(start === prev ? `${start}` : `${start}–${prev}`);
+  return ranges.join(', ');
+}
+
+export function parseDosageAmountAndUnit(rawDosage: string): {
+  dosageAmount: string;
+  dosageUnit: DosageUnit;
+} {
+  const trimmed = (rawDosage || '').trim();
+  if (!trimmed) return { dosageAmount: '', dosageUnit: 'mg' };
+  const match = /^([0-9]+(?:[.,/][0-9]+)?(?:\s*-\s*[0-9]+(?:[.,][0-9]+)?)?)\s*(mg|mcg|g|ml|iu|units?|patch(?:es)?|drops?)?/i.exec(
+    trimmed
+  );
+  if (!match) {
+    return { dosageAmount: trimmed, dosageUnit: 'other' };
+  }
+  const amount = match[1].trim();
+  const unitRaw = (match[2] || '').toLowerCase();
+  if (unitRaw === 'mg') return { dosageAmount: amount, dosageUnit: 'mg' };
+  if (unitRaw === 'mcg') return { dosageAmount: amount, dosageUnit: 'mcg' };
+  if (unitRaw === 'g') return { dosageAmount: amount, dosageUnit: 'g' };
+  if (unitRaw === 'ml') return { dosageAmount: amount, dosageUnit: 'mL' };
+  if (unitRaw === 'iu') return { dosageAmount: amount, dosageUnit: 'IU' };
+  if (unitRaw.startsWith('unit')) return { dosageAmount: amount, dosageUnit: 'units' };
+  if (unitRaw.startsWith('patch')) return { dosageAmount: amount, dosageUnit: 'patch' };
+  if (unitRaw.startsWith('drop')) return { dosageAmount: amount, dosageUnit: 'drops' };
+  return { dosageAmount: trimmed, dosageUnit: 'other' };
+}
+
+export function composeDosageString(
+  amount?: string,
+  unit?: DosageUnit,
+  fallbackDosageMg?: string
+): string {
+  const cleanAmount = (amount ?? '').trim();
+  if (cleanAmount) {
+    if (!unit || unit === 'other') return cleanAmount;
+    const lower = cleanAmount.toLowerCase();
+    if (lower.endsWith(unit.toLowerCase())) return cleanAmount;
+    return `${cleanAmount} ${unit}`;
+  }
+  return (fallbackDosageMg ?? '').trim();
+}
+
+export function formatCadenceSummary(
+  cadence?: TreatmentCadence,
+  intervalDays?: number,
+  cycleDays?: string
+): string {
+  if (!cadence) return '';
+  if (cadence === 'interval') {
+    return intervalDays && intervalDays > 0 ? `Every ${intervalDays} days` : 'Every X days';
+  }
+  if (cadence === 'cyclic') {
+    return cycleDays?.trim() ? `Cycle days ${cycleDays.trim()}` : 'Cycle days';
+  }
+  return TREATMENT_CADENCE_LABELS[cadence];
+}
+
+export function resolveTreatmentCategory(item: {
+  category?: TreatmentCategory;
+  regimenType?: 'daily' | 'prn';
+  isBreakthrough?: boolean;
+  route?: TreatmentRoute;
+}): TreatmentCategory {
+  if (item.category) return item.category;
+  if (item.route === 'infusion' || item.route === 'injection') return 'infusion';
+  if (item.isBreakthrough || item.regimenType === 'prn') return 'as_needed';
+  return 'prescription';
+}
+
+export function resolveTreatmentRoute(item: {
+  route?: TreatmentRoute;
+  category?: TreatmentCategory;
+}): TreatmentRoute {
+  if (item.route) return item.route;
+  if (item.category === 'infusion') return 'infusion';
+  return 'oral';
+}
+
+export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
+  const result: LoggedMedication[] = [];
+  const seenIds = new Set<string>();
+
+  const rawMeds = Array.isArray(log.medications) ? (log.medications as unknown[]) : [];
+  rawMeds.forEach((raw, idx) => {
+    if (typeof raw === 'string') {
+      const name = raw.trim();
+      if (!name) return;
+      const id = `legacy-str-${log.date}-${idx}`;
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        result.push({
+          id,
+          name,
+          dosageMg: '',
+          dosageAmount: '',
+          dosageUnit: 'mg',
+          relief: 'too_soon',
+          regimenType: 'daily',
+          isBreakthrough: false,
+          category: 'prescription',
+          route: 'oral',
+          cadence: 'daily',
+        });
+      }
+      return;
+    }
+
+    if (raw && typeof raw === 'object') {
+      const item = raw as Partial<LoggedMedication> & { medicationName?: string; dose?: string };
+      const name = (item.name ?? item.medicationName ?? '').trim();
+      if (!name) return;
+      const id = item.id || `med-${log.date}-${idx}`;
+      const isBreakthrough =
+        typeof item.isBreakthrough === 'boolean'
+          ? item.isBreakthrough
+          : item.regimenType === 'prn' || item.category === 'as_needed';
+      const regimenType = item.regimenType ?? (isBreakthrough ? 'prn' : 'daily');
+      const rawDose = (item.dosageMg ?? item.dose ?? '').trim();
+      const parsed = parseDosageAmountAndUnit(rawDose);
+      const dosageAmount = (item.dosageAmount ?? parsed.dosageAmount).trim();
+      const dosageUnit = item.dosageUnit ?? parsed.dosageUnit;
+      const dosageMg = composeDosageString(item.dosageAmount, item.dosageUnit, rawDose);
+      const category = resolveTreatmentCategory({
+        category: item.category,
+        regimenType,
+        isBreakthrough,
+        route: item.route,
+      });
+      const route = resolveTreatmentRoute({ route: item.route, category });
+      const cadence: TreatmentCadence =
+        item.cadence ?? (isBreakthrough ? 'as_needed' : 'daily');
+
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        result.push({
+          id,
+          name,
+          dosageMg,
+          dosageAmount,
+          dosageUnit,
+          relief: item.relief ?? 'too_soon',
+          regimenType,
+          timestamp: item.timestamp,
+          isBreakthrough,
+          category,
+          route,
+          cadence,
+          intervalDays: item.intervalDays,
+          cycleDays: item.cycleDays,
+        });
+      }
+    }
+  });
+
+  if (Array.isArray(log.medicationLogs)) {
+    log.medicationLogs.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object') return;
+      const name = (entry.medicationName ?? '').trim();
+      if (!name) return;
+      const id = entry.id || `medlog-${log.date}-${idx}`;
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+      const isBreakthrough =
+        typeof entry.isBreakthrough === 'boolean'
+          ? entry.isBreakthrough
+          : entry.regimenType === 'prn' || entry.category === 'as_needed';
+      const regimenType = entry.regimenType ?? (isBreakthrough ? 'prn' : 'daily');
+      const rawDose = (entry.dose ?? '').trim();
+      const parsed = parseDosageAmountAndUnit(rawDose);
+      const dosageAmount = (entry.dosageAmount ?? parsed.dosageAmount).trim();
+      const dosageUnit = entry.dosageUnit ?? parsed.dosageUnit;
+      const dosageMg = composeDosageString(entry.dosageAmount, entry.dosageUnit, rawDose);
+      const category = resolveTreatmentCategory({
+        category: entry.category,
+        regimenType,
+        isBreakthrough,
+        route: entry.route,
+      });
+      const route = resolveTreatmentRoute({ route: entry.route, category });
+      const cadence: TreatmentCadence =
+        entry.cadence ?? (isBreakthrough ? 'as_needed' : 'daily');
+
+      result.push({
+        id,
+        name,
+        dosageMg,
+        dosageAmount,
+        dosageUnit,
+        relief: entry.relief ?? 'too_soon',
+        regimenType,
+        timestamp: entry.timestamp,
+        isBreakthrough,
+        category,
+        route,
+        cadence,
+        intervalDays: entry.intervalDays,
+        cycleDays: entry.cycleDays,
+      });
+    });
+  }
+
+  return result;
+}
+
+export function parseDoseTimestampMs(
+  timestamp?: string,
+  fallbackDate?: string
+): number | null {
+  if (!timestamp) return null;
+  const trimmed = timestamp.trim();
+  if (!trimmed) return null;
+
+  const hhmmMatch = /^(\d{1,2}):(\d{2})$/.exec(trimmed);
+  if (hhmmMatch) {
+    const hh = Number(hhmmMatch[1]);
+    const mm = Number(hhmmMatch[2]);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+    const base = fallbackDate ? parseISODateLocal(fallbackDate) : new Date();
+    base.setHours(hh, mm, 0, 0);
+    return base.getTime();
+  }
+
+  const parsed = Date.parse(trimmed);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+export function formatDoseTime24h(timestamp?: string): string {
+  if (!timestamp) return '';
+  const trimmed = timestamp.trim();
+  const hhmmMatch = /^(\d{1,2}):(\d{2})$/.exec(trimmed);
+  if (hhmmMatch) {
+    return `${hhmmMatch[1].padStart(2, '0')}:${hhmmMatch[2]}`;
+  }
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) return '';
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function formatDoseTime12h(timestamp?: string): string {
+  const time24 = formatDoseTime24h(timestamp);
+  if (!time24) return '';
+  const [hh, mm] = time24.split(':').map(Number);
+  const period = hh >= 12 ? 'PM' : 'AM';
+  const hour12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${hour12}:${String(mm).padStart(2, '0')} ${period}`;
+}
+
+export function formatTimeSinceDose(timestamp: string, nowMs = Date.now()): string {
+  const ms = parseDoseTimestampMs(timestamp);
+  if (ms === null) return '';
+  const diffMs = nowMs - ms;
+  if (diffMs < 0) return 'Scheduled';
+  const totalMinutes = Math.floor(diffMs / 60000);
+  if (totalMinutes < 1) return 'Just now';
+  if (totalMinutes < 60) return `${totalMinutes}m ago`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMins = totalMinutes % 60;
+  if (totalHours < 24) {
+    return remMins > 0 ? `${totalHours}h ${remMins}m ago` : `${totalHours}h ago`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h ago` : `${days}d ago`;
+}
+
+export function buildTimestampForDate(
+  dateISO: string,
+  hours: number,
+  minutes: number
+): string {
+  const dt = parseISODateLocal(dateISO);
+  dt.setHours(hours, minutes, 0, 0);
+  return dt.toISOString();
+}
+
 export function hasAnyLoggedData(log: DailyLog): boolean {
   const bleedMl = calculateDailyBleedMl(log.bleeding);
   const hasBleedFlags =
     log.bleeding.largeClots ||
     log.bleeding.intermenstrual ||
+    log.bleeding.bleedingContext === 'intermenstrual' ||
     log.bleeding.postcoital;
   const hasPain =
     log.pain.severity > 0 ||
@@ -210,10 +589,23 @@ export function hasAnyLoggedData(log: DailyLog): boolean {
     log.mood.moodSwings > 1 ||
     log.mood.irritability > 1 ||
     log.mood.interferedWithDailyLife;
-  const hasMeds = log.medications.length > 0;
+  const hasMeds = getNormalizedDayMedications(log).length > 0;
   const hasClues = (log.hormonalClues?.length ?? 0) > 0;
   const hasNotes = (log.journalNotes?.trim().length ?? 0) > 0;
-  return bleedMl > 0 || hasBleedFlags || hasPain || hasMood || hasMeds || hasClues || hasNotes;
+  const hasSafetyNote =
+    Boolean(log.clinicianSafetyFlag) ||
+    (log.clinicianSafetyTags?.length ?? 0) > 0 ||
+    (log.clinicianSafetyNote?.trim().length ?? 0) > 0;
+  return (
+    bleedMl > 0 ||
+    hasBleedFlags ||
+    hasPain ||
+    hasMood ||
+    hasMeds ||
+    hasClues ||
+    hasNotes ||
+    hasSafetyNote
+  );
 }
 
 export function analyzeClinicalInsights(
@@ -246,6 +638,7 @@ export function analyzeClinicalInsights(
       aubHeavyReasons: [],
       aubIrregularReasons: [],
       intermenstrualDaysCount: 0,
+      unscheduledBleedDays: [],
       postcoitalDaysCount: 0,
       isPmddPatternFlag: false,
       pmddConsecutiveCycles: 0,
@@ -283,6 +676,7 @@ export function analyzeClinicalInsights(
       cycles: [],
       annotatedDays: [],
       medicationEfficacy: [],
+      timestampedDoses: [],
     };
   }
 
@@ -295,8 +689,15 @@ export function analyzeClinicalInsights(
     const date = addDaysISO(startDate, i);
     const log = logsRecord[date] ?? createEmptyDailyLog(date);
     const bleedMl = calculateDailyBleedMl(log.bleeding);
-    // Distinguish true menstrual bleed vs isolated intermenstrual spotting
-    const isPrimaryBleed = bleedMl > 0 && !(log.bleeding.intermenstrual && bleedMl <= 10);
+    // Cycle Day 1 only triggers on primary menstrual period bleeds; any bleed explicitly tagged
+    // 'intermenstrual' (regardless of flow volume) or legacy intermenstrual spotting never resets Cycle Day 1.
+    const isExplicitIntermenstrual = log.bleeding.bleedingContext === 'intermenstrual';
+    const isLegacyIntermenstrualSpotting =
+      log.bleeding.bleedingContext === undefined &&
+      log.bleeding.intermenstrual &&
+      bleedMl <= 10;
+    const isPrimaryBleed =
+      bleedMl > 0 && !isExplicitIntermenstrual && !isLegacyIntermenstrualSpotting;
     timeline.push({ date, log, bleedMl, isPrimaryBleed });
   }
 
@@ -369,16 +770,24 @@ export function analyzeClinicalInsights(
       }
     }
 
-    // Sum totalBleedMl & largeClotDays across full cycle, plus Adenomyosis bleed-day clues
+    // Sum totalBleedMl, unscheduled/intermenstrual bleeding, & largeClotDays across full cycle
     let totalBleedMl = 0;
+    let unscheduledBleedMl = 0;
+    const unscheduledCycleDays: number[] = [];
     let largeClotDays = 0;
     let hasSevereSuprapubicOnBleedDay = false;
     let hasPelvicHeavinessOnBleedDay = false;
 
     for (let idx = startIdx; idx <= endIdx; idx++) {
       const day = timeline[idx];
+      const cycleDay = idx - startIdx + 1;
+      const isUnscheduled =
+        day.log.bleeding.bleedingContext === 'intermenstrual' || day.log.bleeding.intermenstrual;
       if (day.log.bleeding.largeClots) largeClotDays++;
-      if (day.bleedMl > 0 && !day.log.bleeding.intermenstrual) {
+      if (isUnscheduled && (day.bleedMl > 0 || day.log.bleeding.intermenstrual)) {
+        unscheduledCycleDays.push(cycleDay);
+        unscheduledBleedMl += day.bleedMl;
+      } else if (day.bleedMl > 0 && (day.log.bleeding.bleedingContext ?? 'period') === 'period') {
         totalBleedMl += day.bleedMl;
       }
       if (day.bleedMl > 0 || day.isPrimaryBleed) {
@@ -572,6 +981,9 @@ export function analyzeClinicalInsights(
       lengthDays,
       bleedDurationDays,
       totalBleedMl,
+      unscheduledBleedDaysCount: unscheduledCycleDays.length,
+      unscheduledCycleDays,
+      unscheduledBleedMl,
       largeClotDays,
       lutealDrspMean,
       earlyBleedDrspMean,
@@ -633,22 +1045,46 @@ export function analyzeClinicalInsights(
   if (hasMultiDayLargeClots) hmbReasons.push('clots > 2.5 cm across multiple days');
   const hmbReason = hmbReasons.length > 0 ? hmbReasons.join(' and ') : null;
 
-  // Combined Abnormal Uterine Bleeding (FIGO AUB / PALM-COEIN — Heavy & Irregular / Intermenstrual)
+  // Combined Abnormal Uterine Bleeding (FIGO AUB-IMB / PALM-COEIN — Heavy & Irregular / Intermenstrual)
   let totalLargeClotDays = 0;
   let intermenstrualDaysCount = 0;
   let postcoitalDaysCount = 0;
-  let unscheduledBleedDaysCount = 0;
+  let unscheduledEventDaysCount = 0;
   for (const d of loggedDates) {
     const b = logsRecord[d].bleeding;
+    const isIntermenstrualDay = b.bleedingContext === 'intermenstrual' || b.intermenstrual;
     if (b.largeClots) totalLargeClotDays++;
-    if (b.intermenstrual) intermenstrualDaysCount++;
+    if (isIntermenstrualDay) intermenstrualDaysCount++;
     if (b.postcoital) postcoitalDaysCount++;
-    if (b.intermenstrual || b.postcoital) unscheduledBleedDaysCount++;
+    if (isIntermenstrualDay || b.postcoital) unscheduledEventDaysCount++;
   }
 
+  const unscheduledBleedDays: UnscheduledBleedDay[] = [];
+  for (const day of annotatedDays) {
+    if (!hasAnyLoggedData(day.log)) continue;
+    const b = day.log.bleeding;
+    const isIntermenstrualDay = b.bleedingContext === 'intermenstrual' || b.intermenstrual;
+    if (isIntermenstrualDay) {
+      unscheduledBleedDays.push({
+        date: day.date,
+        cycleNumber: day.cycleNumber,
+        cycleDay: day.cycleDay,
+        bleedMl: day.bleedMl,
+      });
+    }
+  }
+
+  const peakTotalUterineMl = cycles.reduce(
+    (max, c) => Math.max(max, c.totalBleedMl + c.unscheduledBleedMl),
+    0
+  );
   const aubHeavyReasons: string[] = [];
   if (hasHighVolumeCycle) {
     aubHeavyReasons.push(`cycle loss > 80 mL (peak ${maxCycleBleedMl ?? 0} mL)`);
+  } else if (peakTotalUterineMl > 80) {
+    aubHeavyReasons.push(
+      `combined menstrual + unscheduled loss > 80 mL (peak ${peakTotalUterineMl} mL)`
+    );
   }
   if (totalLargeClotDays >= 1) {
     aubHeavyReasons.push(`large clots > 2.5 cm (${totalLargeClotDays}d)`);
@@ -668,10 +1104,10 @@ export function analyzeClinicalInsights(
   ) {
     aubIrregularReasons.push(`cycle-to-cycle variation ${cycleVariationDays} days (> 9 days)`);
   }
-  if (unscheduledBleedDaysCount >= 2) {
+  if (unscheduledEventDaysCount >= 2) {
     const parts: string[] = [];
     if (intermenstrualDaysCount > 0) {
-      parts.push(`intermenstrual spotting (${intermenstrualDaysCount}d)`);
+      parts.push(`intermenstrual/unscheduled bleeding (${intermenstrualDaysCount}d)`);
     }
     if (postcoitalDaysCount > 0) {
       parts.push(`postcoital bleeding (${postcoitalDaysCount}d)`);
@@ -987,11 +1423,13 @@ export function analyzeClinicalInsights(
     }
   }
 
-  // Medication efficacy summary + Breakthrough / PRN Rescue Dose frequency
+  // Medication efficacy summary + Breakthrough / As-Needed Rescue Dose frequency
   const medMap = new Map<
     string,
     {
       dosages: Set<string>;
+      categories: Set<TreatmentCategory>;
+      routes: Set<TreatmentRoute>;
       totalLogs: number;
       dailyCount: number;
       prnCount: number;
@@ -1004,22 +1442,52 @@ export function analyzeClinicalInsights(
 
   let prnRescueDaysCount = 0;
   let prnRescueTotalDoses = 0;
+  const timestampedDoses: TimestampedDoseRecord[] = [];
+  const annotatedByDate = new Map(annotatedDays.map((d) => [d.date, d]));
 
   for (const d of loggedDates) {
     const log = logsRecord[d];
+    const ann = annotatedByDate.get(d);
+    const dayMeds = getNormalizedDayMedications(log);
     let dayHasPrn = false;
-    for (const m of log.medications) {
+    for (const m of dayMeds) {
       const key = m.name.trim();
       if (!key) continue;
-      const regimen = m.regimenType ?? 'daily';
-      if (regimen === 'prn') {
+      const isBreakthrough =
+        m.isBreakthrough === true || m.regimenType === 'prn' || m.category === 'as_needed';
+      const category = m.category ?? (isBreakthrough ? 'as_needed' : 'prescription');
+      const route = m.route ?? (category === 'infusion' ? 'infusion' : 'oral');
+      if (isBreakthrough) {
         dayHasPrn = true;
         prnRescueTotalDoses++;
       }
 
+      timestampedDoses.push({
+        id: m.id,
+        date: d,
+        cycleDay: ann?.cycleDay ?? null,
+        phase: ann?.phase ?? 'Unclassified',
+        painSeverity: log.pain.severity,
+        systemicSeverity: log.pain.systemicSeverity ?? 0,
+        medicationName: key,
+        dosageMg: m.dosageMg.trim(),
+        dosageAmount: m.dosageAmount,
+        dosageUnit: m.dosageUnit,
+        category,
+        route,
+        cadence: m.cadence,
+        intervalDays: m.intervalDays,
+        cycleDays: m.cycleDays,
+        timestamp: m.timestamp,
+        isBreakthrough,
+        relief: m.relief,
+      });
+
       if (!medMap.has(key)) {
         medMap.set(key, {
           dosages: new Set(),
+          categories: new Set(),
+          routes: new Set(),
           totalLogs: 0,
           dailyCount: 0,
           prnCount: 0,
@@ -1031,8 +1499,10 @@ export function analyzeClinicalInsights(
       }
       const entry = medMap.get(key)!;
       if (m.dosageMg.trim()) entry.dosages.add(m.dosageMg.trim());
+      entry.categories.add(category);
+      entry.routes.add(route);
       entry.totalLogs++;
-      if (regimen === 'prn') entry.prnCount++;
+      if (isBreakthrough) entry.prnCount++;
       else entry.dailyCount++;
 
       if (m.relief === 'yes') entry.yes++;
@@ -1043,6 +1513,13 @@ export function analyzeClinicalInsights(
     if (dayHasPrn) prnRescueDaysCount++;
   }
 
+  timestampedDoses.sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    const ta = parseDoseTimestampMs(a.timestamp, a.date) ?? 0;
+    const tb = parseDoseTimestampMs(b.timestamp, b.date) ?? 0;
+    return ta - tb;
+  });
+
   const avgPrnRescueDaysPerCycle =
     cycles.length > 0
       ? Number((prnRescueDaysCount / cycles.length).toFixed(1))
@@ -1052,6 +1529,8 @@ export function analyzeClinicalInsights(
     .map(([name, stats]) => ({
       name,
       dosages: Array.from(stats.dosages),
+      categories: Array.from(stats.categories),
+      routes: Array.from(stats.routes),
       totalLogs: stats.totalLogs,
       dailyCount: stats.dailyCount,
       prnCount: stats.prnCount,
@@ -1084,6 +1563,7 @@ export function analyzeClinicalInsights(
     aubHeavyReasons,
     aubIrregularReasons,
     intermenstrualDaysCount,
+    unscheduledBleedDays,
     postcoitalDaysCount,
     isPmddPatternFlag,
     pmddConsecutiveCycles: maxConsecutivePmdd,
@@ -1121,17 +1601,19 @@ export function analyzeClinicalInsights(
     cycles,
     annotatedDays,
     medicationEfficacy,
+    timestampedDoses,
   };
 }
 
 export type BulkFlowLevel = 'spotting' | 'light' | 'medium' | 'heavy';
-export type BulkFlowPattern = 'uniform' | 'taper';
+export type BulkFlowPattern = 'uniform' | 'taper' | 'irregular';
 
 export interface BulkLogCycleDaysOptions {
   startDate: string;
   endDate: string;
   pattern: BulkFlowPattern;
   uniformFlow: BulkFlowLevel;
+  bleedingContext?: BleedingContext;
   includeBaselineCramping: boolean;
   includeSavedRegimen: boolean;
   savedRegimen: SavedRegimenItem[];
@@ -1162,12 +1644,29 @@ export function getFlowLevelForTaperDay(index: number, totalDays: number): BulkF
   return index <= peakEnd ? 'heavy' : 'light';
 }
 
+const IRREGULAR_FLOW_SEQUENCE: readonly BulkFlowLevel[] = [
+  'light',
+  'heavy',
+  'spotting',
+  'heavy',
+  'light',
+  'medium',
+  'spotting',
+  'heavy',
+  'medium',
+];
+
+export function getFlowLevelForIrregularDay(index: number): BulkFlowLevel {
+  return IRREGULAR_FLOW_SEQUENCE[index % IRREGULAR_FLOW_SEQUENCE.length];
+}
+
 export function applyFlowLevelToBleedingLog(
   existing: BleedingLog,
   level: BulkFlowLevel
 ): BleedingLog {
   const base: BleedingLog = {
     ...existing,
+    liners: 0,
     padsRegular: 0,
     padsSuper: 0,
     padsOvernight: 0,
@@ -1176,6 +1675,11 @@ export function applyFlowLevelToBleedingLog(
     tamponsSuper: 0,
     tamponsSuperPlus: 0,
     cupDiscMl: 0,
+    reusablePadLight: 0,
+    reusablePadRegular: 0,
+    reusablePadHeavy: 0,
+    periodUnderwearLight: 0,
+    periodUnderwearHeavy: 0,
   };
   switch (level) {
     case 'spotting':
@@ -1193,8 +1697,16 @@ export function buildBulkUpdatedLogs(
   existingLogs: Record<string, DailyLog>,
   options: BulkLogCycleDaysOptions
 ): { nextLogs: Record<string, DailyLog>; updatedCount: number } {
-  const { startDate, endDate, pattern, uniformFlow, includeBaselineCramping, includeSavedRegimen, savedRegimen } =
-    options;
+  const {
+    startDate,
+    endDate,
+    pattern,
+    uniformFlow,
+    bleedingContext = 'period',
+    includeBaselineCramping,
+    includeSavedRegimen,
+    savedRegimen,
+  } = options;
   if (!startDate || !endDate || startDate > endDate) {
     return { nextLogs: existingLogs, updatedCount: 0 };
   }
@@ -1210,17 +1722,28 @@ export function buildBulkUpdatedLogs(
     const date = addDaysISO(startDate, i);
     const existing = nextLogs[date] ?? createEmptyDailyLog(date);
     const level =
-      pattern === 'taper' ? getFlowLevelForTaperDay(i, dayCount) : uniformFlow;
+      pattern === 'taper'
+        ? getFlowLevelForTaperDay(i, dayCount)
+        : pattern === 'irregular'
+          ? getFlowLevelForIrregularDay(i)
+          : uniformFlow;
 
-    const nextBleeding = applyFlowLevelToBleedingLog(existing.bleeding, level);
+    const nextBleeding: BleedingLog = {
+      ...applyFlowLevelToBleedingLog(existing.bleeding, level),
+      bleedingContext,
+      intermenstrual: bleedingContext === 'intermenstrual',
+    };
     const nextPain =
       includeBaselineCramping && existing.pain.severity === 0
         ? { ...existing.pain, severity: 4 }
         : existing.pain;
 
-    const nextMeds: LoggedMedication[] = [...existing.medications];
+    const nextMeds: LoggedMedication[] = [...getNormalizedDayMedications(existing)];
     if (includeSavedRegimen && savedRegimen.length > 0) {
       for (const item of savedRegimen) {
+        const isDaily =
+          item.cadence ? item.cadence === 'daily' : item.regimenType === 'daily';
+        if (!isDaily) continue;
         const alreadyLogged = nextMeds.some(
           (m) =>
             m.name.trim().toLowerCase() === item.name.trim().toLowerCase() &&
@@ -1231,8 +1754,16 @@ export function buildBulkUpdatedLogs(
             id: `med-bulk-${date}-${item.id}-${Math.random().toString(36).slice(2, 6)}`,
             name: item.name,
             dosageMg: item.dosageMg,
+            dosageAmount: item.dosageAmount,
+            dosageUnit: item.dosageUnit,
             relief: 'too_soon',
             regimenType: item.regimenType,
+            isBreakthrough: item.regimenType === 'prn' || item.category === 'as_needed',
+            category: item.category ?? 'prescription',
+            route: item.route ?? 'oral',
+            cadence: item.cadence ?? 'daily',
+            intervalDays: item.intervalDays,
+            cycleDays: item.cycleDays,
           });
         }
       }

@@ -1,15 +1,21 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Download,
   KeyRound,
   Lock,
   Moon,
+  Share,
+  Smartphone,
   Sun,
   Trash2,
-  AlertTriangle,
 } from 'lucide-react';
 import { THEME_SWATCHES } from '../data/themes';
 import { ThemeIntensity, ThemePreference } from '../types/health';
+import { usePWAInstall } from '../hooks/usePWAInstall';
 
 const INTENSITY_OPTIONS: { id: ThemeIntensity; label: string; desc: string }[] = [
   { id: 'subtle', label: 'Subtle', desc: 'Minimal tint' },
@@ -42,6 +48,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [pinMsg, setPinMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [dataMsg, setDataMsg] = useState<string | null>(null);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [iphoneInstallExpanded, setIphoneInstallExpanded] = useState(false);
+  const { isInstallable, isInstalled, install } = usePWAInstall();
 
   const handlePinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -336,6 +344,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
 
           {dataMsg && <p className="text-xs text-[var(--accent-text)] font-medium">{dataMsg}</p>}
+        </section>
+
+        {/* About / App Info & Offline PWA Installation */}
+        <section className="card-surface rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                About &amp; App Info
+              </h2>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
+                Interval Log · v1.3.0 · 100% Offline Encrypted Vault
+              </p>
+            </div>
+            {isInstalled && (
+              <span
+                className="px-2.5 py-1 rounded-lg text-[11px] font-semibold shrink-0"
+                style={{
+                  backgroundColor: 'var(--accent-soft-bg)',
+                  color: 'var(--accent-text)',
+                  border: '1px solid var(--accent-border)',
+                }}
+              >
+                Offline App Installed
+              </span>
+            )}
+          </div>
+
+          {isInstallable && !isInstalled && (
+            <button
+              type="button"
+              onClick={() => void install()}
+              className="w-full min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-2"
+              style={{ backgroundColor: 'var(--accent-primary)' }}
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              Install App for Offline Use
+            </button>
+          )}
+
+          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setIphoneInstallExpanded((prev) => !prev)}
+              aria-expanded={iphoneInstallExpanded}
+              className="w-full min-h-[48px] px-3.5 py-3 flex items-center justify-between gap-3 text-left"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Smartphone className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  Install on iPhone (Free Offline App)
+                </span>
+              </div>
+              {iphoneInstallExpanded ? (
+                <ChevronUp className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+              )}
+            </button>
+
+            {iphoneInstallExpanded && (
+              <div className="px-3.5 pb-3.5 pt-2.5 border-t border-[var(--border-hairline)] space-y-2.5">
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                  Open this page in Safari, tap the Share button, and choose &apos;Add to Home
+                  Screen&apos; for full-screen offline use.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                  <span className="px-2 py-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+                    1. Open in Safari
+                  </span>
+                  <span className="px-2 py-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] inline-flex items-center gap-1">
+                    2. Tap <Share className="w-3 h-3 text-[var(--accent-text)]" /> Share
+                  </span>
+                  <span className="px-2 py-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+                    3. Add to Home Screen
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
         </section>
       </div>
 

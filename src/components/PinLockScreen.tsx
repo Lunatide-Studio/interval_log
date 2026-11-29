@@ -4,7 +4,7 @@ import { AppIcon } from './AppIcon';
 
 interface PinLockScreenProps {
   mode: 'create' | 'unlock';
-  onCreatePin: (pin: string) => Promise<void>;
+  onCreatePin: (pin: string, preferredName?: string) => Promise<void>;
   onUnlockPin: (pin: string) => Promise<boolean>;
   onResetVault: () => Promise<void>;
   lockReason?: string | null;
@@ -20,6 +20,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   const [step, setStep] = useState<'enter' | 'confirm'>('enter');
   const [pin, setPin] = useState('');
   const [firstPin, setFirstPin] = useState('');
+  const [preferredName, setPreferredName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
@@ -27,6 +28,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   useEffect(() => {
     setPin('');
     setFirstPin('');
+    setPreferredName('');
     setStep('enter');
     setError(null);
   }, [mode]);
@@ -62,7 +64,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
       }
       setIsBusy(true);
       try {
-        await onCreatePin(pin);
+        await onCreatePin(pin, preferredName.trim());
       } catch {
         setError('Could not initialize encrypted storage.');
       } finally {
@@ -90,6 +92,10 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (showResetConfirm) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        return;
+      }
       if (/^[0-9]$/.test(e.key)) {
         handleDigit(e.key);
       } else if (e.key === 'Backspace') {
@@ -115,7 +121,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
       : lockReason || 'Your local records remain encrypted until unlocked.';
 
   return (
-    <div className="min-h-dvh flex flex-col items-center justify-center px-4 py-6 pt-safe pb-safe bg-[var(--bg-app)] text-[var(--text-primary)]">
+    <div className="min-h-dvh flex flex-col items-center justify-center px-4 pt-[max(1.5rem,env(safe-area-inset-top,0px))] pb-[max(1.5rem,env(safe-area-inset-bottom,0px))] bg-[var(--bg-app)] text-[var(--text-primary)]">
       <div className="w-full max-w-sm rounded-3xl card-surface p-6">
         {/* Discreet Header — zero clinical terminology */}
         <div className="flex flex-col items-center text-center mb-6">
@@ -130,6 +136,31 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
             Personal Pattern &amp; Interval Tracker
           </p>
         </div>
+
+        {/* Optional Name/Initials during initial vault setup */}
+        {mode === 'create' && (
+          <div className="mb-5 text-left">
+            <label
+              htmlFor="initial-preferred-name"
+              className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
+            >
+              Preferred Name or Initials (Optional)
+            </label>
+            <input
+              id="initial-preferred-name"
+              type="text"
+              maxLength={40}
+              value={preferredName}
+              onChange={(e) => setPreferredName(e.target.value)}
+              disabled={isBusy}
+              placeholder="e.g., Alex or A.M."
+              className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+            />
+            <p className="text-[11px] text-[var(--text-muted)] mt-1 leading-snug">
+              Encrypted locally on your device. Leave blank to stay anonymous.
+            </p>
+          </div>
+        )}
 
         {/* Prompt & PIN dots */}
         <div className="text-center mb-5">

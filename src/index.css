@@ -72,6 +72,10 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+.pb-nav-safe {
+  padding-bottom: calc(6rem + env(safe-area-inset-bottom, 0px));
+}
+
 /* Touch-friendly range slider with rich multi-tone track and thumb */
 input[type='range'].clinical-slider {
   -webkit-appearance: none;

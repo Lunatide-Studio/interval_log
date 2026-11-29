@@ -89,7 +89,10 @@ export function installAppFavicons(): void {
       if (!ctx) return;
       ctx.drawImage(img, 0, 0, 512, 512);
       const pngDataUri = canvas.toDataURL('image/png');
-      upsertLink('apple-touch-icon', 'image/png', pngDataUri);
+      const existingAppleIcon = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+      if (!existingAppleIcon) {
+        upsertLink('apple-touch-icon', 'image/png', pngDataUri);
+      }
       upsertLink('icon', 'image/png', pngDataUri);
     } catch {
       // Retain SVG favicon fallback if canvas export is unavailable

@@ -1,6 +1,6 @@
-import React from 'react';
-import { BookOpen, Eraser, Lock, Sparkles } from 'lucide-react';
-import { HormonalCycleClue } from '../../types/health';
+import React, { useEffect, useState } from 'react';
+import { BookOpen, ChevronDown, ChevronUp, Eraser, Lock, Shield, Sparkles } from 'lucide-react';
+import { ClinicianSafetyTag, HormonalCycleClue } from '../../types/health';
 import { HORMONAL_CLUE_LABELS } from '../../services/clinicalAnalytics';
 
 interface JournalTabProps {
@@ -9,6 +9,14 @@ interface JournalTabProps {
   onChange: (notes: string) => void;
   hormonalClues: HormonalCycleClue[];
   onChangeHormonalClues: (clues: HormonalCycleClue[]) => void;
+  clinicianSafetyFlag: boolean;
+  clinicianSafetyTags: ClinicianSafetyTag[];
+  clinicianSafetyNote: string;
+  onChangeClinicianSafety: (update: {
+    clinicianSafetyFlag: boolean;
+    clinicianSafetyTags: ClinicianSafetyTag[];
+    clinicianSafetyNote: string;
+  }) => void;
 }
 
 const MAX_JOURNAL_CHARS = 1000;
@@ -53,13 +61,66 @@ const QUICK_PROMPTS = [
   'Missed work / rest needed',
 ];
 
+const SAFETY_CONTEXT_TAGS: ClinicianSafetyTag[] = [
+  'Medication / care interference',
+  'Contraceptive coercion',
+  'Home / relationship safety concern',
+  'Request private room / speak alone',
+];
+
 export const JournalTab: React.FC<JournalTabProps> = ({
   selectedDate,
   notes,
   onChange,
   hormonalClues,
   onChangeHormonalClues,
+  clinicianSafetyFlag,
+  clinicianSafetyTags,
+  clinicianSafetyNote,
+  onChangeClinicianSafety,
 }) => {
+  const [safetyExpanded, setSafetyExpanded] = useState(false);
+
+  // Always re-collapse when changing dates so sensitive text is never exposed on-screen
+  useEffect(() => {
+    setSafetyExpanded(false);
+  }, [selectedDate]);
+
+  const hasSavedSafetyEntry =
+    clinicianSafetyFlag ||
+    clinicianSafetyTags.length > 0 ||
+    clinicianSafetyNote.trim().length > 0;
+
+  const toggleSafetyTag = (tag: ClinicianSafetyTag) => {
+    const exists = clinicianSafetyTags.includes(tag);
+    const nextTags = exists
+      ? clinicianSafetyTags.filter((t) => t !== tag)
+      : [...clinicianSafetyTags, tag];
+    const nextFlag = nextTags.length > 0 || clinicianSafetyNote.trim().length > 0;
+    onChangeClinicianSafety({
+      clinicianSafetyFlag: nextFlag,
+      clinicianSafetyTags: nextTags,
+      clinicianSafetyNote,
+    });
+  };
+
+  const handleSafetyNoteChange = (nextNote: string) => {
+    const nextFlag = clinicianSafetyTags.length > 0 || nextNote.trim().length > 0;
+    onChangeClinicianSafety({
+      clinicianSafetyFlag: nextFlag,
+      clinicianSafetyTags,
+      clinicianSafetyNote: nextNote,
+    });
+  };
+
+  const handleClearSafetyNote = () => {
+    onChangeClinicianSafety({
+      clinicianSafetyFlag: false,
+      clinicianSafetyTags: [],
+      clinicianSafetyNote: '',
+    });
+    setSafetyExpanded(false);
+  };
   const appendPrompt = (phrase: string) => {
     const trimmed = notes.trim();
     const next = trimmed ? `${trimmed}; ${phrase}` : phrase;
@@ -230,6 +291,125 @@ export const JournalTab: React.FC<JournalTabProps> = ({
             </button>
           ))}
         </div>
+      </section>
+
+      {/* Low-visibility Confidential Provider Note Accordion (Collapsed & masked by default) */}
+      <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setSafetyExpanded((prev) => !prev)}
+          aria-expanded={safetyExpanded}
+          className="w-full min-h-[56px] px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Shield className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                  Confidential Provider Note
+                </h3>
+                {hasSavedSafetyEntry && (
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-muted)]">
+                    Saved
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                Optional note included only in exported provider reports
+              </p>
+            </div>
+          </div>
+          {safetyExpanded ? (
+            <ChevronUp className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+          )}
+        </button>
+
+        {safetyExpanded && (
+          <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] space-y-3">
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              If you ever feel unsafe at home or in a relationship, or someone is interfering with
+              your medications or care, you can privately note it here for your doctor. This note
+              stays hidden from the Insights dashboard and is only included if you check the box
+              when exporting a password-protected Doctor PDF.
+            </p>
+
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-[var(--text-muted)]">
+                Optional context tags
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {SAFETY_CONTEXT_TAGS.map((tag) => {
+                  const active = clinicianSafetyTags.includes(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => toggleSafetyTag(tag)}
+                      aria-pressed={active}
+                      className="min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors text-left"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: 'var(--accent-primary)',
+                              borderColor: 'var(--accent-primary)',
+                              color: '#FFFFFF',
+                            }
+                          : {
+                              backgroundColor: 'var(--bg-subtle)',
+                              borderColor: 'var(--border-hairline)',
+                              color: 'var(--text-secondary)',
+                            }
+                      }
+                    >
+                      {tag}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="confidential-provider-note" className="sr-only">
+                Confidential provider note
+              </label>
+              <textarea
+                id="confidential-provider-note"
+                rows={3}
+                maxLength={MAX_JOURNAL_CHARS}
+                value={clinicianSafetyNote}
+                onChange={(e) => handleSafetyNoteChange(e.target.value)}
+                placeholder="Optional note for your clinician..."
+                className="w-full p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)] leading-relaxed resize-y"
+              />
+              <div className="flex items-center justify-between gap-2 mt-2">
+                <span className="text-[11px] text-[var(--text-muted)] flex items-center gap-1">
+                  <Lock className="w-3 h-3 text-[var(--text-muted)]" />
+                  Hidden from Insights &amp; CSV exports
+                </span>
+                <div className="flex items-center gap-2">
+                  {hasSavedSafetyEntry && (
+                    <button
+                      type="button"
+                      onClick={handleClearSafetyNote}
+                      className="min-h-[36px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)]"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSafetyExpanded(false)}
+                    className="min-h-[36px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-secondary)]"
+                  >
+                    Hide
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

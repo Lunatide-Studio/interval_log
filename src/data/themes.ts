@@ -215,4 +215,9 @@ export function applyThemeToDocument(pref: ThemePreference): void {
     '--accent-nav-active',
     isDark ? swatch.textDark : swatch.primary
   );
+
+  const themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.content = chromeBg;
+  }
 }
