@@ -8,8 +8,8 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Download & Install
 
-* **Android (Direct APK):** Download [`Interval-Log-latest.apk`](https://github.com) from [GitHub Releases](https://github.com) and tap to install.
-* **iPhone / iPad (Free Offline App):** Open the hosted web app in Safari, tap the **Share** button, and select **"Add to Home Screen"** for full-screen offline use with full on-device AES-256-GCM encryption.
+* **Android (Direct APK):** Download [`Interval-Log-latest.apk`](https://github.com/Lunatide-Studio/interval_log/releases/latest/download/Interval-Log-latest.apk) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
+* **iPhone / iPad (Free Offline App):** Open [`lunatide-studio.github.io/interval_log`](https://lunatide-studio.github.io/interval_log/) in Safari, tap the **Share** button, and select **"Add to Home Screen"** for full-screen offline use with on-device AES-256-GCM encryption.
 
 > **Upgrading from v1.2.1 or earlier to v1.3.0+ (One-Time Note):** Starting in `v1.3.0`, Android releases are signed with our permanent **Lunatide Studio** release certificate so all future updates install seamlessly in-place. Before upgrading from `v1.2.1`, open **Export**, save an **Encrypted Local Backup**, uninstall `v1.2.1`, install `v1.3.0`, and restore your backup file.
 
