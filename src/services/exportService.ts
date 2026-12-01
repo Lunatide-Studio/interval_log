@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import { jsPDF } from 'jspdf';
 import { BlobWriter, TextReader, ZipWriter, configure } from '@zip.js/zip.js';
 import {
@@ -26,48 +29,6 @@ import {
 
 configure({ useWebWorkers: false });
 
-interface CapacitorFilesystemPlugin {
-  writeFile(options: {
-    path: string;
-    data: string;
-    directory?: string;
-  }): Promise<{ uri: string }>;
-  deleteFile?(options: {
-    path: string;
-    directory?: string;
-  }): Promise<void>;
-}
-
-interface CapacitorSharePlugin {
-  share(options: {
-    title?: string;
-    text?: string;
-    url?: string;
-    dialogTitle?: string;
-  }): Promise<void>;
-}
-
-function getCapacitorPlugins(): {
-  Filesystem?: CapacitorFilesystemPlugin;
-  Share?: CapacitorSharePlugin;
-} {
-  if (typeof window === 'undefined') return {};
-  const cap = (window as unknown as {
-    Capacitor?: {
-      isNativePlatform?: () => boolean;
-      Plugins?: {
-        Filesystem?: CapacitorFilesystemPlugin;
-        Share?: CapacitorSharePlugin;
-      };
-    };
-  }).Capacitor;
-
-  const isNative =
-    typeof cap?.isNativePlatform === 'function' ? cap.isNativePlatform() : false;
-  if (!isNative) return {};
-  return cap?.Plugins ?? {};
-}
-
 async function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -86,36 +47,19 @@ export async function saveOrShareFile(
   filename: string,
   title: string
 ): Promise<'shared' | 'downloaded'> {
-  const { Filesystem, Share } = getCapacitorPlugins();
-
-  if (Filesystem && Share) {
-    try {
-      const base64 = await blobToBase64(blob);
-      const written = await Filesystem.writeFile({
-        path: filename,
-        data: base64,
-        directory: 'CACHE',
-      });
-      try {
-        await Share.share({
-          title,
-          url: written.uri,
-          dialogTitle: title,
-        });
-      } finally {
-        try {
-          await Filesystem.deleteFile?.({
-            path: filename,
-            directory: 'CACHE',
-          });
-        } catch {
-          // Ignore cache cleanup errors
-        }
-      }
-      return 'shared';
-    } catch {
-      // Fall back to standard browser download
-    }
+  if (Capacitor.isNativePlatform()) {
+    const base64 = await blobToBase64(blob);
+    const written = await Filesystem.writeFile({
+      path: filename,
+      data: base64,
+      directory: Directory.Cache,
+    });
+    await Share.share({
+      title,
+      url: written.uri,
+      dialogTitle: title,
+    });
+    return 'shared';
   }
 
   const url = URL.createObjectURL(blob);
