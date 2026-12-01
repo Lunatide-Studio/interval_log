@@ -241,7 +241,7 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
       <div
         role="tablist"
         aria-label="Daily logging modules"
-        className="card-surface grid grid-cols-5 gap-1 p-1.5 rounded-2xl mb-4"
+        className="card-surface flex items-center gap-1.5 overflow-x-auto no-scrollbar p-1.5 rounded-2xl mb-4"
       >
         {LOG_TABS.map((tab) => {
           const Icon = tab.icon;
@@ -253,7 +253,7 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
               role="tab"
               aria-selected={active}
               onClick={() => setActiveSubTab(tab.id)}
-              className="min-h-[44px] px-1.5 sm:px-2.5 py-2 rounded-xl flex items-center justify-center gap-1.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap"
+              className="min-h-[44px] shrink-0 px-3.5 py-2 rounded-xl flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap"
               style={
                 active
                   ? {
@@ -266,9 +266,8 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
                     }
               }
             >
-              <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-              <span className="hidden sm:inline truncate">{tab.label}</span>
-              <span className="sm:hidden truncate">{tab.shortLabel}</span>
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{tab.label}</span>
             </button>
           );
         })}
