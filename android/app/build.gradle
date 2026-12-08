@@ -1,5 +1,17 @@
 apply plugin: 'com.android.application'
 
+def signingProperties = new Properties()
+def signingPropertiesFile = rootProject.file('keystore.properties')
+if (signingPropertiesFile.exists()) {
+    signingPropertiesFile.withInputStream { signingProperties.load(it) }
+}
+def releaseSigningValue = { String environmentName, String propertyName ->
+    System.getenv(environmentName) ?:
+        signingProperties.getProperty(environmentName) ?:
+        signingProperties.getProperty(propertyName)
+}
+def releaseStorePath = releaseSigningValue('KEYSTORE_PATH', 'storeFile')
+
 android {
     namespace = "com.intervallog.app"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -16,10 +28,19 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        release {
+            storeFile releaseStorePath ? rootProject.file(releaseStorePath) : null
+            storePassword releaseSigningValue('KEYSTORE_PASSWORD', 'storePassword')
+            keyAlias releaseSigningValue('KEY_ALIAS', 'keyAlias')
+            keyPassword releaseSigningValue('KEY_PASSWORD', 'keyPassword')
+        }
+    }
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.release
         }
     }
 }
