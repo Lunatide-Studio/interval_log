@@ -71,12 +71,12 @@ jobs:
           root_text = root_gradle.read_text(encoding="utf-8")
           hook = """
           subprojects { sub ->
-              sub.afterEvaluate {
-                  if (sub.plugins.hasPlugin('com.android.library') && !sub.plugins.hasPlugin('org.jetbrains.kotlin.android') && sub.file('src/main/kotlin').exists()) {
-                      sub.apply plugin: 'org.jetbrains.kotlin.android'
-                  }
-              }
-          }
+          sub.plugins.withId('com.android.library') {
+          if (sub.file('src/main/kotlin').exists()) {
+            sub.apply plugin: 'org.jetbrains.kotlin.android'
+            }
+            }
+            }
           """
           if "sub.apply plugin: 'org.jetbrains.kotlin.android'" not in root_text:
               root_gradle.write_text(root_text.rstrip() + "\n" + hook, encoding="utf-8")
