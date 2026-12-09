@@ -37,7 +37,7 @@ jobs:
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Generate Android project & custom icons
+      - name: Generate Android project, icons & version metadata
         run: |
           rm -rf android
           npx cap add android
@@ -50,14 +50,25 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Apply Kotlin Android plugin hook to library subprojects
-        run: |
-          python3 - <<'EOF'
+          RAW_TAG="${GITHUB_REF_NAME:-v1.3.4}"
+          CLEAN_VER="${RAW_TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH _ <<< "$CLEAN_VER"
+          MAJOR="${MAJOR:-1}"
+          MINOR="${MINOR:-3}"
+          PATCH="${PATCH:-4}"
+          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+
+          python3 - <<EOF
           from pathlib import Path
 
-          build_path = Path("android/build.gradle")
-          text = build_path.read_text(encoding="utf-8")
+          build_gradle = Path("android/app/build.gradle")
+          content = build_gradle.read_text(encoding="utf-8")
+          content = content.replace("versionCode 1", f"versionCode ${VERSION_CODE}", 1)
+          content = content.replace('versionName "1.0"', f'versionName "${CLEAN_VER}"', 1)
+          build_gradle.write_text(content, encoding="utf-8")
 
+          root_gradle = Path("android/build.gradle")
+          root_text = root_gradle.read_text(encoding="utf-8")
           hook = """
           subprojects { sub ->
               sub.afterEvaluate {
@@ -67,17 +78,23 @@ jobs:
               }
           }
           """
-
-          if "sub.apply plugin: 'org.jetbrains.kotlin.android'" not in text:
-              text = text.rstrip() + "\n" + hook
-              build_path.write_text(text, encoding="utf-8")
+          if "sub.apply plugin: 'org.jetbrains.kotlin.android'" not in root_text:
+              root_gradle.write_text(root_text.rstrip() + "\n" + hook, encoding="utf-8")
           EOF
 
-      - name: Decode Release Keystore
+      - name: Decode & validate Release Keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          test -n "$ANDROID_KEYSTORE_PASSWORD"
+          test -n "$ANDROID_KEY_ALIAS"
+          test -n "$ANDROID_KEY_PASSWORD"
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release.keystore
+          test -s android/app/release.keystore
 
       - name: Build Signed Release Android APK
         working-directory: android
@@ -94,10 +111,14 @@ jobs:
             -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
             -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
 
-      - name: Rename Signed APK with version tag
+      - name: Verify APK & rename with version tag
         run: |
           TAG_NAME=${GITHUB_REF_NAME:-v1.3.4}
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "Signed release APK not found."
+            exit 1
+          fi
           cp "$APK_PATH" "Interval-Log-${TAG_NAME}.apk"
           cp "$APK_PATH" "Interval-Log-latest.apk"
 
