@@ -50,7 +50,7 @@ jobs:
           fi
           npx cap sync android
 
-          - name: Apply Kotlin Android plugin hook to library subprojects
+      - name: Apply Kotlin Android plugin hook to library subprojects
         run: |
           python3 - <<'EOF'
           from pathlib import Path
@@ -82,20 +82,21 @@ jobs:
       - name: Build Signed Release Android APK
         working-directory: android
         env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYSTORE_PATH: ${{ github.workspace }}/android/app/release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease \
-            -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/android/app/release.keystore" \
-            -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
-            -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
-            -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+            -Pandroid.injected.signing.store.file="$KEYSTORE_PATH" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
 
       - name: Rename Signed APK with version tag
         run: |
-          TAG_NAME=${GITHUB_REF_NAME:-v1.3.0}
+          TAG_NAME=${GITHUB_REF_NAME:-v1.3.4}
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           cp "$APK_PATH" "Interval-Log-${TAG_NAME}.apk"
           cp "$APK_PATH" "Interval-Log-latest.apk"
