@@ -3,6 +3,7 @@ import {
   Bell,
   Bookmark,
   BookmarkCheck,
+  CalendarRange,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -10,15 +11,18 @@ import {
   Clock,
   Layers,
   Plus,
+  RotateCcw,
   Search,
   ShieldAlert,
   Trash2,
+  X,
   Zap,
 } from 'lucide-react';
 import medicationsData from '../../data/medications.json';
 import {
   DailyLog,
   DosageUnit,
+  FeatureVisibility,
   LoggedMedication,
   MedicationCatalogItem,
   MedicationCategory,
@@ -30,23 +34,27 @@ import {
   TreatmentCategory,
   TreatmentRoute,
 } from '../../types/health';
+import { DEFAULT_FEATURE_VISIBILITY } from '../../data/featureVisibility';
 import {
   DEFAULT_DISCREET_NOTIFICATION_TEXT,
   computeReminderNotificationId,
   notificationService,
 } from '../../services/notificationService';
 import {
+  BulkLogDosesOptions,
+  BulkLogDosesResult,
+  BulkMedicationTemplate,
   DOSAGE_UNITS,
   TREATMENT_CADENCE_LABELS,
   TREATMENT_CATEGORY_LABELS,
   TREATMENT_ROUTE_LABELS,
   TREATMENT_ROUTE_SHORT_LABELS,
+  addDaysISO,
   buildTimestampForDate,
   composeDosageString,
   diffDaysISO,
   formatCadenceSummary,
   formatDoseTime12h,
-  formatDoseTime24h,
   formatLocalDateISO,
   formatTimeSinceDose,
   getNormalizedDayMedications,
@@ -63,10 +71,25 @@ interface MedicationsTabProps {
   onChangeMedications: (updated: LoggedMedication[]) => void;
   savedRegimen: SavedRegimenItem[];
   onChangeSavedRegimen: (updated: SavedRegimenItem[]) => void;
+  hiddenQuickLogKeys?: string[];
+  onChangeHiddenQuickLogKeys?: (updated: string[]) => void;
   reminders: MedicationReminder[];
   onChangeReminders: (updated: MedicationReminder[]) => void;
   discreetNotificationText: string;
   onChangeDiscreetText: (text: string) => void;
+  onBulkLogDoses?: (
+    options: BulkLogDosesOptions
+  ) => Promise<Omit<BulkLogDosesResult, 'nextLogs'>>;
+  visibility?: FeatureVisibility['meds'];
+}
+
+function buildQuickLogCandidateKey(
+  name: string,
+  dosage: string,
+  category: TreatmentCategory,
+  route: TreatmentRoute
+): string {
+  return `${name.trim().toLowerCase()}||${dosage.trim().toLowerCase()}||${category}||${route}`;
 }
 
 interface QuickLogCandidate {
@@ -79,10 +102,23 @@ interface QuickLogCandidate {
   category: TreatmentCategory;
   route: TreatmentRoute;
   cadence: TreatmentCadence;
+  intervalHours?: number;
   intervalDays?: number;
   cycleDays?: string;
   isFromRegimen: boolean;
+  hasHistoricalLogs: boolean;
   lastTimestamp?: string;
+  lastDate?: string;
+}
+
+function formatDoseDateTimeLocal(timestamp?: string, fallbackDate?: string): string {
+  const ms = parseDoseTimestampMs(timestamp, fallbackDate);
+  if (ms === null) return '';
+  const d = new Date(ms);
+  const dateStr = formatLocalDateISO(d);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${dateStr}T${hh}:${mm}`;
 }
 
 function getCandidateBadgeLabel(item: {
@@ -92,6 +128,7 @@ function getCandidateBadgeLabel(item: {
   isBreakthrough?: boolean;
 }): string {
   if (
+    item.route === 'oral_liquid' ||
     item.route === 'inhaler' ||
     item.route === 'infusion' ||
     item.route === 'injection' ||
@@ -252,18 +289,23 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   onChangeMedications,
   savedRegimen,
   onChangeSavedRegimen,
+  hiddenQuickLogKeys = [],
+  onChangeHiddenQuickLogKeys,
   reminders,
   onChangeReminders,
   discreetNotificationText,
   onChangeDiscreetText,
+  onBulkLogDoses,
+  visibility = DEFAULT_FEATURE_VISIBILITY.meds,
 }) => {
   const [query, setQuery] = useState('');
   const [selectedName, setSelectedName] = useState('');
   const [dosageAmount, setDosageAmount] = useState('');
   const [dosageUnit, setDosageUnit] = useState<DosageUnit>('mg');
   const [treatmentCategory, setTreatmentCategory] = useState<TreatmentCategory>('prescription');
-  const [treatmentRoute, setTreatmentRoute] = useState<TreatmentRoute>('oral');
+  const [treatmentRoute, setTreatmentRoute] = useState<TreatmentRoute>('oral_pill');
   const [treatmentCadence, setTreatmentCadence] = useState<TreatmentCadence>('daily');
+  const [intervalHoursInput, setIntervalHoursInput] = useState('6');
   const [intervalDaysInput, setIntervalDaysInput] = useState('14');
   const [cycleDaysInput, setCycleDaysInput] = useState('');
   const [scheduleDetailsExpanded, setScheduleDetailsExpanded] = useState(false);
@@ -287,10 +329,40 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [tick, setTick] = useState(0);
   const [notifStatus, setNotifStatus] = useState<string | null>(null);
 
+  // Bulk Log Doses modal states
+  const [showBulkLogModal, setShowBulkLogModal] = useState(false);
+  const [bulkSelectedKeys, setBulkSelectedKeys] = useState<string[]>([]);
+  const [bulkCustomName, setBulkCustomName] = useState('');
+  const [bulkCustomAmount, setBulkCustomAmount] = useState('');
+  const [bulkCustomUnit, setBulkCustomUnit] = useState<DosageUnit>('mg');
+  const [bulkCustomCategory, setBulkCustomCategory] = useState<TreatmentCategory>('prescription');
+  const [bulkDateMode, setBulkDateMode] = useState<'range' | 'multiple'>('range');
+  const [bulkStartDate, setBulkStartDate] = useState(selectedDate);
+  const [bulkEndDate, setBulkEndDate] = useState(selectedDate);
+  const [bulkPickedDates, setBulkPickedDates] = useState<string[]>([selectedDate]);
+  const [bulkDateInput, setBulkDateInput] = useState(selectedDate);
+  const [bulkDoseTime, setBulkDoseTime] = useState('09:00');
+  const [bulkRelief, setBulkRelief] = useState<SymptomReliefOption>('too_soon');
+  const [bulkSkipDuplicates, setBulkSkipDuplicates] = useState(true);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+  const [isSavingBulk, setIsSavingBulk] = useState(false);
+
   useEffect(() => {
     const id = window.setInterval(() => setTick((t) => t + 1), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    if (!showBulkLogModal) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowBulkLogModal(false);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [showBulkLogModal]);
 
   useEffect(() => {
     if (!quickLogConfirmation) return;
@@ -354,16 +426,23 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     return getNormalizedDayMedications(mergedLog);
   }, [allLogs, medications, selectedDate]);
 
+  const hiddenQuickLogKeySet = useMemo(
+    () => new Set(hiddenQuickLogKeys),
+    [hiddenQuickLogKeys]
+  );
+
   // Build quick-log candidates (saved regimen + past 14 days) AND full existing med dropdown list
-  const { quickLogCandidates, allExistingCandidates, lastTakenDose } = useMemo(() => {
+  const { quickLogCandidates, allExistingCandidates, hiddenHistoryCount, lastTakenDose } = useMemo(() => {
     const candidateMap = new Map<string, QuickLogCandidate>();
     const allHistoryMap = new Map<string, QuickLogCandidate>();
-    const latestTimeByKey = new Map<string, { timestamp: string; ms: number }>();
+    const historicalLogKeys = new Set<string>();
+    const latestTimeByKey = new Map<string, { timestamp: string; date: string; ms: number }>();
 
     let latestOverall: {
       name: string;
       dosageMg: string;
       timestamp: string;
+      date: string;
       ms: number;
     } | null = null;
 
@@ -379,10 +458,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       if (ms === null) return;
       const prev = latestTimeByKey.get(key);
       if (!prev || ms > prev.ms) {
-        latestTimeByKey.set(key, { timestamp, ms });
+        latestTimeByKey.set(key, { timestamp, date, ms });
       }
       if (!latestOverall || ms > latestOverall.ms) {
-        latestOverall = { name, dosageMg: dosage, timestamp, ms };
+        latestOverall = { name, dosageMg: dosage, timestamp, date, ms };
       }
     };
 
@@ -398,10 +477,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         regimenType: item.regimenType,
         route: item.route,
       });
-      const route = resolveTreatmentRoute({ route: item.route, category });
+      const route = resolveTreatmentRoute({
+        route: item.route,
+        category,
+        dosageUnit: unit,
+        name,
+      });
       const cadence: TreatmentCadence =
         item.cadence ?? (item.regimenType === 'prn' ? 'as_needed' : 'daily');
-      const key = `${name.toLowerCase()}||${dosage.toLowerCase()}||${category}||${route}`;
+      const key = buildQuickLogCandidateKey(name, dosage, category, route);
       const candidate: QuickLogCandidate = {
         key,
         name,
@@ -412,9 +496,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         category,
         route,
         cadence,
+        intervalHours: item.intervalHours,
         intervalDays: item.intervalDays,
         cycleDays: item.cycleDays,
         isFromRegimen: true,
+        hasHistoricalLogs: false,
       };
       candidateMap.set(key, candidate);
       allHistoryMap.set(key, candidate);
@@ -439,13 +525,19 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         const dosage = composeDosageString(m.dosageAmount, m.dosageUnit, m.dosageMg);
         if (!name) continue;
         const category = resolveTreatmentCategory(m);
-        const route = resolveTreatmentRoute({ route: m.route, category });
+        const route = resolveTreatmentRoute({
+          route: m.route,
+          category,
+          dosageUnit: unit,
+          name,
+        });
         const cadence: TreatmentCadence =
           m.cadence ?? (m.isBreakthrough || m.regimenType === 'prn' ? 'as_needed' : 'daily');
-        const key = `${name.toLowerCase()}||${dosage.toLowerCase()}||${category}||${route}`;
+        const key = buildQuickLogCandidateKey(name, dosage, category, route);
         const regType: MedicationRegimenType =
           m.isBreakthrough || m.regimenType === 'prn' || category === 'as_needed' ? 'prn' : 'daily';
 
+        historicalLogKeys.add(key);
         recordTimestamp(key, name, dosage, d, m.timestamp);
 
         const candidateObj: QuickLogCandidate = {
@@ -458,16 +550,28 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           category,
           route,
           cadence,
+          intervalHours: m.intervalHours,
           intervalDays: m.intervalDays,
           cycleDays: m.cycleDays,
           isFromRegimen: false,
+          hasHistoricalLogs: true,
         };
 
         if (!allHistoryMap.has(key)) {
           allHistoryMap.set(key, candidateObj);
+        } else {
+          const existing = allHistoryMap.get(key)!;
+          if (!existing.hasHistoricalLogs) {
+            allHistoryMap.set(key, { ...existing, hasHistoricalLogs: true });
+          }
         }
         if (within14Days && !candidateMap.has(key)) {
           candidateMap.set(key, candidateObj);
+        } else if (candidateMap.has(key)) {
+          const existing = candidateMap.get(key)!;
+          if (!existing.hasHistoricalLogs) {
+            candidateMap.set(key, { ...existing, hasHistoricalLogs: true });
+          }
         }
       }
     }
@@ -481,12 +585,18 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       const dosage = composeDosageString(m.dosageAmount, m.dosageUnit, m.dosageMg);
       if (!name) continue;
       const category = resolveTreatmentCategory(m);
-      const route = resolveTreatmentRoute({ route: m.route, category });
+      const route = resolveTreatmentRoute({
+        route: m.route,
+        category,
+        dosageUnit: unit,
+        name,
+      });
       const cadence: TreatmentCadence =
         m.cadence ?? (m.isBreakthrough || m.regimenType === 'prn' ? 'as_needed' : 'daily');
-      const key = `${name.toLowerCase()}||${dosage.toLowerCase()}||${category}||${route}`;
+      const key = buildQuickLogCandidateKey(name, dosage, category, route);
       const regType: MedicationRegimenType =
         m.isBreakthrough || m.regimenType === 'prn' || category === 'as_needed' ? 'prn' : 'daily';
+      historicalLogKeys.add(key);
       recordTimestamp(key, name, dosage, selectedDate, m.timestamp);
       const candidateObj: QuickLogCandidate = {
         key,
@@ -498,24 +608,41 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         category,
         route,
         cadence,
+        intervalHours: m.intervalHours,
         intervalDays: m.intervalDays,
         cycleDays: m.cycleDays,
         isFromRegimen: false,
+        hasHistoricalLogs: true,
       };
       if (!candidateMap.has(key)) {
         candidateMap.set(key, candidateObj);
+      } else {
+        const existing = candidateMap.get(key)!;
+        if (!existing.hasHistoricalLogs) {
+          candidateMap.set(key, { ...existing, hasHistoricalLogs: true });
+        }
       }
       if (!allHistoryMap.has(key)) {
         allHistoryMap.set(key, candidateObj);
+      } else {
+        const existing = allHistoryMap.get(key)!;
+        if (!existing.hasHistoricalLogs) {
+          allHistoryMap.set(key, { ...existing, hasHistoricalLogs: true });
+        }
       }
     }
 
-    const hydrate = (c: QuickLogCandidate): QuickLogCandidate => ({
-      ...c,
-      lastTimestamp: latestTimeByKey.get(c.key)?.timestamp,
-    });
+    const hydrate = (c: QuickLogCandidate): QuickLogCandidate => {
+      const latest = latestTimeByKey.get(c.key);
+      return {
+        ...c,
+        lastTimestamp: latest?.timestamp,
+        lastDate: latest?.date,
+      };
+    };
 
     const quickList = Array.from(candidateMap.values())
+      .filter((c) => !hiddenQuickLogKeySet.has(c.key))
       .map(hydrate)
       .sort((a, b) => {
         if (a.isFromRegimen !== b.isFromRegimen) return a.isFromRegimen ? -1 : 1;
@@ -523,20 +650,28 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       });
 
     const allList = Array.from(allHistoryMap.values())
+      .filter((c) => !hiddenQuickLogKeySet.has(c.key))
       .map(hydrate)
       .sort((a, b) => a.name.localeCompare(b.name));
+
+    let hiddenCount = 0;
+    for (const k of historicalLogKeys) {
+      if (hiddenQuickLogKeySet.has(k)) hiddenCount += 1;
+    }
 
     return {
       quickLogCandidates: quickList,
       allExistingCandidates: allList,
+      hiddenHistoryCount: hiddenCount,
       lastTakenDose: latestOverall as {
         name: string;
         dosageMg: string;
         timestamp: string;
+        date: string;
         ms: number;
       } | null,
     };
-  }, [allLogs, normalizedSelectedDateMeds, savedRegimen, selectedDate, todayISO]);
+  }, [allLogs, hiddenQuickLogKeySet, normalizedSelectedDateMeds, savedRegimen, selectedDate, todayISO]);
 
   useEffect(() => {
     if (allExistingCandidates.length === 0) {
@@ -576,15 +711,21 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
   const handleSelectCategory = (nextCat: TreatmentCategory) => {
     setTreatmentCategory(nextCat);
+    const defaultOralRoute: TreatmentRoute =
+      dosageUnit === 'mL' || dosageUnit === 'drops' ? 'oral_liquid' : 'oral_pill';
+    const isOralSelected =
+      treatmentRoute === 'oral' ||
+      treatmentRoute === 'oral_pill' ||
+      treatmentRoute === 'oral_liquid';
     if (nextCat === 'infusion') {
-      if (treatmentRoute === 'oral') setTreatmentRoute('infusion');
+      if (isOralSelected) setTreatmentRoute('infusion');
       if (treatmentCadence === 'as_needed') setTreatmentCadence('interval');
     } else if (nextCat === 'as_needed') {
       setTreatmentCadence('as_needed');
-      if (treatmentRoute === 'infusion') setTreatmentRoute('oral');
+      if (treatmentRoute === 'infusion') setTreatmentRoute(defaultOralRoute);
     } else {
       if (treatmentCadence === 'as_needed') setTreatmentCadence('daily');
-      if (treatmentRoute === 'infusion') setTreatmentRoute('oral');
+      if (treatmentRoute === 'infusion') setTreatmentRoute(defaultOralRoute);
     }
   };
 
@@ -599,9 +740,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setDosageAmount(parsed.dosageAmount);
     setDosageUnit(parsed.dosageUnit);
     const kw = (item.keywords ?? []).map((k) => k.toLowerCase());
+    const defaultOralRoute = resolveTreatmentRoute({
+      dosageUnit: parsed.dosageUnit,
+      name: item.genericName,
+      keywords: item.keywords,
+    });
     if (item.category === 'Vitamin / Supplement') {
       setTreatmentCategory('supplement');
-      setTreatmentRoute('oral');
+      setTreatmentRoute(defaultOralRoute);
       setTreatmentCadence('daily');
     } else if (item.category === 'Infusion / Biologic') {
       setTreatmentCategory('infusion');
@@ -612,20 +758,20 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     } else if (item.category === 'GI / Nausea Rescue') {
       const isRescue = kw.includes('rescue') || kw.includes('antiemetic');
       setTreatmentCategory(isRescue ? 'as_needed' : 'prescription');
-      setTreatmentRoute('oral');
+      setTreatmentRoute(defaultOralRoute);
       setTreatmentCadence(isRescue ? 'as_needed' : 'daily');
     } else if (item.category === 'Dysautonomia / MCAS') {
       const isSupp = kw.includes('supplement');
       const isNasal =
         kw.includes('nasal spray') || kw.includes('antihistamine nasal spray');
       setTreatmentCategory(isSupp ? 'supplement' : 'prescription');
-      setTreatmentRoute(isNasal ? 'other' : 'oral');
+      setTreatmentRoute(isNasal ? 'other' : defaultOralRoute);
       setTreatmentCadence('daily');
     } else if (item.category === 'Metabolic / GLP-1') {
       const isOral = kw.includes('oral pill') || kw.includes('tablet');
       const isDailyInj = kw.includes('daily injection');
       setTreatmentCategory('prescription');
-      setTreatmentRoute(isOral ? 'oral' : 'injection');
+      setTreatmentRoute(isOral ? defaultOralRoute : 'injection');
       setTreatmentCadence(isOral || isDailyInj ? 'daily' : 'weekly');
     } else if (item.category === 'Asthma / Respiratory') {
       const isRescue =
@@ -636,11 +782,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     } else if (item.category === 'Cardiovascular / Cholesterol') {
       const isInj = kw.includes('injection');
       setTreatmentCategory('prescription');
-      setTreatmentRoute(isInj ? 'injection' : 'oral');
+      setTreatmentRoute(isInj ? 'injection' : defaultOralRoute);
       setTreatmentCadence(isInj ? 'interval' : 'daily');
     } else {
       setTreatmentCategory('prescription');
-      setTreatmentRoute('oral');
+      setTreatmentRoute(defaultOralRoute);
       setTreatmentCadence('daily');
     }
     setShowDropdown(false);
@@ -662,6 +808,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       category: candidate.category,
       route: candidate.route,
       cadence: candidate.cadence,
+      intervalHours: candidate.intervalHours,
       intervalDays: candidate.intervalDays,
       cycleDays: candidate.cycleDays,
       timestamp,
@@ -672,6 +819,53 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       `Logged ${candidate.name}${candidate.dosageMg ? ` (${candidate.dosageMg})` : ''} at ${formattedTime}`
     );
   };
+
+  const handleDismissQuickLogCandidate = (candidate: QuickLogCandidate) => {
+    const label = `${candidate.name}${candidate.dosageMg ? ` (${candidate.dosageMg})` : ''}`;
+
+    if (candidate.isFromRegimen) {
+      const nextRegimen = savedRegimen.filter((item) => {
+        const name = item.name.trim();
+        const parsed = parseDosageAmountAndUnit(item.dosageMg);
+        const unit = item.dosageUnit ?? parsed.dosageUnit;
+        const dosage = composeDosageString(item.dosageAmount, item.dosageUnit, item.dosageMg);
+        const category = resolveTreatmentCategory({
+          category: item.category,
+          regimenType: item.regimenType,
+          route: item.route,
+        });
+        const route = resolveTreatmentRoute({
+          route: item.route,
+          category,
+          dosageUnit: unit,
+          name,
+        });
+        return buildQuickLogCandidateKey(name, dosage, category, route) !== candidate.key;
+      });
+      onChangeSavedRegimen(nextRegimen);
+
+      if (candidate.hasHistoricalLogs && onChangeHiddenQuickLogKeys && !hiddenQuickLogKeySet.has(candidate.key)) {
+        onChangeHiddenQuickLogKeys([...hiddenQuickLogKeys, candidate.key]);
+      }
+
+      setQuickLogConfirmation(
+        `Removed ${label} from Quick-Log and Saved Active Regimen. Historical logs are preserved.`
+      );
+      return;
+    }
+
+    if (onChangeHiddenQuickLogKeys && !hiddenQuickLogKeySet.has(candidate.key)) {
+      onChangeHiddenQuickLogKeys([...hiddenQuickLogKeys, candidate.key]);
+    }
+    setQuickLogConfirmation(
+      `Hid ${label} from Quick-Log. Past logged doses remain saved.`
+    );
+  };
+
+  const parsedIntervalHours = useMemo(() => {
+    const num = Number.parseInt(intervalHoursInput, 10);
+    return Number.isFinite(num) && num > 0 ? num : undefined;
+  }, [intervalHoursInput]);
 
   const parsedIntervalDays = useMemo(() => {
     const num = Number.parseInt(intervalDaysInput, 10);
@@ -702,11 +896,21 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       category: treatmentCategory,
       route: treatmentRoute,
       cadence: treatmentCadence,
+      intervalHours: treatmentCadence === 'hourly' ? parsedIntervalHours : undefined,
       intervalDays: treatmentCadence === 'interval' ? parsedIntervalDays : undefined,
       cycleDays: treatmentCadence === 'cyclic' ? cycleDaysInput.trim() || undefined : undefined,
       timestamp,
     };
     onChangeMedications([...normalizedSelectedDateMeds, entry]);
+    const addedKey = buildQuickLogCandidateKey(
+      nameToUse,
+      currentComposedDosage,
+      treatmentCategory,
+      treatmentRoute
+    );
+    if (onChangeHiddenQuickLogKeys && hiddenQuickLogKeySet.has(addedKey)) {
+      onChangeHiddenQuickLogKeys(hiddenQuickLogKeys.filter((k) => k !== addedKey));
+    }
     setQuickLogConfirmation(
       `Logged ${nameToUse}${currentComposedDosage ? ` (${currentComposedDosage})` : ''} at ${formatDoseTime12h(timestamp)}`
     );
@@ -715,8 +919,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setDosageAmount('');
     setDosageUnit('mg');
     setTreatmentCategory('prescription');
-    setTreatmentRoute('oral');
+    setTreatmentRoute('oral_pill');
     setTreatmentCadence('daily');
+    setIntervalHoursInput('6');
     setCycleDaysInput('');
     setRelief('too_soon');
   };
@@ -780,11 +985,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     );
   };
 
-  const handleCustomDoseTimeChange = (id: string, hhmm: string) => {
-    if (!hhmm) return;
-    const [hh, mm] = hhmm.split(':').map(Number);
+  const handleCustomDoseDateTimeChange = (id: string, dateTimeLocal: string) => {
+    if (!dateTimeLocal) return;
+    const [datePart, timePart] = dateTimeLocal.split('T');
+    if (!datePart || !timePart || !/^\d{4}-\d{2}-\d{2}$/.test(datePart)) return;
+    const [hh, mm] = timePart.split(':').map(Number);
     if (Number.isNaN(hh) || Number.isNaN(mm)) return;
-    const nextTimestamp = buildTimestampForDate(selectedDate, hh, mm);
+    const nextTimestamp = buildTimestampForDate(datePart, hh, mm);
     onChangeMedications(
       normalizedSelectedDateMeds.map((m) =>
         m.id === id ? { ...m, timestamp: nextTimestamp } : m
@@ -813,6 +1020,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       dosageAmount?: string;
       dosageUnit?: DosageUnit;
       cadence?: TreatmentCadence;
+      intervalHours?: number;
       intervalDays?: number;
       cycleDays?: string;
     }
@@ -831,7 +1039,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     } else {
       const parsed = parseDosageAmountAndUnit(trimmedDosage);
       const category = details?.category ?? (type === 'prn' ? 'as_needed' : 'prescription');
-      const route = details?.route ?? resolveTreatmentRoute({ category });
+      const unit = details?.dosageUnit ?? parsed.dosageUnit;
+      const route =
+        details?.route ??
+        resolveTreatmentRoute({ category, dosageUnit: unit, name: trimmedName });
       const cadence = details?.cadence ?? (type === 'prn' ? 'as_needed' : 'daily');
       const next: SavedRegimenItem = {
         id: `reg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -841,12 +1052,17 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         category,
         route,
         dosageAmount: details?.dosageAmount ?? parsed.dosageAmount,
-        dosageUnit: details?.dosageUnit ?? parsed.dosageUnit,
+        dosageUnit: unit,
         cadence,
+        intervalHours: cadence === 'hourly' ? details?.intervalHours : undefined,
         intervalDays: cadence === 'interval' ? details?.intervalDays : undefined,
         cycleDays: cadence === 'cyclic' ? details?.cycleDays : undefined,
       };
       onChangeSavedRegimen([...savedRegimen, next]);
+      const pinnedKey = buildQuickLogCandidateKey(trimmedName, trimmedDosage, category, route);
+      if (onChangeHiddenQuickLogKeys && hiddenQuickLogKeySet.has(pinnedKey)) {
+        onChangeHiddenQuickLogKeys(hiddenQuickLogKeys.filter((k) => k !== pinnedKey));
+      }
       setRegimenExpanded(true);
     }
   };
@@ -875,19 +1091,26 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           regimenType: item.regimenType,
           route: item.route,
         });
-        const route = resolveTreatmentRoute({ route: item.route, category });
+        const unit = item.dosageUnit ?? parsed.dosageUnit;
+        const route = resolveTreatmentRoute({
+          route: item.route,
+          category,
+          dosageUnit: unit,
+          name: item.name,
+        });
         toAdd.push({
           id: `med-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           name: item.name,
           dosageMg: item.dosageMg,
           dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
-          dosageUnit: item.dosageUnit ?? parsed.dosageUnit,
+          dosageUnit: unit,
           relief: 'too_soon',
           regimenType: 'daily',
           isBreakthrough: false,
           category,
           route,
           cadence: item.cadence ?? 'daily',
+          intervalHours: item.intervalHours,
           intervalDays: item.intervalDays,
           cycleDays: item.cycleDays,
           timestamp,
@@ -988,11 +1211,190 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     (c) => c.key === quickDropdownKey
   );
 
+  const bulkRangeValidation = useMemo(() => {
+    if (bulkDateMode !== 'range') return { dates: [] as string[], error: null as string | null };
+    if (!bulkStartDate || !bulkEndDate) {
+      return { dates: [], error: 'Choose both a start date and an end date.' };
+    }
+    if (bulkStartDate > todayISO || bulkEndDate > todayISO) {
+      return { dates: [], error: 'Bulk dates cannot be in the future.' };
+    }
+    if (bulkStartDate > bulkEndDate) {
+      return { dates: [], error: 'Start date must be on or before end date.' };
+    }
+    const span = diffDaysISO(bulkStartDate, bulkEndDate) + 1;
+    if (span < 1 || span > 90) {
+      return { dates: [], error: 'Select a range between 1 and 90 days.' };
+    }
+    const dates: string[] = [];
+    for (let i = 0; i < span; i++) {
+      dates.push(addDaysISO(bulkStartDate, i));
+    }
+    return { dates, error: null };
+  }, [bulkDateMode, bulkStartDate, bulkEndDate, todayISO]);
+
+  const resolvedBulkDates = useMemo(() => {
+    if (bulkDateMode === 'range') return bulkRangeValidation.dates;
+    return Array.from(
+      new Set(
+        bulkPickedDates.filter(
+          (d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= todayISO
+        )
+      )
+    ).sort((a, b) => a.localeCompare(b));
+  }, [bulkDateMode, bulkRangeValidation.dates, bulkPickedDates, todayISO]);
+
+  const openBulkLogModal = () => {
+    const regimenKeys = allExistingCandidates
+      .filter((c) => c.isFromRegimen)
+      .map((c) => c.key);
+    const initialKeys =
+      regimenKeys.length > 0
+        ? regimenKeys
+        : allExistingCandidates.slice(0, 1).map((c) => c.key);
+
+    const now = new Date();
+    const defaultTime = `${String(now.getHours()).padStart(2, '0')}:${String(
+      now.getMinutes()
+    ).padStart(2, '0')}`;
+
+    setBulkSelectedKeys(initialKeys);
+    setBulkCustomName('');
+    setBulkCustomAmount('');
+    setBulkCustomUnit('mg');
+    setBulkCustomCategory('prescription');
+    setBulkDateMode('range');
+    setBulkStartDate(selectedDate);
+    setBulkEndDate(selectedDate);
+    setBulkPickedDates([selectedDate]);
+    setBulkDateInput(selectedDate);
+    setBulkDoseTime(defaultTime);
+    setBulkRelief('too_soon');
+    setBulkSkipDuplicates(true);
+    setBulkError(null);
+    setShowBulkLogModal(true);
+  };
+
+  const toggleBulkCandidateKey = (key: string) => {
+    setBulkSelectedKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+    setBulkError(null);
+  };
+
+  const handleAddPickedBulkDate = (dateToAdd: string) => {
+    if (!dateToAdd || !/^\d{4}-\d{2}-\d{2}$/.test(dateToAdd)) {
+      setBulkError('Please choose a valid date.');
+      return;
+    }
+    if (dateToAdd > todayISO) {
+      setBulkError('Bulk dates cannot be in the future.');
+      return;
+    }
+    setBulkPickedDates((prev) => {
+      if (prev.includes(dateToAdd)) return prev;
+      if (prev.length >= 90) return prev;
+      return [...prev, dateToAdd].sort((a, b) => a.localeCompare(b));
+    });
+    setBulkError(null);
+  };
+
+  const handleSaveBulkDoses = async () => {
+    if (!onBulkLogDoses) return;
+    setBulkError(null);
+
+    if (bulkDateMode === 'range' && bulkRangeValidation.error) {
+      setBulkError(bulkRangeValidation.error);
+      return;
+    }
+    if (resolvedBulkDates.length === 0) {
+      setBulkError('Pick at least one valid date.');
+      return;
+    }
+
+    const selectedTemplates: BulkMedicationTemplate[] = allExistingCandidates
+      .filter((c) => bulkSelectedKeys.includes(c.key))
+      .map((c) => ({
+        key: c.key,
+        name: c.name,
+        dosageMg: c.dosageMg,
+        dosageAmount: c.dosageAmount,
+        dosageUnit: c.dosageUnit,
+        regimenType: c.regimenType,
+        category: c.category,
+        route: c.route,
+        cadence: c.cadence,
+        intervalHours: c.intervalHours,
+        intervalDays: c.intervalDays,
+        cycleDays: c.cycleDays,
+      }));
+
+    const trimmedCustomName = bulkCustomName.trim();
+    if (trimmedCustomName) {
+      const customDosage = composeDosageString(bulkCustomAmount, bulkCustomUnit);
+      const isAsNeeded = bulkCustomCategory === 'as_needed';
+      selectedTemplates.push({
+        key: `custom-${trimmedCustomName.toLowerCase()}`,
+        name: trimmedCustomName,
+        dosageMg: customDosage,
+        dosageAmount: bulkCustomAmount.trim(),
+        dosageUnit: bulkCustomUnit,
+        regimenType: isAsNeeded ? 'prn' : 'daily',
+        category: bulkCustomCategory,
+        route: resolveTreatmentRoute({
+          category: bulkCustomCategory,
+          dosageUnit: bulkCustomUnit,
+          name: trimmedCustomName,
+        }),
+        cadence: isAsNeeded ? 'as_needed' : 'daily',
+      });
+    }
+
+    if (selectedTemplates.length === 0) {
+      setBulkError('Select at least one medication or enter a treatment name.');
+      return;
+    }
+
+    setIsSavingBulk(true);
+    try {
+      const result = await onBulkLogDoses({
+        items: selectedTemplates,
+        dates: resolvedBulkDates,
+        doseTimeHHMM: bulkDoseTime || undefined,
+        relief: bulkRelief,
+        skipExistingSameTreatment: bulkSkipDuplicates,
+      });
+
+      setShowBulkLogModal(false);
+      if (result.addedDosesCount === 0 && result.skippedDosesCount > 0) {
+        setQuickLogConfirmation(
+          `All selected treatments were already logged across ${resolvedBulkDates.length} ${
+            resolvedBulkDates.length === 1 ? 'day' : 'days'
+          }. Existing entries were preserved.`
+        );
+      } else if (result.addedDosesCount > 0) {
+        const skippedNote =
+          result.skippedDosesCount > 0
+            ? ` (${result.skippedDosesCount} already logged skipped)`
+            : '';
+        setQuickLogConfirmation(
+          `Bulk logged ${result.addedDosesCount} ${
+            result.addedDosesCount === 1 ? 'dose' : 'doses'
+          } across ${result.updatedDaysCount} ${
+            result.updatedDaysCount === 1 ? 'day' : 'days'
+          }${skippedNote}.`
+        );
+      }
+    } finally {
+      setIsSavingBulk(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-4">
       {/* 1. Quick-Log Dose (1-Tap) & Timestamped Doses */}
       <section className="card-surface rounded-2xl p-4 space-y-3.5">
-        <div className="flex items-start justify-between gap-2.5">
+        <div className="flex flex-wrap items-start justify-between gap-2.5">
           <div className="flex items-center gap-2.5 min-w-0">
             <div
               className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
@@ -1027,6 +1429,22 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               </p>
             </div>
           </div>
+
+          {onBulkLogDoses && (
+            <button
+              type="button"
+              onClick={openBulkLogModal}
+              className="min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 shrink-0 active:scale-[0.98] transition-transform"
+              style={{
+                backgroundColor: 'var(--accent-soft-bg)',
+                color: 'var(--accent-text)',
+                border: '1px solid var(--accent-border)',
+              }}
+            >
+              <CalendarRange className="w-4 h-4 shrink-0" />
+              <span>Bulk Log Doses</span>
+            </button>
+          )}
         </div>
 
         {/* Time Since Last Dose Indicator */}
@@ -1042,7 +1460,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               <Clock className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
               <p className="text-xs text-[var(--text-secondary)] truncate">
                 <span className="font-semibold text-[var(--text-primary)]">
-                  Last taken {formatTimeSinceDose(lastTakenDose.timestamp, nowMs)}
+                  Last taken {formatTimeSinceDose(lastTakenDose.timestamp, nowMs, lastTakenDose.date)}
                 </span>{' '}
                 · {lastTakenDose.name}
                 {lastTakenDose.dosageMg ? ` (${lastTakenDose.dosageMg})` : ''}
@@ -1080,54 +1498,80 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           <div className="flex flex-wrap gap-2">
             {quickLogCandidates.map((cand) => {
               const sinceText = cand.lastTimestamp
-                ? formatTimeSinceDose(cand.lastTimestamp, nowMs)
+                ? formatTimeSinceDose(cand.lastTimestamp, nowMs, cand.lastDate)
                 : '';
               const badgeLabel = getCandidateBadgeLabel(cand);
               const cadenceSummary =
                 cand.cadence !== 'daily' && cand.cadence !== 'as_needed'
-                  ? formatCadenceSummary(cand.cadence, cand.intervalDays, cand.cycleDays)
+                  ? formatCadenceSummary(
+                      cand.cadence,
+                      cand.intervalDays,
+                      cand.cycleDays,
+                      cand.intervalHours
+                    )
                   : '';
+              const itemLabel = `${cand.name}${cand.dosageMg ? ` (${cand.dosageMg})` : ''}`;
               return (
-                <button
+                <div
                   key={cand.key}
-                  type="button"
-                  onClick={() => handleQuickLogCandidate(cand)}
-                  className="min-h-[46px] px-3 py-2 rounded-xl border text-left transition-transform active:scale-[0.98] flex items-center gap-2"
+                  className="min-h-[46px] rounded-xl border flex items-stretch overflow-hidden"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--accent-border)',
                   }}
                 >
-                  <span
-                    className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-white"
-                    style={{ backgroundColor: 'var(--accent-primary)' }}
+                  <button
+                    type="button"
+                    onClick={() => handleQuickLogCandidate(cand)}
+                    className="min-h-[46px] pl-3 pr-2.5 py-2 text-left transition-transform active:scale-[0.98] flex items-center gap-2 min-w-0"
                   >
-                    <Plus className="w-3.5 h-3.5" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-xs font-semibold text-[var(--text-primary)]">
-                        {cand.name}
-                      </span>
-                      <span
-                        className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
-                        style={{
-                          backgroundColor: 'var(--accent-soft-bg)',
-                          color: 'var(--accent-text)',
-                        }}
-                      >
-                        {badgeLabel}
-                      </span>
+                    <span
+                      className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-white"
+                      style={{ backgroundColor: 'var(--accent-primary)' }}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          {cand.name}
+                        </span>
+                        <span
+                          className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                          style={{
+                            backgroundColor: 'var(--accent-soft-bg)',
+                            color: 'var(--accent-text)',
+                          }}
+                        >
+                          {badgeLabel}
+                        </span>
+                      </div>
+                      {(cand.dosageMg || sinceText || cadenceSummary) && (
+                        <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                          {cand.dosageMg || 'Standard'}
+                          {cadenceSummary ? ` · ${cadenceSummary}` : ''}
+                          {sinceText ? ` · ${sinceText}` : ''}
+                        </p>
+                      )}
                     </div>
-                    {(cand.dosageMg || sinceText || cadenceSummary) && (
-                      <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                        {cand.dosageMg || 'Standard'}
-                        {cadenceSummary ? ` · ${cadenceSummary}` : ''}
-                        {sinceText ? ` · ${sinceText}` : ''}
-                      </p>
-                    )}
-                  </div>
-                </button>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDismissQuickLogCandidate(cand);
+                    }}
+                    aria-label={`Remove ${itemLabel} from Quick-Log`}
+                    title={
+                      cand.isFromRegimen
+                        ? 'Unpin from Saved Regimen & remove from Quick-Log'
+                        : 'Hide from Quick-Log (keeps past logs)'
+                    }
+                    className="min-h-[46px] min-w-[44px] px-2 flex items-center justify-center border-l border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               );
             })}
           </div>
@@ -1168,6 +1612,29 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           </div>
         )}
 
+        {hiddenHistoryCount > 0 && onChangeHiddenQuickLogKeys && (
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                onChangeHiddenQuickLogKeys([]);
+                setQuickLogConfirmation(
+                  `Restored ${hiddenHistoryCount} hidden quick-log ${
+                    hiddenHistoryCount === 1 ? 'treatment' : 'treatments'
+                  }.`
+                );
+              }}
+              className="min-h-[44px] px-2.5 rounded-xl text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5"
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Restore {hiddenHistoryCount} hidden{' '}
+                {hiddenHistoryCount === 1 ? 'treatment' : 'treatments'}
+              </span>
+            </button>
+          </div>
+        )}
+
         {/* Logged Doses for Selected Date (with inline dose adjust, quick-offset pills, custom time & Breakthrough/As-Needed toggle) */}
         {normalizedSelectedDateMeds.length > 0 && (
           <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
@@ -1178,17 +1645,23 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               const isBreakthrough = m.isBreakthrough === true || m.regimenType === 'prn';
               const currentRegimen: MedicationRegimenType = isBreakthrough ? 'prn' : 'daily';
               const category = resolveTreatmentCategory(m);
-              const route = resolveTreatmentRoute({ route: m.route, category });
-              const cadence: TreatmentCadence =
-                m.cadence ?? (isBreakthrough ? 'as_needed' : 'daily');
               const parsed = parseDosageAmountAndUnit(m.dosageMg);
               const currentAmount = m.dosageAmount ?? parsed.dosageAmount;
               const currentUnit = m.dosageUnit ?? parsed.dosageUnit;
+              const route = resolveTreatmentRoute({
+                route: m.route,
+                category,
+                dosageUnit: currentUnit,
+                name: m.name,
+              });
+              const cadence: TreatmentCadence =
+                m.cadence ?? (isBreakthrough ? 'as_needed' : 'daily');
               const pinned = isPinnedInRegimen(m.name, m.dosageMg);
               const time12h = formatDoseTime12h(m.timestamp);
-              const time24h = formatDoseTime24h(m.timestamp);
+              const dateTimeLocal = formatDoseDateTimeLocal(m.timestamp, selectedDate);
+              const doseDateISO = dateTimeLocal ? dateTimeLocal.split('T')[0] : null;
               const sinceLogged = m.timestamp
-                ? formatTimeSinceDose(m.timestamp, nowMs)
+                ? formatTimeSinceDose(m.timestamp, nowMs, selectedDate)
                 : '';
               const formLabel = getCandidateBadgeLabel({
                 category,
@@ -1243,34 +1716,41 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                         <span className="underline decoration-dotted underline-offset-2">
                           {m.dosageMg ? m.dosageMg : 'Adjust dose'}
                         </span>
-                        {time12h ? ` · Taken at ${time12h}` : ' · Time not set'}
+                        {time12h
+                          ? doseDateISO && doseDateISO !== selectedDate
+                            ? ` · Taken ${doseDateISO} at ${time12h}`
+                            : ` · Taken at ${time12h}`
+                          : ' · Date & time not set'}
                         {sinceLogged ? ` (${sinceLogged})` : ''}
                       </button>
                     </div>
                     <div className="flex items-center gap-1 shrink-0 -mt-1 -mr-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleTogglePinRegimen(m.name, m.dosageMg, currentRegimen, {
-                            category,
-                            route,
-                            dosageAmount: currentAmount,
-                            dosageUnit: currentUnit,
-                            cadence,
-                            intervalDays: m.intervalDays,
-                            cycleDays: m.cycleDays,
-                          })
-                        }
-                        aria-label={pinned ? `Unpin ${m.name}` : `Pin ${m.name} to regimen`}
-                        title={pinned ? 'Pinned to Saved Regimen' : 'Pin to Saved Regimen'}
-                        className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-[var(--accent-text)]"
-                      >
-                        {pinned ? (
-                          <BookmarkCheck className="w-4 h-4" />
-                        ) : (
-                          <Bookmark className="w-4 h-4 text-[var(--text-muted)]" />
-                        )}
-                      </button>
+                      {visibility.savedRegimen && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleTogglePinRegimen(m.name, m.dosageMg, currentRegimen, {
+                              category,
+                              route,
+                              dosageAmount: currentAmount,
+                              dosageUnit: currentUnit,
+                              cadence,
+                              intervalHours: m.intervalHours,
+                              intervalDays: m.intervalDays,
+                              cycleDays: m.cycleDays,
+                            })
+                          }
+                          aria-label={pinned ? `Unpin ${m.name}` : `Pin ${m.name} to regimen`}
+                          title={pinned ? 'Pinned to Saved Regimen' : 'Pin to Saved Regimen'}
+                          className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-[var(--accent-text)]"
+                        >
+                          {pinned ? (
+                            <BookmarkCheck className="w-4 h-4" />
+                          ) : (
+                            <Bookmark className="w-4 h-4 text-[var(--text-muted)]" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleRemoveMedication(m.id)}
@@ -1342,11 +1822,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       </button>
                     ))}
                     <input
-                      type="time"
-                      aria-label={`Custom dose time for ${m.name}`}
-                      value={time24h}
-                      onChange={(e) => handleCustomDoseTimeChange(m.id, e.target.value)}
-                      className="min-h-[36px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--text-primary)] tabular-nums ml-auto"
+                      type="datetime-local"
+                      aria-label={`Custom dose date and time for ${m.name}`}
+                      value={dateTimeLocal}
+                      onChange={(e) => handleCustomDoseDateTimeChange(m.id, e.target.value)}
+                      className="min-h-[36px] max-w-full px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--text-primary)] tabular-nums ml-auto"
                     />
                   </div>
 
@@ -1428,7 +1908,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       </section>
 
       {/* 2. Saved Active Regimen Accordion */}
-      <section className="card-surface rounded-2xl overflow-hidden">
+      {visibility.savedRegimen && (
+        <section className="card-surface rounded-2xl overflow-hidden">
         <button
           type="button"
           onClick={() => setRegimenExpanded((prev) => !prev)}
@@ -1505,7 +1986,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     regimenType: item.regimenType,
                     route: item.route,
                   });
-                  const route = resolveTreatmentRoute({ route: item.route, category });
+                  const parsed = parseDosageAmountAndUnit(item.dosageMg);
+                  const unit = item.dosageUnit ?? parsed.dosageUnit;
+                  const route = resolveTreatmentRoute({
+                    route: item.route,
+                    category,
+                    dosageUnit: unit,
+                    name: item.name,
+                  });
                   const cadence: TreatmentCadence =
                     item.cadence ?? (item.regimenType === 'prn' ? 'as_needed' : 'daily');
                   const badge = getCandidateBadgeLabel({
@@ -1516,9 +2004,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   const cadenceLabel = formatCadenceSummary(
                     cadence,
                     item.intervalDays,
-                    item.cycleDays
+                    item.cycleDays,
+                    item.intervalHours
                   );
-                  const parsed = parseDosageAmountAndUnit(item.dosageMg);
                   return (
                     <div
                       key={item.id}
@@ -1551,14 +2039,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             name: item.name,
                             dosageMg: item.dosageMg,
                             dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
-                            dosageUnit: item.dosageUnit ?? parsed.dosageUnit,
+                            dosageUnit: unit,
                             regimenType: item.regimenType,
                             category,
                             route,
                             cadence,
+                            intervalHours: item.intervalHours,
                             intervalDays: item.intervalDays,
                             cycleDays: item.cycleDays,
                             isFromRegimen: true,
+                            hasHistoricalLogs: false,
                           })
                         }
                         className="min-h-[36px] px-2.5 rounded-lg text-[11px] font-semibold text-white shrink-0"
@@ -1583,7 +2073,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             )}
           </div>
         )}
-      </section>
+        </section>
+      )}
 
       {/* 3. Search Catalog & Add New Medication / Treatment Accordion */}
       <section className="card-surface rounded-2xl overflow-hidden">
@@ -1821,7 +2312,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     {formatCadenceSummary(
                       treatmentCadence,
                       parsedIntervalDays,
-                      cycleDaysInput
+                      cycleDaysInput,
+                      parsedIntervalHours
                     )}
                   </p>
                 </div>
@@ -1841,7 +2333,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     <div className="flex flex-wrap gap-1.5">
                       {(
                         [
-                          'oral',
+                          'oral_pill',
+                          'oral_liquid',
                           'inhaler',
                           'injection',
                           'infusion',
@@ -1886,7 +2379,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     </p>
                     <div className="flex flex-wrap gap-1.5">
                       {(
-                        ['daily', 'interval', 'weekly', 'cyclic', 'as_needed'] as TreatmentCadence[]
+                        [
+                          'hourly',
+                          'daily',
+                          'interval',
+                          'weekly',
+                          'cyclic',
+                          'as_needed',
+                        ] as TreatmentCadence[]
                       ).map((cadOpt) => {
                         const active = treatmentCadence === cadOpt;
                         return (
@@ -1916,6 +2416,23 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       })}
                     </div>
                   </div>
+
+                  {treatmentCadence === 'hourly' && (
+                    <div>
+                      <label className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1">
+                        Repeat Every X Hours
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={72}
+                        value={intervalHoursInput}
+                        onChange={(e) => setIntervalHoursInput(e.target.value)}
+                        placeholder="e.g., 4, 6, 8, or 12"
+                        className="w-full min-h-[40px] px-3 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                      />
+                    </div>
+                  )}
 
                   {treatmentCadence === 'interval' && (
                     <div>
@@ -2001,6 +2518,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                 Add to {selectedDate}
               </button>
 
+              {visibility.savedRegimen && (
               <button
                 type="button"
                 onClick={() =>
@@ -2016,6 +2534,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       dosageAmount: dosageAmount.trim(),
                       dosageUnit,
                       cadence: treatmentCadence,
+                      intervalHours:
+                        treatmentCadence === 'hourly' ? parsedIntervalHours : undefined,
                       intervalDays:
                         treatmentCadence === 'interval' ? parsedIntervalDays : undefined,
                       cycleDays:
@@ -2040,13 +2560,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   </>
                 )}
               </button>
+              )}
             </div>
           </div>
         )}
       </section>
 
       {/* 3. Discreet Medication Reminders Accordion */}
-      <section className="card-surface rounded-2xl overflow-hidden">
+      {visibility.reminders && (
+        <section className="card-surface rounded-2xl overflow-hidden">
         <button
           type="button"
           onClick={() => setRemindersExpanded((prev) => !prev)}
@@ -2287,8 +2809,514 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             </div>
           </div>
         )}
-      </section>
+        </section>
+      )}
+
+      {/* Bulk Log Doses Modal */}
+      {showBulkLogModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-meds-title"
+          onClick={() => setShowBulkLogModal(false)}
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[88dvh] rounded-3xl card-surface shadow-xl flex flex-col overflow-hidden"
+          >
+            {/* Header */}
+            <div className="px-5 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+                  style={{
+                    backgroundColor: 'var(--accent-soft-bg)',
+                    color: 'var(--accent-text)',
+                    border: '1px solid var(--accent-border)',
+                  }}
+                >
+                  <CalendarRange className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2
+                    id="bulk-meds-title"
+                    className="text-base font-semibold text-[var(--text-primary)] truncate"
+                  >
+                    Bulk Log Doses
+                  </h2>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    Add doses across multiple days without overwriting existing entries
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBulkLogModal(false)}
+                aria-label="Close bulk medication logging"
+                className="min-h-[44px] min-w-[44px] -mr-2 rounded-xl flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+              {/* 1. Select Treatments */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <p className="text-xs font-semibold text-[var(--text-secondary)]">
+                    1. Select Medications / Treatments
+                  </p>
+                  {allExistingCandidates.length > 0 && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBulkSelectedKeys(allExistingCandidates.map((c) => c.key));
+                          setBulkError(null);
+                        }}
+                        className="text-[11px] font-semibold text-[var(--accent-text)] hover:underline"
+                      >
+                        Select All
+                      </button>
+                      {bulkSelectedKeys.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setBulkSelectedKeys([])}
+                          className="text-[11px] font-medium text-[var(--text-muted)] hover:underline"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {allExistingCandidates.length > 0 ? (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                    {allExistingCandidates.map((cand) => {
+                      const checked = bulkSelectedKeys.includes(cand.key);
+                      const badge = getCandidateBadgeLabel(cand);
+                      return (
+                        <button
+                          key={cand.key}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          onClick={() => toggleBulkCandidateKey(cand.key)}
+                          className="w-full min-h-[46px] px-3 py-2 rounded-xl border flex items-center gap-3 text-left transition-colors"
+                          style={
+                            checked
+                              ? {
+                                  backgroundColor: 'var(--accent-soft-bg)',
+                                  borderColor: 'var(--accent-primary)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--bg-canvas)',
+                                  borderColor: 'var(--border-hairline)',
+                                }
+                          }
+                        >
+                          <span
+                            className="w-5 h-5 rounded-md flex items-center justify-center border shrink-0"
+                            style={
+                              checked
+                                ? {
+                                    backgroundColor: 'var(--accent-primary)',
+                                    borderColor: 'var(--accent-primary)',
+                                    color: '#FFFFFF',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--bg-subtle)',
+                                    borderColor: 'var(--border-hairline)',
+                                  }
+                            }
+                          >
+                            {checked && <Check className="w-3.5 h-3.5" />}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                                {cand.name}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
+                                {badge}
+                              </span>
+                              {cand.isFromRegimen && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                                  style={{
+                                    backgroundColor: 'var(--bg-card)',
+                                    color: 'var(--accent-text)',
+                                  }}
+                                >
+                                  Regimen
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                              {cand.dosageMg || 'Standard'}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[var(--text-muted)] rounded-xl p-3 bg-[var(--bg-subtle)]">
+                    No saved regimen or recent treatments yet—enter a treatment name below to bulk
+                    log across dates.
+                  </p>
+                )}
+
+                {/* Optional Additional / Custom Treatment */}
+                <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2">
+                  <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                    {allExistingCandidates.length > 0
+                      ? 'Or include another treatment'
+                      : 'Enter treatment to bulk log'}
+                  </p>
+                  <input
+                    type="text"
+                    value={bulkCustomName}
+                    onChange={(e) => {
+                      setBulkCustomName(e.target.value);
+                      setBulkError(null);
+                    }}
+                    placeholder="Treatment name (e.g., Ibuprofen, Magnesium, Vitamin D3)"
+                    className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)]"
+                  />
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={bulkCustomAmount}
+                      onChange={(e) => setBulkCustomAmount(e.target.value)}
+                      placeholder="Dose (e.g., 400)"
+                      className="min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                    />
+                    <select
+                      aria-label="Custom bulk dose unit"
+                      value={bulkCustomUnit}
+                      onChange={(e) => setBulkCustomUnit(e.target.value as DosageUnit)}
+                      className="min-h-[44px] px-2 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
+                    >
+                      {DOSAGE_UNITS.map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label="Custom bulk treatment category"
+                      value={bulkCustomCategory}
+                      onChange={(e) =>
+                        setBulkCustomCategory(e.target.value as TreatmentCategory)
+                      }
+                      className="min-h-[44px] px-2 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
+                    >
+                      <option value="prescription">Scheduled</option>
+                      <option value="supplement">Supplement</option>
+                      <option value="infusion">Infusion / Inj</option>
+                      <option value="as_needed">As Needed</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Choose Dates */}
+              <div className="space-y-2.5 pt-2 border-t border-[var(--border-hairline)]">
+                <p className="text-xs font-semibold text-[var(--text-secondary)]">
+                  2. Choose Dates
+                </p>
+
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    { id: 'range' as const, label: 'Date Range' },
+                    { id: 'multiple' as const, label: 'Multiple Dates' },
+                  ].map((modeOpt) => {
+                    const active = bulkDateMode === modeOpt.id;
+                    return (
+                      <button
+                        key={modeOpt.id}
+                        type="button"
+                        onClick={() => {
+                          setBulkDateMode(modeOpt.id);
+                          setBulkError(null);
+                        }}
+                        aria-pressed={active}
+                        className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold transition-colors"
+                        style={
+                          active
+                            ? {
+                                backgroundColor: 'var(--accent-primary)',
+                                borderColor: 'var(--accent-primary)',
+                                color: '#FFFFFF',
+                              }
+                            : {
+                                backgroundColor: 'var(--bg-canvas)',
+                                borderColor: 'var(--border-hairline)',
+                                color: 'var(--text-secondary)',
+                              }
+                        }
+                      >
+                        {modeOpt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {bulkDateMode === 'range' ? (
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap gap-1.5">
+                      {[3, 5, 7, 14].map((days) => (
+                        <button
+                          key={days}
+                          type="button"
+                          onClick={() => {
+                            const end = selectedDate <= todayISO ? selectedDate : todayISO;
+                            setBulkEndDate(end);
+                            setBulkStartDate(addDaysISO(end, -(days - 1)));
+                            setBulkError(null);
+                          }}
+                          className="min-h-[36px] px-2.5 rounded-lg border text-[11px] font-semibold bg-[var(--bg-canvas)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:border-[var(--accent-primary)] tabular-nums"
+                        >
+                          {days} Days Ending {selectedDate === todayISO ? 'Today' : selectedDate}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label
+                          htmlFor="bulk-meds-start-date"
+                          className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                        >
+                          Start Date
+                        </label>
+                        <input
+                          id="bulk-meds-start-date"
+                          type="date"
+                          value={bulkStartDate}
+                          max={todayISO}
+                          onChange={(e) => {
+                            setBulkStartDate(e.target.value);
+                            setBulkError(null);
+                          }}
+                          className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="bulk-meds-end-date"
+                          className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                        >
+                          End Date
+                        </label>
+                        <input
+                          id="bulk-meds-end-date"
+                          type="date"
+                          value={bulkEndDate}
+                          max={todayISO}
+                          onChange={(e) => {
+                            setBulkEndDate(e.target.value);
+                            setBulkError(null);
+                          }}
+                          className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="date"
+                        aria-label="Pick date to add"
+                        value={bulkDateInput}
+                        max={todayISO}
+                        onChange={(e) => {
+                          setBulkDateInput(e.target.value);
+                          setBulkError(null);
+                        }}
+                        className="flex-1 min-w-0 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleAddPickedBulkDate(bulkDateInput)}
+                        className="min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold shrink-0"
+                        style={{ backgroundColor: 'var(--accent-primary)' }}
+                      >
+                        Add Date
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleAddPickedBulkDate(addDaysISO(todayISO, -2))}
+                        className="min-h-[36px] px-2.5 rounded-lg border text-[11px] font-medium bg-[var(--bg-canvas)] border-[var(--border-hairline)] text-[var(--text-secondary)]"
+                      >
+                        + 2 Days Ago
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAddPickedBulkDate(addDaysISO(todayISO, -1))}
+                        className="min-h-[36px] px-2.5 rounded-lg border text-[11px] font-medium bg-[var(--bg-canvas)] border-[var(--border-hairline)] text-[var(--text-secondary)]"
+                      >
+                        + Yesterday
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAddPickedBulkDate(todayISO)}
+                        className="min-h-[36px] px-2.5 rounded-lg border text-[11px] font-medium bg-[var(--bg-canvas)] border-[var(--border-hairline)] text-[var(--text-secondary)]"
+                      >
+                        + Today
+                      </button>
+                    </div>
+
+                    {resolvedBulkDates.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {resolvedBulkDates.map((d) => (
+                          <button
+                            key={d}
+                            type="button"
+                            onClick={() =>
+                              setBulkPickedDates((prev) => prev.filter((item) => item !== d))
+                            }
+                            aria-label={`Remove date ${d}`}
+                            className="min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold tabular-nums flex items-center gap-1.5"
+                            style={{
+                              backgroundColor: 'var(--accent-soft-bg)',
+                              border: '1px solid var(--accent-border)',
+                              color: 'var(--accent-text)',
+                            }}
+                          >
+                            <span>{d}</span>
+                            <X className="w-3 h-3" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Dose Time, Relief & Non-Overwrite Safety */}
+              <div className="space-y-2.5 pt-2 border-t border-[var(--border-hairline)]">
+                <p className="text-xs font-semibold text-[var(--text-secondary)]">
+                  3. Time &amp; Options
+                </p>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label
+                      htmlFor="bulk-dose-time"
+                      className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                    >
+                      Dose Time (optional)
+                    </label>
+                    <input
+                      id="bulk-dose-time"
+                      type="time"
+                      value={bulkDoseTime}
+                      onChange={(e) => setBulkDoseTime(e.target.value)}
+                      className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="bulk-dose-relief"
+                      className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                    >
+                      Symptom Relief
+                    </label>
+                    <select
+                      id="bulk-dose-relief"
+                      value={bulkRelief}
+                      onChange={(e) => setBulkRelief(e.target.value as SymptomReliefOption)}
+                      className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
+                    >
+                      {RELIEF_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={bulkSkipDuplicates}
+                  onClick={() => setBulkSkipDuplicates((prev) => !prev)}
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-start gap-3 text-left"
+                >
+                  <span
+                    className="w-5 h-5 mt-0.5 rounded-md flex items-center justify-center border shrink-0"
+                    style={
+                      bulkSkipDuplicates
+                        ? {
+                            backgroundColor: 'var(--accent-primary)',
+                            borderColor: 'var(--accent-primary)',
+                            color: '#FFFFFF',
+                          }
+                        : {
+                            backgroundColor: 'var(--bg-subtle)',
+                            borderColor: 'var(--border-hairline)',
+                          }
+                    }
+                  >
+                    {bulkSkipDuplicates && <Check className="w-3.5 h-3.5" />}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-[var(--text-primary)]">
+                      Skip if same treatment is already logged on a date
+                    </p>
+                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                      Existing doses and daily records on target dates are never overwritten
+                    </p>
+                  </div>
+                </button>
+              </div>
+
+              {(bulkError || (bulkDateMode === 'range' && bulkRangeValidation.error)) && (
+                <p className="text-xs font-medium text-red-600 dark:text-red-400" role="alert">
+                  {bulkError || bulkRangeValidation.error}
+                </p>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="px-5 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowBulkLogModal(false)}
+                className="min-h-[44px] px-4 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-semibold text-[var(--text-secondary)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isSavingBulk}
+                onClick={() => void handleSaveBulkDoses()}
+                className="flex-1 min-h-[44px] px-4 rounded-2xl text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-45 active:scale-[0.99] transition-transform"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                <CalendarRange className="w-4 h-4 shrink-0" />
+                {isSavingBulk
+                  ? 'Saving...'
+                  : `Log Across ${resolvedBulkDates.length} ${
+                      resolvedBulkDates.length === 1 ? 'Day' : 'Days'
+                    }`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
+
 

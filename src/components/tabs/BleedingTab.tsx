@@ -1,6 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { CalendarRange, Check, ChevronDown, ChevronUp, Droplets, Minus, Plus } from 'lucide-react';
-import { BleedingContext, BleedingLog, SavedRegimenItem } from '../../types/health';
+import {
+  BleedingContext,
+  BleedingLog,
+  FeatureVisibility,
+  SavedRegimenItem,
+} from '../../types/health';
+import { DEFAULT_FEATURE_VISIBILITY } from '../../data/featureVisibility';
 import {
   BLEED_ML_WEIGHTS,
   BULK_FLOW_LABELS,
@@ -25,6 +31,7 @@ interface BleedingTabProps {
   onBulkLogCycleDays: (
     options: Omit<BulkLogCycleDaysOptions, 'savedRegimen'>
   ) => Promise<number>;
+  visibility?: FeatureVisibility['bleeding'];
 }
 
 interface CounterItem {
@@ -98,7 +105,9 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
   onChange,
   savedRegimen,
   onBulkLogCycleDays,
+  visibility = DEFAULT_FEATURE_VISIBILITY.bleeding,
 }) => {
+  const [summaryExpanded, setSummaryExpanded] = useState(true);
   const totalMl = calculateDailyBleedMl(bleeding);
   const totalLiners = bleeding.liners ?? 0;
   const totalPads = bleeding.padsRegular + bleeding.padsSuper + bleeding.padsOvernight;
@@ -116,7 +125,7 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
     (bleeding.periodUnderwearHeavy ?? 0);
   const activeCharCount =
     (bleeding.largeClots ? 1 : 0) +
-    (bleeding.intermenstrual ? 1 : 0) +
+    (visibility.intermenstrualContext && bleeding.intermenstrual ? 1 : 0) +
     (bleeding.postcoital ? 1 : 0);
 
   const padsBadgeText =
@@ -361,17 +370,22 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Multi-Tone Estimated Daily Blood Loss Summary + Quick Flow & Context Card */}
+      {/* Multi-Tone Estimated Daily Blood Loss Summary + Quick Flow & Context Card (Collapsible) */}
       <div
-        className="rounded-2xl p-4 space-y-3.5"
+        className="rounded-2xl overflow-hidden"
         style={{
           backgroundColor: 'var(--accent-soft-bg)',
           border: '1.5px solid var(--accent-border)',
           boxShadow: 'var(--card-shadow)',
         }}
       >
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0">
+        <button
+          type="button"
+          onClick={() => setSummaryExpanded((prev) => !prev)}
+          aria-expanded={summaryExpanded}
+          className="w-full min-h-[44px] p-4 flex items-center justify-between gap-3 text-left"
+        >
+          <div className="flex items-center gap-3 min-w-0">
             <div
               className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0 text-white shadow-xs"
               style={{ backgroundColor: 'var(--accent-primary)' }}
@@ -385,109 +399,65 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
               <p className="text-2xl font-bold tabular-nums mt-0.5 text-[var(--text-primary)]">
                 {totalMl} mL
               </p>
-              <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                Clinical reference: &gt;80 mL per full cycle meets HMB threshold
-              </p>
             </div>
           </div>
 
-          {totalMl > 0 && (
-            <div
-              className="px-3.5 py-2 rounded-xl text-xs font-bold tabular-nums shrink-0"
-              style={
-                totalMl >= 40
-                  ? {
-                      backgroundColor: 'var(--accent-primary)',
-                      color: '#FFFFFF',
-                      border: '1px solid var(--accent-primary)',
-                    }
-                  : {
-                      backgroundColor: 'var(--bg-card)',
-                      color: 'var(--accent-text)',
-                      border: '1.5px solid var(--accent-border)',
-                    }
-              }
-            >
-              {totalMl >= 40 ? 'Heavy Day' : totalMl >= 15 ? 'Moderate' : 'Light'}
-            </div>
-          )}
-        </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {totalMl > 0 && (
+              <div
+                className="px-3.5 py-2 rounded-xl text-xs font-bold tabular-nums shrink-0"
+                style={
+                  totalMl >= 40
+                    ? {
+                        backgroundColor: 'var(--accent-primary)',
+                        color: '#FFFFFF',
+                        border: '1px solid var(--accent-primary)',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-card)',
+                        color: 'var(--accent-text)',
+                        border: '1.5px solid var(--accent-border)',
+                      }
+                }
+              >
+                {totalMl >= 40 ? 'Heavy Day' : totalMl >= 15 ? 'Moderate' : 'Light'}
+              </div>
+            )}
+            {summaryExpanded ? (
+              <ChevronUp className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
+            ) : (
+              <ChevronDown className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
+            )}
+          </div>
+        </button>
 
-        {/* Quick Flow Level Selector */}
-        <div
-          className="pt-3 border-t space-y-2.5"
-          style={{ borderColor: 'var(--accent-border)' }}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-[var(--text-primary)]">Quick Flow Level</p>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              Or fine-tune exact products below
+        {summaryExpanded && (
+          <div className="px-4 pb-4 space-y-3.5">
+            <p className="text-xs text-[var(--text-secondary)]">
+              Clinical reference: &gt;80 mL per full cycle meets HMB threshold
             </p>
-          </div>
-          <div className="grid grid-cols-4 gap-1.5">
-            {UNIFORM_FLOW_OPTIONS.map((opt) => {
-              const active = activeQuickFlow === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => handleSelectQuickFlow(opt.value)}
-                  aria-pressed={active}
-                  className="min-h-[44px] px-1.5 py-1.5 rounded-xl border text-center transition-colors active:scale-[0.98]"
-                  style={
-                    active
-                      ? {
-                          backgroundColor: 'var(--accent-primary)',
-                          borderColor: 'var(--accent-primary)',
-                          color: '#FFFFFF',
-                        }
-                      : {
-                          backgroundColor: 'var(--bg-card)',
-                          borderColor: 'var(--accent-border)',
-                          color: 'var(--text-primary)',
-                        }
-                  }
-                >
-                  <span className="block text-xs font-semibold leading-tight">{opt.label}</span>
-                  <span
-                    className="block text-[10px] tabular-nums mt-0.5"
-                    style={{ opacity: active ? 0.9 : 0.7 }}
-                  >
-                    {opt.mlHint}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
 
-          {/* Bleeding Context Two-Pill Toggle (shown whenever any flow/bleeding is active) */}
-          {(totalMl > 0 ||
-            activeQuickFlow !== null ||
-            currentContext === 'intermenstrual' ||
-            bleeding.intermenstrual) && (
-            <div className="pt-1 space-y-1.5">
-              <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                Bleeding Context
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                {[
-                  {
-                    value: 'period' as const,
-                    label: 'Menstrual Period',
-                  },
-                  {
-                    value: 'intermenstrual' as const,
-                    label: 'Between Cycles / Unscheduled',
-                  },
-                ].map((ctx) => {
-                  const active = currentContext === ctx.value;
+            {/* Quick Flow Level Selector */}
+            <div
+              className="pt-3 border-t space-y-2.5"
+              style={{ borderColor: 'var(--accent-border)' }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-[var(--text-primary)]">Quick Flow Level</p>
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  Or fine-tune exact products below
+                </p>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {UNIFORM_FLOW_OPTIONS.map((opt) => {
+                  const active = activeQuickFlow === opt.value;
                   return (
                     <button
-                      key={ctx.value}
+                      key={opt.value}
                       type="button"
-                      onClick={() => handleSelectBleedingContext(ctx.value)}
+                      onClick={() => handleSelectQuickFlow(opt.value)}
                       aria-pressed={active}
-                      className="min-h-[42px] px-2.5 py-1.5 rounded-full border text-[11px] sm:text-xs font-semibold leading-tight transition-colors active:scale-[0.98]"
+                      className="min-h-[44px] px-1.5 py-1.5 rounded-xl border text-center transition-colors active:scale-[0.98]"
                       style={
                         active
                           ? {
@@ -498,27 +468,85 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
                           : {
                               backgroundColor: 'var(--bg-card)',
                               borderColor: 'var(--accent-border)',
-                              color: 'var(--text-secondary)',
+                              color: 'var(--text-primary)',
                             }
                       }
                     >
-                      {ctx.label}
+                      <span className="block text-xs font-semibold leading-tight">{opt.label}</span>
+                      <span
+                        className="block text-[10px] tabular-nums mt-0.5"
+                        style={{ opacity: active ? 0.9 : 0.7 }}
+                      >
+                        {opt.mlHint}
+                      </span>
                     </button>
                   );
                 })}
               </div>
-              <p className="text-[11px] text-[var(--text-muted)] leading-snug">
-                {currentContext === 'intermenstrual'
-                  ? 'Logs breakthrough bleeding, intermenstrual spotting, or unscheduled flow without resetting Cycle Day 1.'
-                  : 'Counts toward normal menstrual cycle start and bleed duration.'}
-              </p>
+
+              {/* Bleeding Context Two-Pill Toggle (shown whenever any flow/bleeding is active) */}
+              {visibility.intermenstrualContext &&
+                (totalMl > 0 ||
+                  activeQuickFlow !== null ||
+                  currentContext === 'intermenstrual' ||
+                  bleeding.intermenstrual) && (
+                <div className="pt-1 space-y-1.5">
+                  <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                    Bleeding Context
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {[
+                      {
+                        value: 'period' as const,
+                        label: 'Menstrual Period',
+                      },
+                      {
+                        value: 'intermenstrual' as const,
+                        label: 'Between Cycles / Unscheduled',
+                      },
+                    ].map((ctx) => {
+                      const active = currentContext === ctx.value;
+                      return (
+                        <button
+                          key={ctx.value}
+                          type="button"
+                          onClick={() => handleSelectBleedingContext(ctx.value)}
+                          aria-pressed={active}
+                          className="min-h-[42px] px-2.5 py-1.5 rounded-full border text-[11px] sm:text-xs font-semibold leading-tight transition-colors active:scale-[0.98]"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: 'var(--accent-primary)',
+                                  borderColor: 'var(--accent-primary)',
+                                  color: '#FFFFFF',
+                                }
+                              : {
+                                  backgroundColor: 'var(--bg-card)',
+                                  borderColor: 'var(--accent-border)',
+                                  color: 'var(--text-secondary)',
+                                }
+                          }
+                        >
+                          {ctx.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+                    {currentContext === 'intermenstrual'
+                      ? 'Logs breakthrough bleeding, intermenstrual spotting, or unscheduled flow without resetting Cycle Day 1.'
+                      : 'Counts toward normal menstrual cycle start and bleed duration.'}
+                  </p>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* 1. Pads Accordion */}
-      <section className="card-surface rounded-2xl overflow-hidden">
+      {visibility.pads && (
+        <section className="card-surface rounded-2xl overflow-hidden">
         <button
           type="button"
           onClick={() => setPadsExpanded((prev) => !prev)}
@@ -557,10 +585,12 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
             {PAD_ITEMS.map(renderCounterRow)}
           </div>
         )}
-      </section>
+        </section>
+      )}
 
       {/* 2. Tampons Accordion */}
-      <section className="card-surface rounded-2xl overflow-hidden">
+      {visibility.tampons && (
+        <section className="card-surface rounded-2xl overflow-hidden">
         <button
           type="button"
           onClick={() => setTamponsExpanded((prev) => !prev)}
@@ -599,10 +629,12 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
             {TAMPON_ITEMS.map(renderCounterRow)}
           </div>
         )}
-      </section>
+        </section>
+      )}
 
       {/* 3. Reusable Products Accordion */}
-      <section className="card-surface rounded-2xl overflow-hidden">
+      {visibility.reusableProducts && (
+        <section className="card-surface rounded-2xl overflow-hidden">
         <button
           type="button"
           onClick={() => setReusableExpanded((prev) => !prev)}
@@ -693,7 +725,8 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
             {REUSABLE_COUNTER_ITEMS.map(renderCounterRow)}
           </div>
         )}
-      </section>
+        </section>
+      )}
 
       {/* 4. Bleeding Characteristics Accordion */}
       <section className="card-surface rounded-2xl overflow-hidden">
@@ -750,7 +783,7 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
                 label: 'Bleeding after sex (Postcoital)',
                 detail: 'Document occurrence for clinical evaluation',
               },
-            ].map((toggle) => {
+            ].filter((t) => visibility.intermenstrualContext || t.key !== 'intermenstrual').map((toggle) => {
               const active = bleeding[toggle.key];
               return (
                 <button
@@ -799,7 +832,8 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
       </section>
 
       {/* 5. Bulk Log Cycle Days Accordion (Collapsed by default) */}
-      <section className="card-surface rounded-2xl overflow-hidden">
+      {visibility.bulkLogCycleDays && (
+        <section className="card-surface rounded-2xl overflow-hidden">
         <button
           type="button"
           onClick={() => setBulkExpanded((prev) => !prev)}
@@ -1064,7 +1098,8 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
             </div>
 
             {/* Bulk Bleeding Context Selector */}
-            <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2">
+            {visibility.intermenstrualContext && (
+              <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2">
               <p className="text-xs font-semibold text-[var(--text-secondary)]">
                 Bleeding Context for Batch
               </p>
@@ -1115,6 +1150,7 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
                   : 'Counts these days toward normal menstrual cycle start and bleed duration.'}
               </p>
             </div>
+            )}
 
             {/* Optional Quick Add-Ons */}
             <div className="pt-2 border-t border-[var(--border-hairline)] space-y-2">
@@ -1238,7 +1274,8 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
             </div>
           </div>
         )}
-      </section>
+        </section>
+      )}
     </div>
   );
 };

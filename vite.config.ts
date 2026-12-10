@@ -62,8 +62,7 @@ export default defineConfig(() => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
@@ -89,6 +88,20 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(rootDir, '.'),
       },
+      dedupe: ['react', 'react-dom'],
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'motion/react',
+        'lucide-react',
+        'jspdf',
+        '@zip.js/zip.js',
+      ],
     },
     server: {
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

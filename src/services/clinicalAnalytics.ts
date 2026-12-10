@@ -3,6 +3,8 @@ import {
   BleedingContext,
   BleedingLog,
   ClinicalInsightsReport,
+  CycleComparisonMetric,
+  CycleComparisonSummary,
   CyclePhase,
   CycleSummary,
   DailyLog,
@@ -21,6 +23,9 @@ import {
   TreatmentCategory,
   TreatmentRoute,
   UnscheduledBleedDay,
+  WeightPhaseStat,
+  WeightSummary,
+  WeightTrendPoint,
 } from '../types/health';
 
 export const BLEED_ML_WEIGHTS = {
@@ -85,12 +90,14 @@ export const SYSTEMIC_BODY_ZONE_LABELS: Record<SystemicPainZone, string> = {
 
 export const PAIN_QUALITY_LABELS: Record<PainQualityType, string> = {
   dull_aching: 'Dull / Aching',
+  gnawing_deep: 'Gnawing / Deep',
   sharp_stabbing: 'Sharp / Stabbing',
-  throbbing_pounding: 'Throbbing / Pounding',
+  throbbing_pounding: 'Throbbing / Pulsing',
   burning: 'Burning',
+  cold_freezing: 'Cold / Freezing',
   shooting_electric: 'Shooting / Electric',
   tingling_numbness: 'Tingling / Numbness',
-  tight_spasming: 'Tight / Spasming',
+  tight_spasming: 'Cramping / Squeezing',
 };
 
 export const TREATMENT_CATEGORY_LABELS: Record<TreatmentCategory, string> = {
@@ -101,6 +108,8 @@ export const TREATMENT_CATEGORY_LABELS: Record<TreatmentCategory, string> = {
 };
 
 export const TREATMENT_ROUTE_LABELS: Record<TreatmentRoute, string> = {
+  oral_pill: 'Oral (Pill)',
+  oral_liquid: 'Oral (Liquid)',
   oral: 'Oral (Pill / Liquid)',
   inhaler: 'Inhaler / Nebulizer',
   injection: 'Injection',
@@ -112,6 +121,8 @@ export const TREATMENT_ROUTE_LABELS: Record<TreatmentRoute, string> = {
 };
 
 export const TREATMENT_ROUTE_SHORT_LABELS: Record<TreatmentRoute, string> = {
+  oral_pill: 'Pill',
+  oral_liquid: 'Liquid',
   oral: 'Oral',
   inhaler: 'Inhaler / Neb',
   injection: 'Injection',
@@ -123,6 +134,7 @@ export const TREATMENT_ROUTE_SHORT_LABELS: Record<TreatmentRoute, string> = {
 };
 
 export const TREATMENT_CADENCE_LABELS: Record<TreatmentCadence, string> = {
+  hourly: 'Every X Hours',
   daily: 'Daily',
   interval: 'Every X Days',
   weekly: 'Weekly',
@@ -191,6 +203,7 @@ export function createEmptyDailyLog(date: string): DailyLog {
     },
     pain: {
       zones: [],
+      pelvicPainPins: [],
       severity: 0,
       functionalImpact: 0,
       painfulBowelMovement: false,
@@ -199,6 +212,7 @@ export function createEmptyDailyLog(date: string): DailyLog {
       systemicFlares: [],
       systemicSeverity: 0,
       systemicPainZones: [],
+      systemicPainPins: [],
       painQualities: [],
       postBleedExhaustion: false,
       dizzinessLightheadedness: false,
@@ -238,6 +252,18 @@ export function calculateDailyBleedMl(b: BleedingLog): number {
     (b.periodUnderwearHeavy ?? 0) * BLEED_ML_WEIGHTS.periodUnderwearHeavy +
     Math.max(0, b.cupDiscMl)
   );
+}
+
+export const KG_TO_LBS = 2.2046226218;
+
+export function kgToLbs(kg: number): number {
+  if (!Number.isFinite(kg) || kg <= 0) return 0;
+  return Number((kg * KG_TO_LBS).toFixed(1));
+}
+
+export function lbsToKg(lbs: number): number {
+  if (!Number.isFinite(lbs) || lbs <= 0) return 0;
+  return Number((lbs / KG_TO_LBS).toFixed(2));
 }
 
 export function calculateDrspMean(log: DailyLog): number {
@@ -329,11 +355,15 @@ export function composeDosageString(
 export function formatCadenceSummary(
   cadence?: TreatmentCadence,
   intervalDays?: number,
-  cycleDays?: string
+  cycleDays?: string,
+  intervalHours?: number
 ): string {
   if (!cadence) return '';
+  if (cadence === 'hourly') {
+    return intervalHours && intervalHours > 0 ? `Every ${intervalHours}h` : 'Every X hours';
+  }
   if (cadence === 'interval') {
-    return intervalDays && intervalDays > 0 ? `Every ${intervalDays} days` : 'Every X days';
+    return intervalDays && intervalDays > 0 ? `Every ${intervalDays}d` : 'Every X days';
   }
   if (cadence === 'cyclic') {
     return cycleDays?.trim() ? `Cycle days ${cycleDays.trim()}` : 'Cycle days';
@@ -356,10 +386,21 @@ export function resolveTreatmentCategory(item: {
 export function resolveTreatmentRoute(item: {
   route?: TreatmentRoute;
   category?: TreatmentCategory;
+  dosageUnit?: DosageUnit;
+  name?: string;
+  keywords?: string[];
 }): TreatmentRoute {
   if (item.route) return item.route;
   if (item.category === 'infusion') return 'infusion';
-  return 'oral';
+  const combinedText = `${item.name ?? ''} ${(item.keywords ?? []).join(' ')}`.toLowerCase();
+  if (
+    item.dosageUnit === 'mL' ||
+    item.dosageUnit === 'drops' ||
+    /\b(liquid|syrup|solution|drops|suspension|elixir)\b/.test(combinedText)
+  ) {
+    return 'oral_liquid';
+  }
+  return 'oral_pill';
 }
 
 export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
@@ -384,7 +425,7 @@ export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
           regimenType: 'daily',
           isBreakthrough: false,
           category: 'prescription',
-          route: 'oral',
+          route: 'oral_pill',
           cadence: 'daily',
         });
       }
@@ -412,7 +453,12 @@ export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
         isBreakthrough,
         route: item.route,
       });
-      const route = resolveTreatmentRoute({ route: item.route, category });
+      const route = resolveTreatmentRoute({
+        route: item.route,
+        category,
+        dosageUnit,
+        name,
+      });
       const cadence: TreatmentCadence =
         item.cadence ?? (isBreakthrough ? 'as_needed' : 'daily');
 
@@ -431,6 +477,7 @@ export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
           category,
           route,
           cadence,
+          intervalHours: item.intervalHours,
           intervalDays: item.intervalDays,
           cycleDays: item.cycleDays,
         });
@@ -462,7 +509,12 @@ export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
         isBreakthrough,
         route: entry.route,
       });
-      const route = resolveTreatmentRoute({ route: entry.route, category });
+      const route = resolveTreatmentRoute({
+        route: entry.route,
+        category,
+        dosageUnit,
+        name,
+      });
       const cadence: TreatmentCadence =
         entry.cadence ?? (isBreakthrough ? 'as_needed' : 'daily');
 
@@ -479,6 +531,7 @@ export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
         category,
         route,
         cadence,
+        intervalHours: entry.intervalHours,
         intervalDays: entry.intervalDays,
         cycleDays: entry.cycleDays,
       });
@@ -532,8 +585,12 @@ export function formatDoseTime12h(timestamp?: string): string {
   return `${hour12}:${String(mm).padStart(2, '0')} ${period}`;
 }
 
-export function formatTimeSinceDose(timestamp: string, nowMs = Date.now()): string {
-  const ms = parseDoseTimestampMs(timestamp);
+export function formatTimeSinceDose(
+  timestamp: string,
+  nowMs = Date.now(),
+  fallbackDate?: string
+): string {
+  const ms = parseDoseTimestampMs(timestamp, fallbackDate);
   if (ms === null) return '';
   const diffMs = nowMs - ms;
   if (diffMs < 0) return 'Scheduled';
@@ -570,6 +627,7 @@ export function hasAnyLoggedData(log: DailyLog): boolean {
   const hasPain =
     log.pain.severity > 0 ||
     log.pain.zones.length > 0 ||
+    (log.pain.pelvicPainPins?.length ?? 0) > 0 ||
     log.pain.functionalImpact > 0 ||
     log.pain.painfulBowelMovement ||
     log.pain.painfulUrination ||
@@ -577,6 +635,7 @@ export function hasAnyLoggedData(log: DailyLog): boolean {
     (log.pain.systemicFlares?.length ?? 0) > 0 ||
     (log.pain.systemicSeverity ?? 0) > 0 ||
     (log.pain.systemicPainZones?.length ?? 0) > 0 ||
+    (log.pain.systemicPainPins?.length ?? 0) > 0 ||
     (log.pain.painQualities?.length ?? 0) > 0 ||
     Boolean(
       log.pain.postBleedExhaustion ||
@@ -592,6 +651,10 @@ export function hasAnyLoggedData(log: DailyLog): boolean {
   const hasMeds = getNormalizedDayMedications(log).length > 0;
   const hasClues = (log.hormonalClues?.length ?? 0) > 0;
   const hasNotes = (log.journalNotes?.trim().length ?? 0) > 0;
+  const hasWeight =
+    typeof log.weightKg === 'number' &&
+    Number.isFinite(log.weightKg) &&
+    log.weightKg > 0;
   const hasSafetyNote =
     Boolean(log.clinicianSafetyFlag) ||
     (log.clinicianSafetyTags?.length ?? 0) > 0 ||
@@ -604,6 +667,7 @@ export function hasAnyLoggedData(log: DailyLog): boolean {
     hasMeds ||
     hasClues ||
     hasNotes ||
+    hasWeight ||
     hasSafetyNote
   );
 }
@@ -673,7 +737,23 @@ export function analyzeClinicalInsights(
       topSystemicBodyZones: [],
       topPainQualities: [],
       systemicPhaseCorrelationNote: null,
+      weightSummary: {
+        totalEntries: 0,
+        latestDate: null,
+        latestWeightKg: null,
+        rolling7DayAvgKg: null,
+        minKg: null,
+        maxKg: null,
+        lutealDeltaKg: null,
+        phaseAverages: [],
+        bloatingFlareDaysCount: 0,
+        bloatingFlareHigherDaysCount: 0,
+        bloatingFlareMeanDeltaKg: null,
+        bloatingFlareCorrelationNote: null,
+        points: [],
+      },
       cycles: [],
+      cycleComparison: null,
       annotatedDays: [],
       medicationEfficacy: [],
       timestampedDoses: [],
@@ -682,11 +762,14 @@ export function analyzeClinicalInsights(
 
   const startDate = loggedDates[0];
   const endDate = loggedDates[loggedDates.length - 1];
-  const totalSpanDays = Math.min(365, diffDaysISO(startDate, endDate) + 1);
+  const fullSpanDays = diffDaysISO(startDate, endDate) + 1;
+  const totalSpanDays = Math.min(365, fullSpanDays);
+  const windowStartDate =
+    fullSpanDays > 365 ? addDaysISO(endDate, -(totalSpanDays - 1)) : startDate;
 
   const timeline: { date: string; log: DailyLog; bleedMl: number; isPrimaryBleed: boolean }[] = [];
   for (let i = 0; i < totalSpanDays; i++) {
-    const date = addDaysISO(startDate, i);
+    const date = addDaysISO(windowStartDate, i);
     const log = logsRecord[date] ?? createEmptyDailyLog(date);
     const bleedMl = calculateDailyBleedMl(log.bleeding);
     // Cycle Day 1 only triggers on primary menstrual period bleeds; any bleed explicitly tagged
@@ -791,7 +874,12 @@ export function analyzeClinicalInsights(
         totalBleedMl += day.bleedMl;
       }
       if (day.bleedMl > 0 || day.isPrimaryBleed) {
-        if (day.log.pain.severity >= 7 && day.log.pain.zones.includes('suprapubic')) {
+        const hasSuprapubic =
+          day.log.pain.zones.includes('suprapubic') ||
+          (day.log.pain.pelvicPainPins ?? []).some(
+            (pin) => pin.pelvicZone === 'suprapubic'
+          );
+        if (day.log.pain.severity >= 7 && hasSuprapubic) {
           hasSevereSuprapubicOnBleedDay = true;
         }
         if ((day.log.hormonalClues ?? []).includes('pelvic_heaviness')) {
@@ -974,6 +1062,30 @@ export function analyzeClinicalInsights(
       }
     }
 
+    let painSum = 0;
+    let painCount = 0;
+    let peakPain: number | null = null;
+    let drspSum = 0;
+    let drspCount = 0;
+    let cycleLoggedDays = 0;
+
+    for (let idx = startIdx; idx <= endIdx; idx++) {
+      const day = annotatedDays[idx];
+      if (!hasAnyLoggedData(day.log)) continue;
+      cycleLoggedDays++;
+      const sev = day.log.pain.severity;
+      painSum += sev;
+      painCount++;
+      if (peakPain === null || sev > peakPain) peakPain = sev;
+      drspSum += day.drspMean;
+      drspCount++;
+    }
+
+    const avgPainSeverity =
+      painCount > 0 ? Number((painSum / painCount).toFixed(1)) : null;
+    const avgDrspMean =
+      drspCount > 0 ? Number((drspSum / drspCount).toFixed(2)) : null;
+
     cycles.push({
       cycleNumber: c + 1,
       startDate: timeline[startIdx].date,
@@ -996,7 +1108,118 @@ export function analyzeClinicalInsights(
       postBleedIncreasePercent,
       postBleedCycleCriteriaMet,
       adenomyosisCycleMet,
+      avgPainSeverity,
+      peakPainSeverity: peakPain,
+      avgDrspMean,
+      loggedDaysCount: cycleLoggedDays,
     });
+  }
+
+  // Cycle-to-Cycle Comparison: Most Recent Cycle vs. Prior 3-Cycle Baseline (or available <3 cycles)
+  let cycleComparison: CycleComparisonSummary | null = null;
+  if (cycles.length >= 2) {
+    const recentCycle = cycles[cycles.length - 1];
+    const baselinePool = cycles.slice(Math.max(0, cycles.length - 4), cycles.length - 1);
+
+    const meanNullable = (values: Array<number | null | undefined>, digits = 1): number | null => {
+      const valid = values.filter(
+        (v): v is number => typeof v === 'number' && Number.isFinite(v)
+      );
+      if (valid.length === 0) return null;
+      return Number((valid.reduce((s, v) => s + v, 0) / valid.length).toFixed(digits));
+    };
+
+    const buildMetric = (
+      label: string,
+      recentValue: number | null,
+      baselineValue: number | null,
+      unit: string,
+      digits = 1,
+      recentNote?: string
+    ): CycleComparisonMetric => ({
+      label,
+      recentValue,
+      baselineValue,
+      delta:
+        recentValue !== null && baselineValue !== null
+          ? Number((recentValue - baselineValue).toFixed(digits))
+          : null,
+      unit,
+      recentNote,
+    });
+
+    const elapsedDaysInRecent =
+      recentCycle.lengthDays === null
+        ? Math.max(1, diffDaysISO(recentCycle.startDate, endDate) + 1)
+        : undefined;
+
+    const baselineLengthAvg = meanNullable(
+      baselinePool.map((c) => c.lengthDays),
+      1
+    );
+    const baselineBleedDaysAvg = meanNullable(
+      baselinePool.map((c) => c.bleedDurationDays),
+      1
+    );
+    const baselineBleedMlAvg = meanNullable(
+      baselinePool.map((c) => c.totalBleedMl),
+      0
+    );
+    const baselinePainAvg = meanNullable(
+      baselinePool.map((c) => c.avgPainSeverity ?? null),
+      1
+    );
+    const baselineMoodAvg = meanNullable(
+      baselinePool.map((c) => c.avgDrspMean ?? null),
+      2
+    );
+
+    cycleComparison = {
+      recentCycleNumber: recentCycle.cycleNumber,
+      recentStartDate: recentCycle.startDate,
+      isRecentInProgress: recentCycle.lengthDays === null,
+      baselineCycleNumbers: baselinePool.map((c) => c.cycleNumber),
+      baselineCycleCount: baselinePool.length,
+      hasFullThreeCycleBaseline: baselinePool.length >= 3,
+      cycleLength: buildMetric(
+        'Cycle Length',
+        recentCycle.lengthDays,
+        baselineLengthAvg,
+        'd',
+        1,
+        recentCycle.lengthDays === null
+          ? `In progress (${elapsedDaysInRecent}d elapsed)`
+          : undefined
+      ),
+      bleedDuration: buildMetric(
+        'Bleed Duration',
+        recentCycle.bleedDurationDays,
+        baselineBleedDaysAvg,
+        'd',
+        1
+      ),
+      bleedVolume: buildMetric(
+        'Bleed Volume',
+        recentCycle.totalBleedMl,
+        baselineBleedMlAvg,
+        'mL',
+        0
+      ),
+      avgPelvicPain: buildMetric(
+        'Avg Pelvic Pain',
+        recentCycle.avgPainSeverity ?? null,
+        baselinePainAvg,
+        '/10',
+        1
+      ),
+      avgMoodDrsp: buildMetric(
+        'Avg Mood (DRSP)',
+        recentCycle.avgDrspMean ?? null,
+        baselineMoodAvg,
+        '/6',
+        2
+      ),
+    };
   }
 
   // Aggregate cycle length & regularity
@@ -1310,7 +1533,11 @@ export function analyzeClinicalInsights(
     if (log.pain.painfulBowelMovement) bowelPainCount++;
     if (log.pain.painfulUrination) urinaryPainCount++;
     if (log.pain.dyspareunia) dyspareuniaCount++;
-    for (const z of log.pain.zones) {
+    const dayZones =
+      log.pain.zones.length > 0
+        ? log.pain.zones
+        : Array.from(new Set((log.pain.pelvicPainPins ?? []).map((pin) => pin.pelvicZone)));
+    for (const z of dayZones) {
       zoneCounts[z] = (zoneCounts[z] || 0) + 1;
     }
   }
@@ -1344,8 +1571,17 @@ export function analyzeClinicalInsights(
   for (const day of annotatedDays) {
     const flares = day.log.pain.systemicFlares ?? [];
     const sysSev = day.log.pain.systemicSeverity ?? 0;
-    const bodyZones = day.log.pain.systemicPainZones ?? [];
-    const qualities = day.log.pain.painQualities ?? [];
+    const pins = day.log.pain.systemicPainPins ?? [];
+    const rawBodyZones = day.log.pain.systemicPainZones ?? [];
+    const bodyZones =
+      rawBodyZones.length > 0
+        ? rawBodyZones
+        : Array.from(new Set(pins.map((pin) => pin.wpiZone)));
+    const rawQualities = day.log.pain.painQualities ?? [];
+    const qualities =
+      rawQualities.length > 0
+        ? rawQualities
+        : Array.from(new Set(pins.flatMap((pin) => pin.qualities)));
 
     for (const bz of bodyZones) {
       bodyZoneCounts[bz] = (bodyZoneCounts[bz] || 0) + 1;
@@ -1354,7 +1590,7 @@ export function analyzeClinicalInsights(
       painQualityCounts[pq] = (painQualityCounts[pq] || 0) + 1;
     }
 
-    if (flares.length > 0 || sysSev > 0 || bodyZones.length > 0) {
+    if (flares.length > 0 || sysSev > 0 || bodyZones.length > 0 || pins.length > 0) {
       systemicFlareDaysCount++;
       for (const fl of flares) {
         flareCounts[fl] = (flareCounts[fl] || 0) + 1;
@@ -1456,7 +1692,12 @@ export function analyzeClinicalInsights(
       const isBreakthrough =
         m.isBreakthrough === true || m.regimenType === 'prn' || m.category === 'as_needed';
       const category = m.category ?? (isBreakthrough ? 'as_needed' : 'prescription');
-      const route = m.route ?? (category === 'infusion' ? 'infusion' : 'oral');
+      const route = resolveTreatmentRoute({
+        route: m.route,
+        category,
+        dosageUnit: m.dosageUnit,
+        name: key,
+      });
       if (isBreakthrough) {
         dayHasPrn = true;
         prnRescueTotalDoses++;
@@ -1476,6 +1717,7 @@ export function analyzeClinicalInsights(
         category,
         route,
         cadence: m.cadence,
+        intervalHours: m.intervalHours,
         intervalDays: m.intervalDays,
         cycleDays: m.cycleDays,
         timestamp: m.timestamp,
@@ -1526,20 +1768,252 @@ export function analyzeClinicalInsights(
       : null;
 
   const medicationEfficacy: MedicationEfficacyRow[] = Array.from(medMap.entries())
-    .map(([name, stats]) => ({
-      name,
-      dosages: Array.from(stats.dosages),
-      categories: Array.from(stats.categories),
-      routes: Array.from(stats.routes),
-      totalLogs: stats.totalLogs,
-      dailyCount: stats.dailyCount,
-      prnCount: stats.prnCount,
-      yesCount: stats.yes,
-      partiallyCount: stats.partially,
-      noCount: stats.no,
-      tooSoonCount: stats.tooSoon,
-    }))
-    .sort((a, b) => b.totalLogs - a.totalLogs);
+    .map(([name, stats]) => {
+      const ratedCount = stats.yes + stats.partially + stats.no;
+      const avgReliefScore =
+        ratedCount > 0
+          ? Math.round(((stats.yes * 1 + stats.partially * 0.5) / ratedCount) * 100)
+          : null;
+      return {
+        name,
+        dosages: Array.from(stats.dosages),
+        categories: Array.from(stats.categories),
+        routes: Array.from(stats.routes),
+        totalLogs: stats.totalLogs,
+        dailyCount: stats.dailyCount,
+        prnCount: stats.prnCount,
+        yesCount: stats.yes,
+        partiallyCount: stats.partially,
+        noCount: stats.no,
+        tooSoonCount: stats.tooSoon,
+        ratedCount,
+        avgReliefScore,
+        reliefRank: 0,
+      };
+    })
+    .sort((a, b) => {
+      if (a.avgReliefScore !== null && b.avgReliefScore === null) return -1;
+      if (a.avgReliefScore === null && b.avgReliefScore !== null) return 1;
+      if (a.avgReliefScore !== null && b.avgReliefScore !== null && b.avgReliefScore !== a.avgReliefScore) {
+        return b.avgReliefScore - a.avgReliefScore;
+      }
+      if (b.ratedCount !== a.ratedCount) return b.ratedCount - a.ratedCount;
+      if (b.totalLogs !== a.totalLogs) return b.totalLogs - a.totalLogs;
+      return a.name.localeCompare(b.name);
+    })
+    .map((row, idx) => ({
+      ...row,
+      reliefRank: idx + 1,
+    }));
+
+  // Weight Trends & Cycle-Linked Fluid Pattern Summary
+  const rawWeightRows: {
+    date: string;
+    weightKg: number;
+    cyclePhase: CyclePhase;
+    cycleDay: number | null;
+    symptoms: string[];
+    hasBloatOrFlare: boolean;
+  }[] = [];
+
+  for (const d of loggedDates) {
+    const log = logsRecord[d];
+    if (
+      !log ||
+      typeof log.weightKg !== 'number' ||
+      !Number.isFinite(log.weightKg) ||
+      log.weightKg <= 0
+    ) {
+      continue;
+    }
+    const ann = annotatedByDate.get(d);
+    const symptoms: string[] = [];
+    const hasPelvicHeaviness = Boolean(log.hormonalClues?.includes('pelvic_heaviness'));
+    const hasBowelPain = Boolean(log.pain.painfulBowelMovement);
+    const notesLower = (log.journalNotes ?? '').toLowerCase();
+    const hasBloatNote =
+      /\b(bloat|bloated|bloating|constipat|swelling|water\s*retention|fluid\s*retention)\b/i.test(
+        notesLower
+      );
+    const hasPelvicFlare = log.pain.severity >= 5;
+    const hasSystemicFlare =
+      Boolean(log.pain.systemicFlareActive) ||
+      (log.pain.systemicSeverity ?? 0) >= 5 ||
+      (log.pain.systemicFlares?.length ?? 0) > 0;
+
+    if (hasPelvicHeaviness) symptoms.push('Bloating / pelvic heaviness');
+    if (hasBowelPain) symptoms.push('Constipation / bowel pain');
+    if (hasBloatNote && !hasPelvicHeaviness) symptoms.push('Bloating / GI note');
+    if (hasPelvicFlare) symptoms.push(`Pelvic pain ${log.pain.severity}/10`);
+    if (hasSystemicFlare) symptoms.push('Systemic flare');
+    if ((ann?.bleedMl ?? 0) > 0) symptoms.push('Bleeding day');
+
+    const hasBloatOrFlare =
+      hasPelvicHeaviness ||
+      hasBowelPain ||
+      hasBloatNote ||
+      hasPelvicFlare ||
+      hasSystemicFlare;
+
+    rawWeightRows.push({
+      date: d,
+      weightKg: Number(log.weightKg.toFixed(2)),
+      cyclePhase: ann?.phase ?? 'Unclassified',
+      cycleDay: ann?.cycleDay ?? null,
+      symptoms,
+      hasBloatOrFlare,
+    });
+  }
+
+  const weightPoints: WeightTrendPoint[] = rawWeightRows.map((row, idx) => {
+    let sum = 0;
+    let count = 0;
+    for (let j = idx; j >= 0; j--) {
+      if (diffDaysISO(rawWeightRows[j].date, row.date) <= 6) {
+        sum += rawWeightRows[j].weightKg;
+        count++;
+      } else {
+        break;
+      }
+    }
+    return {
+      date: row.date,
+      weightKg: row.weightKg,
+      rolling7dAvgKg: Number((sum / Math.max(1, count)).toFixed(2)),
+      cyclePhase: row.cyclePhase,
+      cycleDay: row.cycleDay,
+      symptoms: row.symptoms,
+      hasBloatOrFlare: row.hasBloatOrFlare,
+    };
+  });
+
+  const weightTotalEntries = weightPoints.length;
+  const latestWeightPoint =
+    weightTotalEntries > 0 ? weightPoints[weightTotalEntries - 1] : null;
+  const overallWeightMeanKg =
+    weightTotalEntries > 0
+      ? weightPoints.reduce((acc, p) => acc + p.weightKg, 0) / weightTotalEntries
+      : null;
+
+  const weightMinKg =
+    weightTotalEntries > 0
+      ? Math.min(...weightPoints.map((p) => p.weightKg))
+      : null;
+  const weightMaxKg =
+    weightTotalEntries > 0
+      ? Math.max(...weightPoints.map((p) => p.weightKg))
+      : null;
+
+  const phaseWeightBuckets: Record<CyclePhase, number[]> = {
+    Menstrual: [],
+    Follicular: [],
+    Ovulatory: [],
+    Luteal: [],
+    Unclassified: [],
+  };
+  for (const pt of weightPoints) {
+    phaseWeightBuckets[pt.cyclePhase].push(pt.weightKg);
+  }
+
+  const follicularVals = phaseWeightBuckets.Follicular;
+  const follicularAvgKg =
+    follicularVals.length > 0
+      ? follicularVals.reduce((s, v) => s + v, 0) / follicularVals.length
+      : null;
+
+  const phaseOrder: CyclePhase[] = [
+    'Menstrual',
+    'Follicular',
+    'Ovulatory',
+    'Luteal',
+    'Unclassified',
+  ];
+  const weightPhaseAverages: WeightPhaseStat[] = phaseOrder
+    .map((phase) => {
+      const vals = phaseWeightBuckets[phase];
+      if (vals.length === 0) return null;
+      const avgKg = vals.reduce((s, v) => s + v, 0) / vals.length;
+      const baseline =
+        follicularAvgKg !== null ? follicularAvgKg : overallWeightMeanKg;
+      return {
+        phase,
+        count: vals.length,
+        avgKg: Number(avgKg.toFixed(2)),
+        deltaFromBaselineKg:
+          baseline !== null && phase !== 'Follicular'
+            ? Number((avgKg - baseline).toFixed(2))
+            : null,
+      };
+    })
+    .filter((item): item is WeightPhaseStat => item !== null);
+
+  const lutealBucket = phaseWeightBuckets.Luteal;
+  let lutealDeltaKg: number | null = null;
+  if (lutealBucket.length > 0) {
+    const lutealAvgKg =
+      lutealBucket.reduce((s, v) => s + v, 0) / lutealBucket.length;
+    if (follicularAvgKg !== null) {
+      lutealDeltaKg = Number((lutealAvgKg - follicularAvgKg).toFixed(2));
+    } else {
+      const nonLutealClassified = [
+        ...phaseWeightBuckets.Follicular,
+        ...phaseWeightBuckets.Ovulatory,
+        ...phaseWeightBuckets.Menstrual,
+      ];
+      if (nonLutealClassified.length > 0) {
+        const nonLutealAvg =
+          nonLutealClassified.reduce((s, v) => s + v, 0) /
+          nonLutealClassified.length;
+        lutealDeltaKg = Number((lutealAvgKg - nonLutealAvg).toFixed(2));
+      }
+    }
+  }
+
+  const bloatFlarePoints = weightPoints.filter((p) => p.hasBloatOrFlare);
+  const calmPoints = weightPoints.filter((p) => !p.hasBloatOrFlare);
+  const bloatingFlareDaysCount = bloatFlarePoints.length;
+  const bloatingFlareHigherDaysCount =
+    overallWeightMeanKg !== null
+      ? bloatFlarePoints.filter(
+          (p) =>
+            p.weightKg > p.rolling7dAvgKg + 0.1 ||
+            p.weightKg >= overallWeightMeanKg + 0.2
+        ).length
+      : 0;
+
+  let bloatingFlareMeanDeltaKg: number | null = null;
+  let bloatingFlareCorrelationNote: string | null = null;
+  if (bloatFlarePoints.length > 0 && calmPoints.length > 0) {
+    const bloatAvg =
+      bloatFlarePoints.reduce((s, p) => s + p.weightKg, 0) /
+      bloatFlarePoints.length;
+    const calmAvg =
+      calmPoints.reduce((s, p) => s + p.weightKg, 0) / calmPoints.length;
+    bloatingFlareMeanDeltaKg = Number((bloatAvg - calmAvg).toFixed(2));
+    if (bloatingFlareHigherDaysCount > 0) {
+      bloatingFlareCorrelationNote = `${bloatingFlareHigherDaysCount} of ${bloatingFlareDaysCount} weight entries logged with bloating, GI strain, or flares sat above baseline.`;
+    } else {
+      bloatingFlareCorrelationNote = `${bloatingFlareDaysCount} weight ${bloatingFlareDaysCount === 1 ? 'entry' : 'entries'} overlapped with bloating or flare symptoms without upward shift.`;
+    }
+  } else if (bloatingFlareDaysCount > 0) {
+    bloatingFlareCorrelationNote = `${bloatingFlareDaysCount} weight ${bloatingFlareDaysCount === 1 ? 'entry' : 'entries'} logged alongside bloating or pelvic/systemic flare symptoms.`;
+  }
+
+  const weightSummary: WeightSummary = {
+    totalEntries: weightTotalEntries,
+    latestDate: latestWeightPoint?.date ?? null,
+    latestWeightKg: latestWeightPoint?.weightKg ?? null,
+    rolling7DayAvgKg: latestWeightPoint?.rolling7dAvgKg ?? null,
+    minKg: weightMinKg,
+    maxKg: weightMaxKg,
+    lutealDeltaKg,
+    phaseAverages: weightPhaseAverages,
+    bloatingFlareDaysCount,
+    bloatingFlareHigherDaysCount,
+    bloatingFlareMeanDeltaKg,
+    bloatingFlareCorrelationNote,
+    points: weightPoints,
+  };
 
   return {
     dateRangeStart: startDate,
@@ -1598,7 +2072,9 @@ export function analyzeClinicalInsights(
     topSystemicBodyZones,
     topPainQualities,
     systemicPhaseCorrelationNote,
+    weightSummary,
     cycles,
+    cycleComparison,
     annotatedDays,
     medicationEfficacy,
     timestampedDoses,
@@ -1750,8 +2226,12 @@ export function buildBulkUpdatedLogs(
             m.dosageMg.trim().toLowerCase() === item.dosageMg.trim().toLowerCase()
         );
         if (!alreadyLogged) {
+          const uniquePart =
+            typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+              ? crypto.randomUUID()
+              : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
           nextMeds.push({
-            id: `med-bulk-${date}-${item.id}-${Math.random().toString(36).slice(2, 6)}`,
+            id: `med-bulk-${date}-${item.id}-${uniquePart}`,
             name: item.name,
             dosageMg: item.dosageMg,
             dosageAmount: item.dosageAmount,
@@ -1760,8 +2240,14 @@ export function buildBulkUpdatedLogs(
             regimenType: item.regimenType,
             isBreakthrough: item.regimenType === 'prn' || item.category === 'as_needed',
             category: item.category ?? 'prescription',
-            route: item.route ?? 'oral',
+            route: resolveTreatmentRoute({
+              route: item.route,
+              category: item.category,
+              dosageUnit: item.dosageUnit,
+              name: item.name,
+            }),
             cadence: item.cadence ?? 'daily',
+            intervalHours: item.intervalHours,
             intervalDays: item.intervalDays,
             cycleDays: item.cycleDays,
           });
@@ -1780,3 +2266,168 @@ export function buildBulkUpdatedLogs(
 
   return { nextLogs, updatedCount: dayCount };
 }
+
+export interface BulkMedicationTemplate {
+  key: string;
+  name: string;
+  dosageMg: string;
+  dosageAmount?: string;
+  dosageUnit?: DosageUnit;
+  regimenType: 'daily' | 'prn';
+  category?: TreatmentCategory;
+  route?: TreatmentRoute;
+  cadence?: TreatmentCadence;
+  intervalHours?: number;
+  intervalDays?: number;
+  cycleDays?: string;
+}
+
+export interface BulkLogDosesOptions {
+  items: BulkMedicationTemplate[];
+  dates: string[];
+  doseTimeHHMM?: string;
+  relief?: LoggedMedication['relief'];
+  skipExistingSameTreatment?: boolean;
+}
+
+export interface BulkLogDosesResult {
+  nextLogs: Record<string, DailyLog>;
+  updatedDaysCount: number;
+  addedDosesCount: number;
+  skippedDosesCount: number;
+}
+
+export function buildBulkMedicationLogs(
+  existingLogs: Record<string, DailyLog>,
+  options: BulkLogDosesOptions
+): BulkLogDosesResult {
+  const {
+    items,
+    dates,
+    doseTimeHHMM,
+    relief = 'too_soon',
+    skipExistingSameTreatment = true,
+  } = options;
+
+  const validItems = items.filter((item) => item.name.trim().length > 0);
+  const uniqueDates = Array.from(
+    new Set(dates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))
+  )
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 90);
+
+  if (validItems.length === 0 || uniqueDates.length === 0) {
+    return {
+      nextLogs: existingLogs,
+      updatedDaysCount: 0,
+      addedDosesCount: 0,
+      skippedDosesCount: 0,
+    };
+  }
+
+  let parsedHours: number | null = null;
+  let parsedMinutes: number | null = null;
+  if (doseTimeHHMM && /^\d{2}:\d{2}$/.test(doseTimeHHMM.trim())) {
+    const [hh, mm] = doseTimeHHMM.trim().split(':').map(Number);
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+      parsedHours = hh;
+      parsedMinutes = mm;
+    }
+  }
+
+  const nowISO = new Date().toISOString();
+  const nextLogs: Record<string, DailyLog> = { ...existingLogs };
+  let updatedDaysCount = 0;
+  let addedDosesCount = 0;
+  let skippedDosesCount = 0;
+
+  for (const date of uniqueDates) {
+    const existing = nextLogs[date] ?? createEmptyDailyLog(date);
+    const nextMeds: LoggedMedication[] = [...getNormalizedDayMedications(existing)];
+    let addedOnDay = 0;
+
+    for (const item of validItems) {
+      const cleanName = item.name.trim();
+      const parsed = parseDosageAmountAndUnit(item.dosageMg);
+      const amount = (item.dosageAmount ?? parsed.dosageAmount).trim();
+      const unit = item.dosageUnit ?? parsed.dosageUnit;
+      const dosage = composeDosageString(amount, unit, item.dosageMg);
+      const category = resolveTreatmentCategory({
+        category: item.category,
+        regimenType: item.regimenType,
+        route: item.route,
+      });
+      const route = resolveTreatmentRoute({
+        route: item.route,
+        category,
+        dosageUnit: unit,
+        name: cleanName,
+      });
+      const cadence: TreatmentCadence =
+        item.cadence ?? (item.regimenType === 'prn' || category === 'as_needed' ? 'as_needed' : 'daily');
+      const isBreakthrough =
+        item.regimenType === 'prn' || category === 'as_needed' || cadence === 'as_needed';
+
+      if (skipExistingSameTreatment) {
+        const alreadyLogged = nextMeds.some((m) => {
+          const mDosage = composeDosageString(m.dosageAmount, m.dosageUnit, m.dosageMg);
+          return (
+            m.name.trim().toLowerCase() === cleanName.toLowerCase() &&
+            mDosage.trim().toLowerCase() === dosage.trim().toLowerCase()
+          );
+        });
+        if (alreadyLogged) {
+          skippedDosesCount++;
+          continue;
+        }
+      }
+
+      const uniquePart =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+      const timestamp =
+        parsedHours !== null && parsedMinutes !== null
+          ? buildTimestampForDate(date, parsedHours, parsedMinutes)
+          : undefined;
+
+      nextMeds.push({
+        id: `med-bulk-${date}-${uniquePart}`,
+        name: cleanName,
+        dosageMg: dosage,
+        dosageAmount: amount,
+        dosageUnit: unit,
+        relief,
+        regimenType: isBreakthrough ? 'prn' : 'daily',
+        isBreakthrough,
+        category,
+        route,
+        cadence,
+        intervalHours: item.intervalHours,
+        intervalDays: item.intervalDays,
+        cycleDays: item.cycleDays,
+        timestamp,
+      });
+      addedOnDay++;
+      addedDosesCount++;
+    }
+
+    if (addedOnDay > 0) {
+      nextLogs[date] = {
+        ...existing,
+        medications: nextMeds,
+        updatedAt: nowISO,
+      };
+      updatedDaysCount++;
+    }
+  }
+
+  return {
+    nextLogs,
+    updatedDaysCount,
+    addedDosesCount,
+    skippedDosesCount,
+  };
+}
+

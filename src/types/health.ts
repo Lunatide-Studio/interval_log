@@ -27,12 +27,41 @@ export type SystemicPainZone =
 
 export type PainQualityType =
   | 'dull_aching'
+  | 'gnawing_deep'
   | 'sharp_stabbing'
   | 'throbbing_pounding'
   | 'burning'
+  | 'cold_freezing'
   | 'shooting_electric'
   | 'tingling_numbness'
   | 'tight_spasming';
+
+export interface PainMarkerBase {
+  id: string;
+  view: 'front' | 'back' | 'internal';
+  x: number; // 0-100 percentage of diagram width
+  y: number; // 0-100 percentage of diagram height
+  regionLabel: string;
+  regionCode?: string;
+  qualities: PainQualityType[];
+  radiates?: boolean;
+  radiating?: boolean; // Legacy alias kept for backward compatibility
+}
+
+export interface SystemicPainPin extends PainMarkerBase {
+  view: 'front' | 'back';
+  wpiZone: SystemicPainZone;
+}
+
+export interface PelvicPainPin extends PainMarkerBase {
+  pelvicZone: PelvicPainZone;
+}
+
+export interface PelvicLabelPreferences {
+  showUterusOvaryRefs: boolean;
+  showVaginalVulvaTerms: boolean;
+  showInternalQuickButtons: boolean;
+}
 
 export type FunctionalImpactLevel = 0 | 1 | 2 | 3;
 
@@ -47,6 +76,8 @@ export type TreatmentCategory =
   | 'as_needed';
 
 export type TreatmentRoute =
+  | 'oral_pill'
+  | 'oral_liquid'
   | 'oral'
   | 'inhaler'
   | 'injection'
@@ -68,6 +99,7 @@ export type DosageUnit =
   | 'other';
 
 export type TreatmentCadence =
+  | 'hourly'
   | 'daily'
   | 'interval'
   | 'weekly'
@@ -114,6 +146,7 @@ export interface BleedingLog {
 
 export interface PainLog {
   zones: PelvicPainZone[];
+  pelvicPainPins?: PelvicPainPin[];
   severity: number; // Pelvic pain 0 to 10
   functionalImpact: FunctionalImpactLevel;
   painfulBowelMovement: boolean;
@@ -121,7 +154,10 @@ export interface PainLog {
   dyspareunia: boolean;
   systemicFlares?: SystemicFlareType[];
   systemicSeverity?: number; // Systemic pain 0 to 10
+  systemicFunctionalImpact?: FunctionalImpactLevel;
+  systemicFlareActive?: boolean;
   systemicPainZones?: SystemicPainZone[];
+  systemicPainPins?: SystemicPainPin[];
   painQualities?: PainQualityType[];
   postBleedExhaustion?: boolean;
   dizzinessLightheadedness?: boolean;
@@ -149,6 +185,7 @@ export interface LoggedMedication {
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
   cadence?: TreatmentCadence;
+  intervalHours?: number;
   intervalDays?: number;
   cycleDays?: string;
 }
@@ -166,6 +203,7 @@ export interface MedicationDoseLog {
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
   cadence?: TreatmentCadence;
+  intervalHours?: number;
   intervalDays?: number;
   cycleDays?: string;
 }
@@ -180,6 +218,7 @@ export interface SavedRegimenItem {
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
   cadence?: TreatmentCadence;
+  intervalHours?: number;
   intervalDays?: number;
   cycleDays?: string;
 }
@@ -197,6 +236,8 @@ export type ClinicianSafetyTag =
   | 'Home / relationship safety concern'
   | 'Request private room / speak alone';
 
+export type WeightUnit = 'lbs' | 'kg';
+
 export interface DailyLog {
   date: string; // YYYY-MM-DD
   bleeding: BleedingLog;
@@ -206,6 +247,7 @@ export interface DailyLog {
   medicationLogs?: MedicationDoseLog[];
   hormonalClues?: HormonalCycleClue[];
   journalNotes?: string;
+  weightKg?: number;
   clinicianSafetyFlag?: boolean;
   clinicianSafetyTags?: ClinicianSafetyTag[];
   clinicianSafetyNote?: string;
@@ -230,13 +272,65 @@ export interface MedicationCatalogItem {
   keywords?: string[];
 }
 
+export type TrackingPresetId = 'full_clinical' | 'simple_cycle' | 'pain_meds';
+
+export interface FeatureVisibility {
+  tabs: {
+    meds: boolean;       // Controls bottom nav 'meds' tab AND daily log 'meds' sub-tab
+    insights: boolean;   // Controls bottom nav 'insights' tab
+    export: boolean;     // Controls bottom nav 'export' tab
+  };
+  bleeding: {
+    enabled: boolean;    // Controls daily log 'bleeding' sub-tab & bleeding analytics/calendar dots
+    pads: boolean;
+    tampons: boolean;
+    reusableProducts: boolean;
+    intermenstrualContext: boolean;
+    bulkLogCycleDays: boolean;
+  };
+  pain: {
+    enabled: boolean;    // Controls daily log 'pain' sub-tab
+    pelvicBodyMap: boolean;
+    associatedPelvicSymptoms: boolean;
+    postBleedSymptoms: boolean;
+    systemicFlares: boolean;
+  };
+  mood: {
+    enabled: boolean;    // Controls daily log 'mood' sub-tab
+    drspSymptoms: boolean;
+  };
+  meds: {
+    savedRegimen: boolean;
+    reminders: boolean;
+  };
+  journal: {
+    enabled: boolean;    // Controls daily log 'journal' sub-tab
+    hormonalClues: boolean;
+    clinicianSafetyNote: boolean;
+    weightTracking: boolean;
+  };
+}
+
+export interface ClinicPrepChecklistItem {
+  id: string;
+  text: string;
+  checked: boolean;
+}
+
 export interface AppVaultData {
   version: number;
   aliasIdentifier: string;
   logs: Record<string, DailyLog>;
   reminders: MedicationReminder[];
   savedRegimen?: SavedRegimenItem[];
+  hiddenQuickLogKeys?: string[];
   discreetNotificationText: string;
+  preferredWeightUnit?: WeightUnit;
+  featureVisibility?: FeatureVisibility;
+  activePreset?: TrackingPresetId;
+  isSupporterUnlocked?: boolean;
+  hasSeenWalkthrough?: boolean;
+  clinicPrepChecklist?: ClinicPrepChecklistItem[];
   updatedAt: string;
 }
 
@@ -299,6 +393,33 @@ export interface CycleSummary {
   postBleedIncreasePercent: number | null;
   postBleedCycleCriteriaMet: boolean;
   adenomyosisCycleMet: boolean;
+  avgPainSeverity?: number | null;
+  peakPainSeverity?: number | null;
+  avgDrspMean?: number | null;
+  loggedDaysCount?: number;
+}
+
+export interface CycleComparisonMetric {
+  label: string;
+  recentValue: number | null;
+  baselineValue: number | null;
+  delta: number | null;
+  unit: string;
+  recentNote?: string;
+}
+
+export interface CycleComparisonSummary {
+  recentCycleNumber: number;
+  recentStartDate: string;
+  isRecentInProgress: boolean;
+  baselineCycleNumbers: number[];
+  baselineCycleCount: number;
+  hasFullThreeCycleBaseline: boolean;
+  cycleLength: CycleComparisonMetric;
+  bleedDuration: CycleComparisonMetric;
+  bleedVolume: CycleComparisonMetric;
+  avgPelvicPain: CycleComparisonMetric;
+  avgMoodDrsp: CycleComparisonMetric;
 }
 
 export interface MedicationEfficacyRow {
@@ -313,6 +434,9 @@ export interface MedicationEfficacyRow {
   partiallyCount: number;
   noCount: number;
   tooSoonCount: number;
+  ratedCount: number;
+  avgReliefScore: number | null; // 0-100 percentage across rated doses (Yes=100, Partially=50, No=0)
+  reliefRank: number;
 }
 
 export interface TimestampedDoseRecord {
@@ -329,6 +453,7 @@ export interface TimestampedDoseRecord {
   category: TreatmentCategory;
   route: TreatmentRoute;
   cadence?: TreatmentCadence;
+  intervalHours?: number;
   intervalDays?: number;
   cycleDays?: string;
   timestamp?: string;
@@ -340,6 +465,39 @@ export interface SystemicPhaseStat {
   phase: CyclePhase;
   days: number;
   avgSeverity: number;
+}
+
+export interface WeightTrendPoint {
+  date: string;
+  weightKg: number;
+  rolling7dAvgKg: number;
+  cyclePhase: CyclePhase;
+  cycleDay: number | null;
+  symptoms: string[];
+  hasBloatOrFlare: boolean;
+}
+
+export interface WeightPhaseStat {
+  phase: CyclePhase;
+  count: number;
+  avgKg: number;
+  deltaFromBaselineKg: number | null;
+}
+
+export interface WeightSummary {
+  totalEntries: number;
+  latestDate: string | null;
+  latestWeightKg: number | null;
+  rolling7DayAvgKg: number | null;
+  minKg: number | null;
+  maxKg: number | null;
+  lutealDeltaKg: number | null;
+  phaseAverages: WeightPhaseStat[];
+  bloatingFlareDaysCount: number;
+  bloatingFlareHigherDaysCount: number;
+  bloatingFlareMeanDeltaKg: number | null;
+  bloatingFlareCorrelationNote: string | null;
+  points: WeightTrendPoint[];
 }
 
 export interface ClinicalInsightsReport {
@@ -399,7 +557,9 @@ export interface ClinicalInsightsReport {
   topSystemicBodyZones: { zone: SystemicPainZone; count: number }[];
   topPainQualities: { quality: PainQualityType; count: number }[];
   systemicPhaseCorrelationNote: string | null;
+  weightSummary?: WeightSummary;
   cycles: CycleSummary[];
+  cycleComparison?: CycleComparisonSummary | null;
   annotatedDays: AnnotatedDay[];
   medicationEfficacy: MedicationEfficacyRow[];
   timestampedDoses: TimestampedDoseRecord[];

@@ -37,13 +37,43 @@ async function readRaw(key: string): Promise<string | null> {
   }
 }
 
+function formatLocalStorageError(action: 'save' | 'remove', err: unknown): Error {
+  const domErr = err as { name?: string; code?: number; message?: string } | null;
+  const isQuotaError =
+    domErr?.name === 'QuotaExceededError' ||
+    domErr?.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    domErr?.code === 22 ||
+    domErr?.code === 1014;
+
+  if (isQuotaError) {
+    return new Error(
+      'Local device storage quota exceeded. Export an encrypted backup and clear unused browser or app storage before saving more data.'
+    );
+  }
+
+  if (domErr?.name === 'SecurityError') {
+    return new Error(
+      `Unable to ${action} local data because storage access is restricted in this sandboxed WebView or browser.`
+    );
+  }
+
+  const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+  return new Error(
+    `Unable to ${action} local data in browser storage. Storage may be restricted or unavailable in this WebView${detail}.`
+  );
+}
+
 async function writeRaw(key: string, value: string): Promise<void> {
   const prefs = getCapacitorPreferences();
   if (prefs) {
     await prefs.set({ key, value });
     return;
   }
-  window.localStorage.setItem(key, value);
+  try {
+    window.localStorage.setItem(key, value);
+  } catch (err) {
+    throw formatLocalStorageError('save', err);
+  }
 }
 
 async function removeRaw(key: string): Promise<void> {
@@ -52,7 +82,11 @@ async function removeRaw(key: string): Promise<void> {
     await prefs.remove({ key });
     return;
   }
-  window.localStorage.removeItem(key);
+  try {
+    window.localStorage.removeItem(key);
+  } catch (err) {
+    throw formatLocalStorageError('remove', err);
+  }
 }
 
 export const storageService = {
@@ -65,15 +99,40 @@ export const storageService = {
     const raw = await readRaw(VAULT_STORAGE_KEY);
     if (!raw) return null;
     try {
-      const parsed = JSON.parse(raw) as EncryptedVaultEnvelope;
+      const parsed = JSON.parse(raw) as Partial<EncryptedVaultEnvelope>;
       if (
-        typeof parsed.salt === 'string' &&
-        typeof parsed.iv === 'string' &&
-        typeof parsed.ciphertext === 'string'
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        typeof parsed.salt !== 'string' ||
+        typeof parsed.iv !== 'string' ||
+        typeof parsed.ciphertext !== 'string'
       ) {
-        return parsed;
+        return null;
       }
-      return null;
+      if (
+        parsed.version !== undefined &&
+        (typeof parsed.version !== 'number' ||
+          !Number.isInteger(parsed.version) ||
+          parsed.version < 1)
+      ) {
+        return null;
+      }
+      const salt = parsed.salt.trim();
+      const iv = parsed.iv.trim();
+      const ciphertext = parsed.ciphertext.trim();
+      if (!salt || !iv || !ciphertext) {
+        return null;
+      }
+      // Validate base64 strings
+      atob(salt);
+      atob(iv);
+      atob(ciphertext);
+      return {
+        version: typeof parsed.version === 'number' ? parsed.version : 1,
+        salt,
+        iv,
+        ciphertext,
+      };
     } catch {
       return null;
     }

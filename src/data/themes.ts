@@ -50,31 +50,69 @@ function buildSwatch(id: string, name: string, primary: string): ThemeColorSwatc
   };
 }
 
-export const THEME_SWATCHES: ThemeColorSwatch[] = [
+export const FREE_THEME_SWATCH_IDS = [
+  'sage',
+  'teal',
+  'ocean',
+  'lavender',
+  'berry',
+  'coral',
+  'amber',
+  'slate',
+] as const;
+
+export const SUPPORTER_THEME_SWATCH_IDS = [
+  'eucalyptus',
+  'cobalt',
+  'indigo',
+  'plum',
+  'mauve',
+  'terracotta',
+  'ochre',
+  'sand',
+  'espresso',
+  'charcoal',
+  'steel',
+  'mint',
+  'olive',
+  'forest',
+  'navy',
+  'warm-gray',
+] as const;
+
+export const FREE_THEME_SWATCHES: ThemeColorSwatch[] = [
   buildSwatch('sage', 'Sage', '#4A7C59'),
-  buildSwatch('eucalyptus', 'Eucalyptus', '#3D7A6E'),
   buildSwatch('teal', 'Teal', '#267373'),
   buildSwatch('ocean', 'Ocean', '#2B6CB0'),
+  buildSwatch('lavender', 'Lavender', '#6B5B95'),
+  buildSwatch('berry', 'Berry', '#88425B'),
+  buildSwatch('coral', 'Coral', '#B04A42'),
+  buildSwatch('amber', 'Amber', '#945B1E'),
+  buildSwatch('slate', 'Slate', '#4A5568'),
+];
+
+export const SUPPORTER_THEME_SWATCHES: ThemeColorSwatch[] = [
+  buildSwatch('eucalyptus', 'Eucalyptus', '#3D7A6E'),
   buildSwatch('cobalt', 'Cobalt', '#345995'),
   buildSwatch('indigo', 'Indigo', '#4C51BF'),
-  buildSwatch('lavender', 'Lavender', '#6B5B95'),
   buildSwatch('plum', 'Plum', '#744270'),
   buildSwatch('mauve', 'Mauve', '#854D62'),
   buildSwatch('terracotta', 'Terracotta', '#A34F3C'),
-  buildSwatch('coral', 'Coral', '#B04A42'),
   buildSwatch('ochre', 'Ochre', '#8F6024'),
-  buildSwatch('amber', 'Amber', '#945B1E'),
   buildSwatch('sand', 'Sand', '#75664B'),
   buildSwatch('espresso', 'Espresso', '#63483B'),
   buildSwatch('charcoal', 'Charcoal', '#3D4450'),
-  buildSwatch('slate', 'Slate', '#4A5568'),
   buildSwatch('steel', 'Steel', '#46637F'),
   buildSwatch('mint', 'Mint', '#2E785F'),
   buildSwatch('olive', 'Olive', '#5D6E32'),
   buildSwatch('forest', 'Forest', '#2F6644'),
   buildSwatch('navy', 'Navy', '#2C446E'),
-  buildSwatch('berry', 'Berry', '#88425B'),
   buildSwatch('warm-gray', 'Warm Gray', '#66615C'),
+];
+
+export const THEME_SWATCHES: ThemeColorSwatch[] = [
+  ...FREE_THEME_SWATCHES,
+  ...SUPPORTER_THEME_SWATCHES,
 ];
 
 export const DEFAULT_THEME_PREFERENCE: ThemePreference = {
@@ -146,6 +184,87 @@ const INTENSITY_PROFILES: Record<ThemeIntensity, IntensityProfile> = {
     shadowAlpha: 0.15,
   },
 };
+
+export function isFreeThemeSwatch(colorId: string): boolean {
+  return (FREE_THEME_SWATCH_IDS as readonly string[]).includes(colorId);
+}
+
+export function isFreeThemeIntensity(intensity: ThemeIntensity): boolean {
+  return intensity === 'balanced';
+}
+
+export function sanitizeThemePreference(
+  pref: ThemePreference,
+  isSupporterUnlocked: boolean
+): ThemePreference {
+  const validColorExists = THEME_SWATCHES.some((s) => s.id === pref.colorId);
+  const safeColorId =
+    validColorExists && (isSupporterUnlocked || isFreeThemeSwatch(pref.colorId))
+      ? pref.colorId
+      : DEFAULT_THEME_PREFERENCE.colorId;
+
+  const rawIntensity: ThemeIntensity =
+    pref.intensity === 'subtle' ||
+    pref.intensity === 'balanced' ||
+    pref.intensity === 'vibrant'
+      ? pref.intensity
+      : 'balanced';
+  const safeIntensity: ThemeIntensity =
+    isSupporterUnlocked || isFreeThemeIntensity(rawIntensity)
+      ? rawIntensity
+      : 'balanced';
+
+  return {
+    mode: pref.mode === 'dark' ? 'dark' : 'light',
+    colorId: safeColorId,
+    intensity: safeIntensity,
+  };
+}
+
+// SHA-256 digests of normalized (trimmed, uppercase) offline Supporter Passkeys
+const BUILTIN_SUPPORTER_PASSKEY_HASHES = [
+  '65585b2f97600d6da510c0444d222ee431135a0b62c61eb9e61bf9e419e5f65b',
+  '74c861817927ed129a6f1ef504bf2007e37be9d7fd2be51b8d06c5b073712622',
+];
+
+function getAllowedSupporterPasskeyHashes(): Set<string> {
+  const hashes = new Set(BUILTIN_SUPPORTER_PASSKEY_HASHES);
+  const envHashes =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_SUPPORTER_PASSKEY_HASHES === 'string'
+      ? import.meta.env.VITE_SUPPORTER_PASSKEY_HASHES
+      : '';
+  if (envHashes) {
+    for (const part of envHashes.split(',')) {
+      const normalized = part.trim().toLowerCase();
+      if (/^[a-f0-9]{64}$/.test(normalized)) {
+        hashes.add(normalized);
+      }
+    }
+  }
+  return hashes;
+}
+
+export async function verifySupporterPasskeyOffline(
+  rawPasskey: string
+): Promise<boolean> {
+  const normalized = rawPasskey.trim().toUpperCase();
+  if (!normalized) return false;
+  if (typeof crypto === 'undefined' || !crypto.subtle?.digest) {
+    return false;
+  }
+  try {
+    const encoded = new TextEncoder().encode(normalized);
+    const digestBuffer = await crypto.subtle.digest('SHA-256', encoded);
+    const hex = Array.from(new Uint8Array(digestBuffer))
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+    return getAllowedSupporterPasskeyHashes().has(hex);
+  } catch {
+    return false;
+  }
+}
 
 export function getSwatchById(colorId: string): ThemeColorSwatch {
   return THEME_SWATCHES.find((s) => s.id === colorId) ?? THEME_SWATCHES[0];

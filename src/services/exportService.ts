@@ -1,6 +1,3 @@
-import { Capacitor } from '@capacitor/core';
-import { Directory, Filesystem } from '@capacitor/filesystem';
-import { Share } from '@capacitor/share';
 import { jsPDF } from 'jspdf';
 import { BlobWriter, TextReader, ZipWriter, configure } from '@zip.js/zip.js';
 import {
@@ -22,12 +19,56 @@ import {
   formatCadenceSummary,
   formatDoseTime24h,
   getNormalizedDayMedications,
+  hasAnyLoggedData,
+  kgToLbs,
   resolveBleedingContext,
   resolveTreatmentCategory,
   resolveTreatmentRoute,
 } from './clinicalAnalytics';
 
 configure({ useWebWorkers: false });
+
+interface CapacitorFilesystemPlugin {
+  writeFile(options: {
+    path: string;
+    data: string;
+    directory?: string;
+  }): Promise<{ uri: string }>;
+  deleteFile?(options: {
+    path: string;
+    directory?: string;
+  }): Promise<void>;
+}
+
+interface CapacitorSharePlugin {
+  share(options: {
+    title?: string;
+    text?: string;
+    url?: string;
+    dialogTitle?: string;
+  }): Promise<void>;
+}
+
+function getCapacitorPlugins(): {
+  Filesystem?: CapacitorFilesystemPlugin;
+  Share?: CapacitorSharePlugin;
+} {
+  if (typeof window === 'undefined') return {};
+  const cap = (window as unknown as {
+    Capacitor?: {
+      isNativePlatform?: () => boolean;
+      Plugins?: {
+        Filesystem?: CapacitorFilesystemPlugin;
+        Share?: CapacitorSharePlugin;
+      };
+    };
+  }).Capacitor;
+
+  const isNative =
+    typeof cap?.isNativePlatform === 'function' ? cap.isNativePlatform() : false;
+  if (!isNative) return {};
+  return cap?.Plugins ?? {};
+}
 
 async function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -42,35 +83,239 @@ async function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+export type SaveFileOutcome =
+  | 'shared'
+  | 'downloaded'
+  | 'needs_manual_tap'
+  | 'cancelled'
+  | 'failed';
+
+export type ExportDeliveryMode = 'auto' | 'download' | 'share';
+
+export interface SaveFileResult {
+  outcome: SaveFileOutcome;
+  blobSize: number;
+  method?:
+    | 'capacitor_filesystem'
+    | 'capacitor_share'
+    | 'web_share'
+    | 'anchor_blob'
+    | 'anchor_data_url';
+  savedLocation?: string;
+  errorDetail?: string;
+}
+
+function isAndroidWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Android/i.test(ua) && /; wv\)/i.test(ua);
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('FileReader produced an invalid data URL'));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('FileReader failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function triggerAnchorDownload(href: string, filename: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = href;
+  anchor.download = filename;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  setTimeout(() => {
+    anchor.remove();
+  }, 1500);
+}
+
+async function triggerWebLocalDownload(
+  typedBlob: Blob,
+  filename: string,
+  priorError?: string
+): Promise<SaveFileResult> {
+  if (isAndroidWebView()) {
+    if (typedBlob.size <= 4 * 1024 * 1024) {
+      try {
+        const dataUrl = await blobToDataUrl(typedBlob);
+        triggerAnchorDownload(dataUrl, filename);
+        return {
+          outcome: 'downloaded',
+          blobSize: typedBlob.size,
+          method: 'anchor_data_url',
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          outcome: 'failed',
+          blobSize: typedBlob.size,
+          errorDetail: priorError ?? `Android WebView download failed: ${msg}`,
+        };
+      }
+    }
+    return {
+      outcome: 'failed',
+      blobSize: typedBlob.size,
+      errorDetail:
+        priorError ??
+        'Android WebView cannot save files over 4 MB without Capacitor Filesystem plugin.',
+    };
+  }
+
+  try {
+    const url = URL.createObjectURL(typedBlob);
+    triggerAnchorDownload(url, filename);
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    return {
+      outcome: 'downloaded',
+      blobSize: typedBlob.size,
+      method: 'anchor_blob',
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      outcome: 'failed',
+      blobSize: typedBlob.size,
+      errorDetail: priorError ?? `Browser download failed: ${msg}`,
+    };
+  }
+}
+
 export async function saveOrShareFile(
   blob: Blob,
   filename: string,
-  title: string
-): Promise<'shared' | 'downloaded'> {
-  if (Capacitor.isNativePlatform()) {
-    const base64 = await blobToBase64(blob);
-    const written = await Filesystem.writeFile({
-      path: filename,
-      data: base64,
-      directory: Directory.Cache,
-    });
-    await Share.share({
-      title,
-      url: written.uri,
-      dialogTitle: title,
-    });
-    return 'shared';
+  title: string,
+  mode: ExportDeliveryMode = 'auto'
+): Promise<SaveFileResult> {
+  if (!blob || blob.size === 0) {
+    return {
+      outcome: 'failed',
+      blobSize: 0,
+      errorDetail: 'Generated file was empty (0 bytes).',
+    };
   }
 
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return 'downloaded';
+  const mimeType =
+    blob.type ||
+    (filename.endsWith('.pdf')
+      ? 'application/pdf'
+      : filename.endsWith('.zip')
+        ? 'application/zip'
+        : 'application/json');
+
+  const typedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
+  const { Filesystem, Share } = getCapacitorPlugins();
+  let lastError: string | undefined;
+
+  // Explicit Local Download path (never opens Share sheet)
+  if (mode === 'download') {
+    if (Filesystem) {
+      try {
+        const base64 = await blobToBase64(typedBlob);
+        await Filesystem.writeFile({
+          path: filename,
+          data: base64,
+          directory: 'DOCUMENTS',
+        });
+        return {
+          outcome: 'downloaded',
+          blobSize: typedBlob.size,
+          method: 'capacitor_filesystem',
+          savedLocation: `Documents/${filename}`,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastError = `Device storage save failed: ${msg}`;
+      }
+    }
+    return triggerWebLocalDownload(typedBlob, filename, lastError);
+  }
+
+  // 1. Native Capacitor Filesystem + Share (Android / iOS APK)
+  if (Filesystem && Share) {
+    try {
+      const base64 = await blobToBase64(typedBlob);
+      const written = await Filesystem.writeFile({
+        path: filename,
+        data: base64,
+        directory: 'CACHE',
+      });
+      await Share.share({
+        title,
+        url: written.uri,
+        dialogTitle: title,
+      });
+      // Delay cache cleanup so Android target apps (Files, Drive, Gmail) finish reading the URI
+      setTimeout(() => {
+        void Filesystem.deleteFile?.({
+          path: filename,
+          directory: 'CACHE',
+        }).catch(() => {});
+      }, 60_000);
+
+      return {
+        outcome: 'shared',
+        blobSize: typedBlob.size,
+        method: 'capacitor_share',
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/cancel/i.test(msg)) {
+        return { outcome: 'cancelled', blobSize: typedBlob.size };
+      }
+      lastError = `Native share failed: ${msg}`;
+    }
+  }
+
+  // 2. Web Share API with File (works in modern Android WebView & mobile browsers)
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    try {
+      const file = new File([typedBlob], filename, { type: mimeType });
+      const canShareFiles =
+        typeof navigator.canShare === 'function' ? navigator.canShare({ files: [file] }) : true;
+
+      if (canShareFiles) {
+        await navigator.share({
+          title,
+          files: [file],
+        });
+        return {
+          outcome: 'shared',
+          blobSize: typedBlob.size,
+          method: 'web_share',
+        };
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return { outcome: 'cancelled', blobSize: typedBlob.size };
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      lastError = lastError ?? `Web share failed: ${msg}`;
+    }
+  }
+
+  if (mode === 'share') {
+    return {
+      outcome: 'failed',
+      blobSize: typedBlob.size,
+      errorDetail:
+        lastError ??
+        'System Share is not supported in this browser. Use Download Locally to save the file directly.',
+    };
+  }
+
+  // 3 & 4. Auto fallback to local download on Android WebView or desktop/mobile browser
+  return triggerWebLocalDownload(typedBlob, filename, lastError);
 }
 
 export interface EncryptedVaultBackupPayload {
@@ -133,15 +378,12 @@ export function parseEncryptedVaultBackup(
 
 export async function exportEncryptedVaultBackupFile(
   envelope: EncryptedVaultEnvelope,
-  filename: string
-): Promise<'shared' | 'downloaded'> {
+  filename: string,
+  mode: ExportDeliveryMode = 'auto'
+): Promise<SaveFileResult> {
   const jsonContent = buildEncryptedVaultBackupJson(envelope);
   const blob = new Blob([jsonContent], { type: 'application/json' });
-  return saveOrShareFile(
-    blob,
-    filename,
-    'Interval Log — Encrypted Vault Backup'
-  );
+  return saveOrShareFile(blob, filename, 'Interval Log — Encrypted Vault Backup', mode);
 }
 
 /**
@@ -694,6 +936,32 @@ export function generateEncryptedPdfBlob(
     }
     flags.push(`[NOTE] Systemic Pain & Flare Profile: ${segments.join(' ')}`);
   }
+  if (report.weightSummary && report.weightSummary.totalEntries > 0) {
+    const ws = report.weightSummary;
+    const wSegments: string[] = [`${ws.totalEntries} logged entries.`];
+    if (ws.latestWeightKg !== null) {
+      wSegments.push(
+        `Latest (${ws.latestDate}): ${ws.latestWeightKg.toFixed(1)} kg / ${kgToLbs(ws.latestWeightKg).toFixed(1)} lbs.`
+      );
+    }
+    if (ws.rolling7DayAvgKg !== null && ws.totalEntries >= 2) {
+      wSegments.push(
+        `7d rolling avg: ${ws.rolling7DayAvgKg.toFixed(1)} kg / ${kgToLbs(ws.rolling7DayAvgKg).toFixed(1)} lbs.`
+      );
+    }
+    if (ws.lutealDeltaKg !== null) {
+      const sign = ws.lutealDeltaKg >= 0 ? '+' : '-';
+      const absKg = Math.abs(ws.lutealDeltaKg);
+      const absLbs = Math.abs(ws.lutealDeltaKg * 2.2046226218);
+      wSegments.push(
+        `Luteal vs. baseline shift: ${sign}${absKg.toFixed(1)} kg (${sign}${absLbs.toFixed(1)} lbs).`
+      );
+    }
+    if (ws.bloatingFlareCorrelationNote) {
+      wSegments.push(ws.bloatingFlareCorrelationNote);
+    }
+    flags.push(`[NOTE] Body Weight & Cycle Pattern Summary: ${wSegments.join(' ')}`);
+  }
   if (flags.length === 0) {
     flags.push('No clinical threshold flags triggered in the currently logged interval.');
   }
@@ -757,31 +1025,41 @@ export function generateEncryptedPdfBlob(
     doc.text('No medications or treatments logged during this period.', margin, y + 4);
     y += 8;
   } else {
-    doc.setFillColor(241, 243, 245);
-    doc.rect(margin, y, pageW - margin * 2, 7.5, 'FD');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.2);
-    doc.setTextColor(31, 41, 55);
-    doc.text('Medication / Treatment', margin + 2, y + 5);
-    doc.text('Dosage(s)', margin + 62, y + 5);
-    doc.text('Sched / As-Needed', margin + 95, y + 5);
-    doc.text('Relief (Yes / Part / No / Early)', margin + 128, y + 5);
-    y += 7.5;
+    const drawMedicationTableHeader = () => {
+      doc.setFillColor(241, 243, 245);
+      doc.setDrawColor(200, 205, 212);
+      doc.rect(margin, y, pageW - margin * 2, 7.5, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.2);
+      doc.setTextColor(31, 41, 55);
+      doc.text('Rank & Medication', margin + 2, y + 5);
+      doc.text('Dosage(s)', margin + 62, y + 5);
+      doc.text('Sched / AN', margin + 94, y + 5);
+      doc.text('Relief Score & Breakdown', margin + 120, y + 5);
+      y += 7.5;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.2);
+      doc.setTextColor(31, 41, 55);
+    };
 
-    doc.setFont('helvetica', 'normal');
-    for (const row of report.medicationEfficacy.slice(0, 14)) {
+    drawMedicationTableHeader();
+
+    for (const row of report.medicationEfficacy) {
       if (y + 7 > currentMaxY()) {
         doc.addPage();
         y = 18;
+        drawMedicationTableHeader();
       }
+      const scoreLabel =
+        row.avgReliefScore !== null ? `${row.avgReliefScore}%` : 'Pending';
       doc.setDrawColor(229, 231, 235);
       doc.rect(margin, y, pageW - margin * 2, 7, 'S');
-      doc.text(row.name.slice(0, 30), margin + 2, y + 4.8);
-      doc.text((row.dosages.join(', ') || '—').slice(0, 17), margin + 62, y + 4.8);
-      doc.text(`${row.dailyCount}S / ${row.prnCount}AN`, margin + 95, y + 4.8);
+      doc.text(`#${row.reliefRank} ${row.name}`.slice(0, 30), margin + 2, y + 4.8);
+      doc.text((row.dosages.join(', ') || '—').slice(0, 16), margin + 62, y + 4.8);
+      doc.text(`${row.dailyCount}S / ${row.prnCount}AN`, margin + 94, y + 4.8);
       doc.text(
-        `${row.yesCount} Yes · ${row.partiallyCount} Partial · ${row.noCount} No · ${row.tooSoonCount} Soon`,
-        margin + 128,
+        `${scoreLabel} (${row.yesCount}Y · ${row.partiallyCount}P · ${row.noCount}N · ${row.tooSoonCount}S)`,
+        margin + 120,
         y + 4.8
       );
       y += 7;
@@ -873,7 +1151,7 @@ export function generateEncryptedPdfBlob(
             ];
           const cadenceLabel =
             d.cadence && d.cadence !== 'daily' && d.cadence !== 'as_needed'
-              ? ` · ${formatCadenceSummary(d.cadence, d.intervalDays, d.cycleDays)}`
+              ? ` · ${formatCadenceSummary(d.cadence, d.intervalDays, d.cycleDays, d.intervalHours)}`
               : '';
           const contextParts: string[] = [];
           if (d.cycleDay !== null) contextParts.push(`CD ${d.cycleDay}`);
@@ -898,9 +1176,12 @@ export function generateEncryptedPdfBlob(
     }
   }
 
-  // 5. Daily Clinical Journal Notes
+  // 5. Daily Clinical Journal Notes & Weight (strictly logged dates with journal/weight entries)
   const journalEntries = report.annotatedDays.filter(
-    (d) => (d.log.journalNotes?.trim().length ?? 0) > 0
+    (d) =>
+      hasAnyLoggedData(d.log) &&
+      ((d.log.journalNotes?.trim().length ?? 0) > 0 ||
+        (typeof d.log.weightKg === 'number' && d.log.weightKg > 0))
   );
   if (journalEntries.length > 0) {
     y += 6;
@@ -911,13 +1192,18 @@ export function generateEncryptedPdfBlob(
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
     doc.setTextColor(17, 24, 39);
-    doc.text('5. Daily Clinical Journal Notes', margin, y);
+    doc.text('5. Daily Clinical Journal Notes & Weight', margin, y);
     y += 5;
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8.5);
     for (const entry of journalEntries) {
       const noteText = (entry.log.journalNotes || '').trim().replace(/\s+/g, ' ');
+      const weightText =
+        typeof entry.log.weightKg === 'number' && entry.log.weightKg > 0
+          ? `[Weight: ${entry.log.weightKg.toFixed(1)} kg / ${kgToLbs(entry.log.weightKg).toFixed(1)} lbs]`
+          : '';
+      const combinedText = [weightText, noteText].filter(Boolean).join(' ');
       const header = `${entry.date}${
         entry.cycleDay
           ? ` (Day ${entry.cycleDay} · ${entry.phase}${
@@ -925,7 +1211,7 @@ export function generateEncryptedPdfBlob(
             })`
           : ''
       }: `;
-      const lines = doc.splitTextToSize(`${header}${noteText}`, pageW - margin * 2 - 4) as string[];
+      const lines = doc.splitTextToSize(`${header}${combinedText}`, pageW - margin * 2 - 4) as string[];
       if (y + lines.length * 4.5 > currentMaxY()) {
         doc.addPage();
         y = 18;
@@ -1083,11 +1369,14 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
     'Hormonal_Cycle_Clues',
     'Systemic_Body_Zones',
     'Pain_Qualities',
+    'Weight_kg',
+    'Weight_lbs',
   ];
 
   const lines = [headers.join(',')];
+  const loggedDays = report.annotatedDays.filter((day) => hasAnyLoggedData(day.log));
 
-  for (const day of report.annotatedDays) {
+  for (const day of loggedDays) {
     const { log } = day;
     const b = log.bleeding;
     const linersCount = b.liners ?? 0;
@@ -1114,7 +1403,23 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
     if (uwLight > 0) dayBreakdownParts.push(`UnderwearLight:${uwLight}`);
     if (uwHeavy > 0) dayBreakdownParts.push(`UnderwearHeavy:${uwHeavy}`);
     const dayBleedBreakdownStr = dayBreakdownParts.join('; ');
-    const painZonesStr = log.pain.zones.map((z) => PELVIC_ZONE_LABELS[z]).join('; ');
+    const pelvicPins = log.pain.pelvicPainPins ?? [];
+    const painZonesStr =
+      pelvicPins.length > 0
+        ? pelvicPins
+            .map((pin) => {
+              const code = pin.regionCode ?? pin.pelvicZone;
+              const coord = `${pin.view}@(${Math.round(pin.x)},${Math.round(pin.y)})`;
+              const qStr = pin.qualities.map((q) => PAIN_QUALITY_LABELS[q]).join(', ');
+              const spreadStr =
+                pin.radiates ?? pin.radiating ? 'Spreads / Travels' : '';
+              const detail = [`${code} ${coord}`, qStr, spreadStr]
+                .filter(Boolean)
+                .join('; ');
+              return `${pin.regionLabel} [${detail}]`;
+            })
+            .join('; ')
+        : log.pain.zones.map((z) => PELVIC_ZONE_LABELS[z]).join('; ');
     const bowelBladder = log.pain.painfulBowelMovement || log.pain.painfulUrination;
     const normalizedMeds = getNormalizedDayMedications(log);
     const medsStr = normalizedMeds
@@ -1170,10 +1475,33 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
     const hormonalCluesStr = (log.hormonalClues ?? [])
       .map((c) => HORMONAL_CLUE_LABELS[c])
       .join('; ');
-    const systemicBodyZonesStr = (log.pain.systemicPainZones ?? [])
-      .map((z) => SYSTEMIC_BODY_ZONE_LABELS[z])
-      .join('; ');
-    const painQualitiesStr = (log.pain.painQualities ?? [])
+    const systemicPins = log.pain.systemicPainPins ?? [];
+    const systemicBodyZonesStr =
+      systemicPins.length > 0
+        ? systemicPins
+            .map((pin) => {
+              const code = pin.regionCode ?? pin.wpiZone;
+              const coord = `${pin.view}@(${Math.round(pin.x)},${Math.round(pin.y)})`;
+              const qStr = pin.qualities.map((q) => PAIN_QUALITY_LABELS[q]).join(', ');
+              const spreadStr =
+                pin.radiates ?? pin.radiating ? 'Spreads / Travels' : '';
+              const detail = [`${code} ${coord}`, qStr, spreadStr]
+                .filter(Boolean)
+                .join('; ');
+              return `${pin.regionLabel} [${detail}]`;
+            })
+            .join('; ')
+        : (log.pain.systemicPainZones ?? [])
+            .map((z) => SYSTEMIC_BODY_ZONE_LABELS[z])
+            .join('; ');
+    const resolvedQualities = Array.from(
+      new Set([
+        ...(log.pain.painQualities ?? []),
+        ...systemicPins.flatMap((pin) => pin.qualities),
+        ...pelvicPins.flatMap((pin) => pin.qualities),
+      ])
+    );
+    const painQualitiesStr = resolvedQualities
       .map((q) => PAIN_QUALITY_LABELS[q])
       .join('; ');
 
@@ -1222,6 +1550,8 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
       hormonalCluesStr,
       systemicBodyZonesStr,
       painQualitiesStr,
+      typeof log.weightKg === 'number' && log.weightKg > 0 ? log.weightKg : '',
+      typeof log.weightKg === 'number' && log.weightKg > 0 ? kgToLbs(log.weightKg) : '',
     ].map(escapeCsvCell);
 
     lines.push(row.join(','));

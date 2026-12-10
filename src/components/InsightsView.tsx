@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
   AlertCircle,
@@ -9,7 +10,6 @@ import {
   ChevronUp,
   Eye,
   EyeOff,
-  FileLock2,
   Pill,
   RotateCcw,
   SlidersHorizontal,
@@ -17,7 +17,14 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
-import { ClinicalInsightsReport, CyclePhase } from '../types/health';
+import {
+  ClinicalInsightsReport,
+  CyclePhase,
+  DailyLog,
+  FeatureVisibility,
+  WeightUnit,
+} from '../types/health';
+import { DEFAULT_FEATURE_VISIBILITY } from '../data/featureVisibility';
 import {
   HORMONAL_CLUE_LABELS,
   PAIN_QUALITY_LABELS,
@@ -32,11 +39,17 @@ import {
   formatLocalDateISO,
 } from '../services/clinicalAnalytics';
 import { renderTimelineChartDataUrl } from '../services/exportService';
+import { WeightTrendsCard } from './WeightTrendsCard';
 
 interface InsightsViewProps {
   report: ClinicalInsightsReport;
   accentHex: string;
-  onGoToExport: () => void;
+  featureVisibility?: FeatureVisibility;
+  allLogs?: Record<string, DailyLog>;
+  selectedDate?: string;
+  preferredWeightUnit?: WeightUnit;
+  onChangePreferredWeightUnit?: (unit: WeightUnit) => void;
+  onSaveWeightForDate?: (date: string, weightKg: number | undefined) => void;
 }
 
 interface PlainPatternSummary {
@@ -45,7 +58,7 @@ interface PlainPatternSummary {
   summary: string;
 }
 
-type InsightsCardId = 'timeline' | 'patterns' | 'cycles' | 'meds' | 'clinical';
+type InsightsCardId = 'timeline' | 'weight' | 'patterns' | 'cycles' | 'meds' | 'clinical';
 type ClinicalSubSectionId = 'thresholds' | 'rescue' | 'systemic';
 
 interface InsightsCustomization {
@@ -58,6 +71,7 @@ const INSIGHTS_PREFS_KEY = 'interval_log_insights_prefs_v1';
 
 const DEFAULT_CARD_ORDER: InsightsCardId[] = [
   'timeline',
+  'weight',
   'patterns',
   'cycles',
   'meds',
@@ -71,6 +85,10 @@ const CARD_META: Record<
   timeline: {
     title: '90-Day Horizontal Timeline',
     description: 'Daily bleeding, pelvic pain, and mood chart',
+  },
+  weight: {
+    title: 'Weight Trends',
+    description: 'Optional body weight, 7-day rolling avg & cycle-linked fluid patterns',
   },
   patterns: {
     title: 'Clinical Pattern Analysis',
@@ -138,7 +156,16 @@ function loadInsightsCustomization(): InsightsCustomization {
       }
     }
     for (const id of DEFAULT_CARD_ORDER) {
-      if (!seen.has(id)) cardOrder.push(id);
+      if (!seen.has(id)) {
+        if (id === 'weight') {
+          const timelineIdx = cardOrder.indexOf('timeline');
+          if (timelineIdx !== -1) {
+            cardOrder.splice(timelineIdx + 1, 0, 'weight');
+            continue;
+          }
+        }
+        cardOrder.push(id);
+      }
     }
 
     const hiddenCards = Array.isArray(parsed.hiddenCards)
@@ -173,8 +200,14 @@ interface PhaseSegment {
 export const InsightsView: React.FC<InsightsViewProps> = ({
   report,
   accentHex,
-  onGoToExport,
+  featureVisibility = DEFAULT_FEATURE_VISIBILITY,
+  allLogs = {},
+  selectedDate,
+  preferredWeightUnit = 'lbs',
+  onChangePreferredWeightUnit,
+  onSaveWeightForDate,
 }) => {
+  const weightTrackingEnabled = featureVisibility.journal.weightTracking;
   const [customization, setCustomization] = useState<InsightsCustomization>(() =>
     loadInsightsCustomization()
   );
@@ -199,94 +232,101 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   const plainEnglishPatterns = useMemo<PlainPatternSummary[]>(() => {
     const list: PlainPatternSummary[] = [];
 
-    if (report.isIrregularCycleFlag) {
-      list.push({
-        id: 'irregular',
-        title: 'Variable Cycle Lengths',
-        summary: `Your completed cycles varied by ${report.cycleVariationDays ?? 0} days (${report.minCycleLengthDays}–${report.maxCycleLengthDays} days). Sharing this timeline with your provider can help explore what is driving the variation.`,
-      });
+    if (featureVisibility.bleeding.enabled) {
+      if (report.isIrregularCycleFlag) {
+        list.push({
+          id: 'irregular',
+          title: 'Variable Cycle Lengths',
+          summary: `Your completed cycles varied by ${report.cycleVariationDays ?? 0} days (${report.minCycleLengthDays}–${report.maxCycleLengthDays} day range). Sharing this timeline with your provider can help explore what is driving the variation.`,
+        });
+      }
+      if (report.isProlongedBleedFlag) {
+        list.push({
+          id: 'prolonged',
+          title: 'Longer Bleeding Windows',
+          summary: `Your longest logged period lasted ${report.maxBleedDurationDays ?? 0} days (average ${report.avgBleedDurationDays ?? 0} days). Tracking how flow tapers helps a clinician evaluate extended bleeding.`,
+        });
+      }
+      if (report.isHmbFlag) {
+        list.push({
+          id: 'hmb',
+          title: 'Heavier-Than-Usual Flow',
+          summary: `Estimated blood loss reached up to ${report.maxCycleBleedMl ?? 0} mL in a cycle (${report.hmbReason}). Bringing this estimate to a visit can help screen for heavy menstrual bleeding or low iron.`,
+        });
+      }
+      if (report.isAubCombinedFlag) {
+        list.push({
+          id: 'aub-combined',
+          title: 'Heavy & Unscheduled Bleeding Pattern (AUB-IMB)',
+          summary: `Your logs show both heavy/prolonged bleeding (${report.aubHeavyReasons.join(', ')}) and bleeding outside your regular cycle window (${report.aubIrregularReasons.join(', ')}) — a pattern doctors evaluate as Abnormal Uterine Bleeding (FIGO AUB-IMB).`,
+        });
+      }
+      if (report.unscheduledBleedDays.length > 0) {
+        const cycleDays = report.unscheduledBleedDays
+          .map((d) => d.cycleDay)
+          .filter((cd): cd is number => cd !== null);
+        const dayRangesStr = formatCycleDayRanges(cycleDays);
+        const count = report.unscheduledBleedDays.length;
+        const totalUnscheduledMl = report.unscheduledBleedDays.reduce((sum, d) => sum + d.bleedMl, 0);
+        list.push({
+          id: 'unscheduled-intermenstrual',
+          title: 'Unscheduled / Intermenstrual Bleeding',
+          summary: `${count} ${count === 1 ? 'day' : 'days'} of unscheduled bleeding between cycles${
+            dayRangesStr
+              ? `, occurring on Cycle ${cycleDays.length === 1 ? 'Day' : 'Days'} ${dayRangesStr}`
+              : ''
+          }${totalUnscheduledMl > 0 ? ` (~${totalUnscheduledMl} mL total)` : ''}. These logs are tracked separately so they do not reset Cycle Day 1.`,
+        });
+      }
+      if (report.isPmosPatternFlag && (featureVisibility.pain.enabled || featureVisibility.journal.hormonalClues)) {
+        list.push({
+          id: 'pmos',
+          title: 'Extended or Irregular Interval Pattern',
+          summary: `Your logs show wider gaps or irregular cycle intervals (${report.pmosReasons.join('; ')}), which can reflect hormonal or metabolic shifts worth reviewing with your doctor.`,
+        });
+      }
+      if (report.isAdenomyosisClusterFlag && featureVisibility.pain.enabled) {
+        list.push({
+          id: 'adenomyosis',
+          title: 'Heavy Flow with Deep Central Cramping',
+          summary: `Heavier bleeding overlapped with strong lower-center cramping and pelvic heaviness across ${report.adenomyosisCyclesCount} cycle(s).`,
+        });
+      }
+      if (report.isPerimenopauseVariabilityFlag) {
+        list.push({
+          id: 'perimenopause',
+          title: 'Shifting Cycle Timing',
+          summary: `Recent cycles shifted noticeably in length (${report.perimenopauseReasons.join('; ')}), a helpful clue to share if you are tracking hormonal transitions.`,
+        });
+      }
     }
-    if (report.isProlongedBleedFlag) {
-      list.push({
-        id: 'prolonged',
-        title: 'Longer Bleeding Windows',
-        summary: `Your longest logged period lasted ${report.maxBleedDurationDays ?? 0} days (average ${report.avgBleedDurationDays ?? 0} days). Tracking how flow tapers helps a clinician evaluate extended bleeding.`,
-      });
-    }
-    if (report.isHmbFlag) {
-      list.push({
-        id: 'hmb',
-        title: 'Heavier-Than-Usual Flow',
-        summary: `Estimated blood loss reached up to ${report.maxCycleBleedMl ?? 0} mL in a cycle (${report.hmbReason}). Bringing this estimate to a visit can help screen for heavy menstrual bleeding or low iron.`,
-      });
-    }
-    if (report.isAubCombinedFlag) {
-      list.push({
-        id: 'aub-combined',
-        title: 'Heavy & Unscheduled Bleeding Pattern (AUB-IMB)',
-        summary: `Your logs show both heavy/prolonged bleeding (${report.aubHeavyReasons.join(', ')}) and bleeding outside your regular cycle window (${report.aubIrregularReasons.join(', ')}) — a pattern doctors evaluate as Abnormal Uterine Bleeding (FIGO AUB-IMB).`,
-      });
-    }
-    if (report.unscheduledBleedDays.length > 0) {
-      const cycleDays = report.unscheduledBleedDays
-        .map((d) => d.cycleDay)
-        .filter((cd): cd is number => cd !== null);
-      const dayRangesStr = formatCycleDayRanges(cycleDays);
-      const count = report.unscheduledBleedDays.length;
-      const totalUnscheduledMl = report.unscheduledBleedDays.reduce((sum, d) => sum + d.bleedMl, 0);
-      list.push({
-        id: 'unscheduled-intermenstrual',
-        title: 'Unscheduled / Intermenstrual Bleeding',
-        summary: `${count} ${count === 1 ? 'day' : 'days'} of unscheduled bleeding between cycles${
-          dayRangesStr
-            ? `, occurring on Cycle ${cycleDays.length === 1 ? 'Day' : 'Days'} ${dayRangesStr}`
-            : ''
-        }${totalUnscheduledMl > 0 ? ` (~${totalUnscheduledMl} mL total)` : ''}. These logs are tracked separately so they do not reset Cycle Day 1.`,
-      });
-    }
-    if (report.isPmosPatternFlag) {
-      list.push({
-        id: 'pmos',
-        title: 'Extended or Irregular Interval Pattern',
-        summary: `Your logs show wider gaps or irregular cycle intervals (${report.pmosReasons.join('; ')}), which can reflect hormonal or metabolic shifts worth reviewing with your doctor.`,
-      });
-    }
-    if (report.isAdenomyosisClusterFlag) {
-      list.push({
-        id: 'adenomyosis',
-        title: 'Heavy Flow with Deep Central Cramping',
-        summary: `Heavier bleeding overlapped with strong lower-center cramping and pelvic heaviness across ${report.adenomyosisCyclesCount} cycle(s).`,
-      });
-    }
-    if (report.isPerimenopauseVariabilityFlag) {
-      list.push({
-        id: 'perimenopause',
-        title: 'Shifting Cycle Timing',
-        summary: `Recent cycles shifted noticeably in length (${report.perimenopauseReasons.join('; ')}), a helpful clue to share if you are tracking hormonal transitions.`,
-      });
-    }
-    if (report.isCatamenialMigraineFlag) {
+    if (report.isCatamenialMigraineFlag && featureVisibility.pain.enabled && featureVisibility.pain.systemicFlares) {
       list.push({
         id: 'migraine',
         title: 'Period-Linked Headaches',
         summary: `Migraines or headaches showed up consistently around the start of bleeding across ${report.catamenialMigraineCyclesCount} cycles.`,
       });
     }
-    if (report.isPmddPatternFlag) {
+    if (report.isPmddPatternFlag && featureVisibility.mood.enabled) {
       list.push({
         id: 'pmdd',
         title: 'Pre-Period Mood Shifts',
         summary: `Mood symptoms rose noticeably in the week before your period and eased quickly once bleeding started across ${report.pmddConsecutiveCycles} consecutive cycles.`,
       });
     }
-    if (report.isPostBleedPatternFlag) {
+    if (
+      report.isPostBleedPatternFlag &&
+      featureVisibility.bleeding.enabled &&
+      (featureVisibility.mood.enabled ||
+        (featureVisibility.pain.enabled && featureVisibility.pain.postBleedSymptoms))
+    ) {
       list.push({
         id: 'postbleed',
         title: 'Post-Bleed Energy & Symptom Dip',
         summary: `Fatigue, dizziness, headaches, or mood shifts spiked during the 5 days right after bleeding ended across ${report.postBleedConsecutiveCycles} consecutive cycles. Consider asking your provider about iron/ferritin levels or post-bleed estrogen sensitivity.`,
       });
     }
-    if (report.isEndometriosisClusterFlag) {
+    if (report.isEndometriosisClusterFlag && featureVisibility.pain.enabled) {
       list.push({
         id: 'endo',
         title: 'High-Impact Pelvic Pain Days',
@@ -299,7 +339,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
     }
 
     return list;
-  }, [report]);
+  }, [report, featureVisibility]);
 
   // Cycle Overview calculation based on recorded cycle history
   const cycleOverview = useMemo(() => {
@@ -428,8 +468,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
     };
   }, [report]);
 
-  // 5 Uniform Collapsible Accordion States
+  // Collapsible Accordion States
   const [timelineExpanded, setTimelineExpanded] = useState<boolean>(true);
+  const [weightExpanded, setWeightExpanded] = useState<boolean>(true);
   const [patternsExpanded, setPatternsExpanded] = useState<boolean>(
     plainEnglishPatterns.length > 0
   );
@@ -437,13 +478,45 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   const [medsExpanded, setMedsExpanded] = useState<boolean>(false);
   const [clinicalExpanded, setClinicalExpanded] = useState<boolean>(false);
 
-  const moveCard = (index: number, direction: -1 | 1) => {
+  const availableModalCards = useMemo(
+    () =>
+      customization.cardOrder.filter((cardId) => {
+        if (cardId === 'weight' && !weightTrackingEnabled) return false;
+        if (cardId === 'meds' && !featureVisibility.tabs.meds) return false;
+        if (cardId === 'cycles' && !featureVisibility.bleeding.enabled) return false;
+        return true;
+      }),
+    [
+      customization.cardOrder,
+      weightTrackingEnabled,
+      featureVisibility.tabs.meds,
+      featureVisibility.bleeding.enabled,
+    ]
+  );
+
+  const moveCard = (cardId: InsightsCardId, direction: -1 | 1) => {
     setCustomization((prev) => {
-      const targetIndex = index + direction;
-      if (targetIndex < 0 || targetIndex >= prev.cardOrder.length) return prev;
+      const eligible = prev.cardOrder.filter((id) => {
+        if (id === 'weight' && !weightTrackingEnabled) return false;
+        if (id === 'meds' && !featureVisibility.tabs.meds) return false;
+        if (id === 'cycles' && !featureVisibility.bleeding.enabled) return false;
+        return true;
+      });
+      const currentEligibleIdx = eligible.indexOf(cardId);
+      const targetEligibleIdx = currentEligibleIdx + direction;
+      if (
+        currentEligibleIdx === -1 ||
+        targetEligibleIdx < 0 ||
+        targetEligibleIdx >= eligible.length
+      ) {
+        return prev;
+      }
+      const targetCardId = eligible[targetEligibleIdx];
       const nextOrder = [...prev.cardOrder];
-      const [moved] = nextOrder.splice(index, 1);
-      nextOrder.splice(targetIndex, 0, moved);
+      const indexA = nextOrder.indexOf(cardId);
+      const indexB = nextOrder.indexOf(targetCardId);
+      if (indexA === -1 || indexB === -1) return prev;
+      [nextOrder[indexA], nextOrder[indexB]] = [nextOrder[indexB], nextOrder[indexA]];
       return { ...prev, cardOrder: nextOrder };
     });
   };
@@ -474,15 +547,30 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
 
   if (report.totalDaysLogged === 0) {
     return (
-      <div className="max-w-lg mx-auto card-surface rounded-2xl p-6 text-center space-y-3">
-        <TrendingUp className="w-8 h-8 mx-auto text-[var(--text-muted)]" />
-        <h2 className="text-base font-semibold text-[var(--text-primary)]">
-          No Pattern Data Logged Yet
-        </h2>
-        <p className="text-sm text-[var(--text-secondary)] max-w-md mx-auto leading-relaxed">
-          Log daily entries across cycles to evaluate interval regularity, estimated blood loss,
-          luteal and post-bleed shifts, hormonal clues, and pelvic pain clusters.
-        </p>
+      <div className="max-w-lg mx-auto space-y-4">
+        <div className="card-surface rounded-2xl p-6 text-center space-y-3">
+          <TrendingUp className="w-8 h-8 mx-auto text-[var(--text-muted)]" />
+          <h2 className="text-base font-semibold text-[var(--text-primary)]">
+            No Pattern Data Logged Yet
+          </h2>
+          <p className="text-sm text-[var(--text-secondary)] max-w-md mx-auto leading-relaxed">
+            Log daily entries across cycles to evaluate interval regularity, estimated blood loss,
+            luteal and post-bleed shifts, hormonal clues, and pelvic pain clusters.
+          </p>
+        </div>
+
+        {weightTrackingEnabled && onSaveWeightForDate && (
+          <WeightTrendsCard
+            weightSummary={report.weightSummary}
+            allLogs={allLogs}
+            defaultDate={selectedDate}
+            preferredWeightUnit={preferredWeightUnit}
+            onChangePreferredWeightUnit={(u) => onChangePreferredWeightUnit?.(u)}
+            onSaveWeightForDate={onSaveWeightForDate}
+            isExpanded={weightExpanded}
+            onToggleExpanded={() => setWeightExpanded((prev) => !prev)}
+          />
+        )}
       </div>
     );
   }
@@ -592,15 +680,73 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
       : '0 cycles';
 
   const showThresholds = !customization.hiddenClinicalSubSections.includes('thresholds');
-  const showRescue = !customization.hiddenClinicalSubSections.includes('rescue');
-  const showSystemic = !customization.hiddenClinicalSubSections.includes('systemic');
+  const showRescue =
+    !customization.hiddenClinicalSubSections.includes('rescue') &&
+    featureVisibility.tabs.meds;
+  const showSystemic =
+    !customization.hiddenClinicalSubSections.includes('systemic') &&
+    ((featureVisibility.pain.enabled && featureVisibility.pain.systemicFlares) ||
+      (featureVisibility.journal.enabled && featureVisibility.journal.hormonalClues));
 
-  const visibleCards = customization.cardOrder.filter(
-    (cardId) => !customization.hiddenCards.includes(cardId)
-  );
+  const visibleThresholdCards = thresholdCards.filter((card) => {
+    if (
+      !featureVisibility.bleeding.enabled &&
+      (card.title === 'Cycle Regularity (FIGO > 8 days)' ||
+        card.title === 'Bleed Duration (> 8 days)' ||
+        card.title === 'Heavy Menstrual Bleeding (HMB)' ||
+        card.title === 'Abnormal Uterine Bleeding — Heavy & Irregular / Intermenstrual (FIGO AUB-IMB)' ||
+        card.title === 'Perimenopause / Cycle Variability')
+    ) {
+      return false;
+    }
+    if (card.title === 'PMDD Luteal Correlation') return featureVisibility.mood.enabled;
+    if (card.title === 'Post-Bleed Flare Pattern') {
+      return (
+        featureVisibility.bleeding.enabled &&
+        (featureVisibility.mood.enabled ||
+          (featureVisibility.pain.enabled && featureVisibility.pain.postBleedSymptoms))
+      );
+    }
+    if (card.title === 'Adenomyosis Cluster' || card.title === 'Endometriosis Symptom Cluster') {
+      return featureVisibility.pain.enabled;
+    }
+    if (card.title === 'Catamenial (Menstrual) Migraine') {
+      return featureVisibility.pain.enabled && featureVisibility.pain.systemicFlares;
+    }
+    if (card.title === 'PMOS (formerly PCOS) Pattern') {
+      return featureVisibility.pain.enabled || featureVisibility.journal.hormonalClues;
+    }
+    return true;
+  });
+
+  const visibleCards = customization.cardOrder.filter((cardId) => {
+    if (customization.hiddenCards.includes(cardId)) return false;
+    if (cardId === 'weight' && !weightTrackingEnabled) return false;
+    if (cardId === 'meds' && !featureVisibility.tabs.meds) return false;
+    if (cardId === 'cycles' && !featureVisibility.bleeding.enabled) return false;
+    return true;
+  });
 
   const renderCard = (cardId: InsightsCardId) => {
     switch (cardId) {
+      case 'weight':
+        if (!weightTrackingEnabled) return null;
+        return (
+          <WeightTrendsCard
+            key="weight"
+            weightSummary={report.weightSummary}
+            allLogs={allLogs}
+            defaultDate={selectedDate}
+            preferredWeightUnit={preferredWeightUnit}
+            onChangePreferredWeightUnit={(u) => onChangePreferredWeightUnit?.(u)}
+            onSaveWeightForDate={(date, weightKg) =>
+              onSaveWeightForDate?.(date, weightKg)
+            }
+            isExpanded={weightExpanded}
+            onToggleExpanded={() => setWeightExpanded((prev) => !prev)}
+          />
+        );
+
       case 'timeline':
         return (
           <section key="timeline" className="card-surface rounded-2xl overflow-hidden">
@@ -637,26 +783,37 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               )}
             </button>
 
-            {timelineExpanded && (
-              <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-2">
-                <p className="text-[11px] text-[var(--text-muted)]">
-                  Purple shading: Luteal (pre-period) · Amber shading: 5-day post-bleed window
-                </p>
-                {chartDataUrl ? (
-                  <div className="overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-white">
-                    <img
-                      src={chartDataUrl}
-                      alt="90-day cycle, bleeding, pain, and DRSP mood timeline chart"
-                      className="w-full min-w-[600px] h-auto block"
-                    />
+            <AnimatePresence initial={false}>
+              {timelineExpanded && (
+                <motion.div
+                  key="timeline-body"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                  className="overflow-hidden"
+                >
+                  <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-2">
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Purple shading: Luteal (pre-period) · Amber shading: 5-day post-bleed window
+                    </p>
+                    {chartDataUrl ? (
+                      <div className="overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-white">
+                        <img
+                          src={chartDataUrl}
+                          alt="90-day cycle, bleeding, pain, and DRSP mood timeline chart"
+                          className="w-full min-w-[600px] h-auto block"
+                        />
+                      </div>
+                    ) : (
+                      <p className="text-xs text-[var(--text-muted)]">
+                        Log entries to view your timeline graph.
+                      </p>
+                    )}
                   </div>
-                ) : (
-                  <p className="text-xs text-[var(--text-muted)]">
-                    Log entries to view your timeline graph.
-                  </p>
-                )}
-              </div>
-            )}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </section>
         );
 
@@ -700,50 +857,61 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               )}
             </button>
 
-            {patternsExpanded && (
-              <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
-                {plainEnglishPatterns.length === 0 ? (
-                  <div className="rounded-xl p-3.5 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-start gap-2.5">
-                    <CheckCircle2 className="w-4 h-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
-                    <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                      Everything looks steady so far — no recurring heavy-flow, cycle-length, or
-                      symptom-spike patterns were flagged in your logs. Keep logging daily to track
-                      trends over time.
-                    </p>
-                  </div>
-                ) : (
-                  <>
-                    {plainEnglishPatterns.map((item) => (
-                      <div
-                        key={item.id}
-                        className="rounded-xl p-3.5 border space-y-1"
-                        style={{
-                          backgroundColor: 'var(--accent-soft-bg)',
-                          borderColor: 'var(--accent-border)',
-                        }}
-                      >
-                        <div className="flex items-center gap-2">
-                          <AlertCircle className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
-                          <p className="text-xs font-semibold text-[var(--text-primary)]">
-                            {item.title}
-                          </p>
-                        </div>
-                        <p className="text-xs text-[var(--text-secondary)] leading-relaxed pl-6">
-                          {item.summary}
+            <AnimatePresence initial={false}>
+              {patternsExpanded && (
+                <motion.div
+                  key="patterns-body"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                  className="overflow-hidden"
+                >
+                  <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
+                    {plainEnglishPatterns.length === 0 ? (
+                      <div className="rounded-xl p-3.5 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-start gap-2.5">
+                        <CheckCircle2 className="w-4 h-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
+                        <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                          Everything looks steady so far — no recurring heavy-flow, cycle-length, or
+                          symptom-spike patterns were flagged in your logs. Keep logging daily to track
+                          trends over time.
                         </p>
                       </div>
-                    ))}
-                    <p className="text-[11px] text-[var(--text-muted)] pt-0.5">
-                      Looking for exact criteria to share at an appointment? Expand{' '}
-                      <span className="font-semibold text-[var(--text-secondary)]">
-                        Clinical Screening &amp; Provider Notes
-                      </span>{' '}
-                      below or export a Doctor PDF.
-                    </p>
-                  </>
-                )}
-              </div>
-            )}
+                    ) : (
+                      <>
+                        {plainEnglishPatterns.map((item) => (
+                          <div
+                            key={item.id}
+                            className="rounded-xl p-3.5 border space-y-1"
+                            style={{
+                              backgroundColor: 'var(--accent-soft-bg)',
+                              borderColor: 'var(--accent-border)',
+                            }}
+                          >
+                            <div className="flex items-center gap-2">
+                              <AlertCircle className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                              <p className="text-xs font-semibold text-[var(--text-primary)]">
+                                {item.title}
+                              </p>
+                            </div>
+                            <p className="text-xs text-[var(--text-secondary)] leading-relaxed pl-6">
+                              {item.summary}
+                            </p>
+                          </div>
+                        ))}
+                        <p className="text-[11px] text-[var(--text-muted)] pt-0.5">
+                          Looking for exact criteria to share at an appointment? Expand{' '}
+                          <span className="font-semibold text-[var(--text-secondary)]">
+                            Clinical Screening &amp; Provider Notes
+                          </span>{' '}
+                          below or export a Doctor PDF.
+                        </p>
+                      </>
+                    )}
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </section>
         );
 
@@ -783,8 +951,105 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               )}
             </button>
 
-            {cyclesExpanded && (
-              <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3">
+            <AnimatePresence initial={false}>
+              {cyclesExpanded && (
+                <motion.div
+                  key="cycles-body"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                  className="overflow-hidden"
+                >
+                  <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3">
+                {report.cycles.length === 1 && (
+                  <div className="rounded-xl px-3 py-2.5 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs text-[var(--text-secondary)]">
+                    <p className="font-semibold text-[var(--text-primary)]">
+                      Cycle-to-Cycle Comparison
+                    </p>
+                    <p className="text-[var(--text-muted)] mt-0.5 leading-relaxed">
+                      Log at least 2 cycles to compare your most recent cycle against your prior
+                      3-cycle baseline.
+                    </p>
+                  </div>
+                )}
+
+                {report.cycleComparison && (() => {
+                  const cmp = report.cycleComparison;
+                  const metrics = [
+                    { key: 'cycleLength', item: cmp.cycleLength, decimals: 1 },
+                    { key: 'bleedDuration', item: cmp.bleedDuration, decimals: 1 },
+                    { key: 'bleedVolume', item: cmp.bleedVolume, decimals: 0 },
+                    ...(featureVisibility.pain.enabled
+                      ? [{ key: 'avgPelvicPain', item: cmp.avgPelvicPain, decimals: 1 }]
+                      : []),
+                    ...(featureVisibility.mood.enabled
+                      ? [{ key: 'avgMoodDrsp', item: cmp.avgMoodDrsp, decimals: 2 }]
+                      : []),
+                  ];
+                  const fmtVal = (val: number | null, unit: string, decimals: number) => {
+                    if (val === null) return '—';
+                    const numStr = decimals === 0 ? `${Math.round(val)}` : `${Number(val.toFixed(decimals))}`;
+                    return unit ? `${numStr}${unit.startsWith(' ') ? unit : unit}` : numStr;
+                  };
+                  const fmtDelta = (delta: number | null, unit: string, decimals: number) => {
+                    if (delta === null) return '—';
+                    const rounded =
+                      decimals === 0 ? Math.round(delta) : Number(delta.toFixed(decimals));
+                    if (rounded === 0) return 'No change';
+                    const sign = rounded > 0 ? '+' : '';
+                    return `${sign}${rounded}${unit}`;
+                  };
+                  return (
+                    <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5">
+                      <div className="flex items-start justify-between gap-2 flex-wrap">
+                        <div>
+                          <p className="text-xs font-semibold text-[var(--text-primary)]">
+                            Cycle-to-Cycle Comparison
+                          </p>
+                          <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                            Most Recent Cycle (#{cmp.recentCycleNumber} · {cmp.recentStartDate}
+                            {cmp.isRecentInProgress ? ', In progress' : ''}) vs. Prior{' '}
+                            {cmp.baselineCycleCount}-Cycle Baseline
+                          </p>
+                        </div>
+                        {!cmp.hasFullThreeCycleBaseline && (
+                          <span className="px-2 py-0.5 rounded-lg text-[10px] font-medium bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-muted)] shrink-0">
+                            Based on fewer than 3 prior cycles
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {metrics.map(({ key, item, decimals }) => (
+                          <div
+                            key={key}
+                            className="rounded-xl px-3 py-2 bg-[var(--bg-card)] border border-[var(--border-hairline)] space-y-1"
+                          >
+                            <p className="text-[11px] font-medium text-[var(--text-muted)]">
+                              {item.label}
+                            </p>
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="text-sm font-semibold text-[var(--text-primary)] tabular-nums">
+                                {item.recentNote
+                                  ? item.recentNote
+                                  : fmtVal(item.recentValue, item.unit, decimals)}
+                              </span>
+                              <span className="text-[11px] font-medium text-[var(--accent-text)] tabular-nums">
+                                {fmtDelta(item.delta, item.unit, decimals)}
+                              </span>
+                            </div>
+                            <p className="text-[10px] text-[var(--text-muted)] tabular-nums">
+                              Baseline:{' '}
+                              {fmtVal(item.baselineValue, item.unit, decimals)}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {report.unscheduledBleedDays.length > 0 && (
                   <div
                     className="rounded-xl px-3 py-2.5 border text-xs leading-relaxed"
@@ -860,7 +1125,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                   </div>
                 )}
               </div>
-            )}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </section>
         );
 
@@ -902,42 +1169,78 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               )}
             </button>
 
-            {medsExpanded && (
-              <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-4">
+            <AnimatePresence initial={false}>
+              {medsExpanded && (
+                <motion.div
+                  key="meds-body"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                  className="overflow-hidden"
+                >
+                  <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-4">
                 {report.medicationEfficacy.length === 0 ? (
                   <p className="text-xs text-[var(--text-muted)]">
                     No medications or treatments logged yet.
                   </p>
                 ) : (
-                  <div className="divide-y divide-[var(--border-hairline)]">
-                    {report.medicationEfficacy.map((row) => {
-                      const catTags = row.categories.map((c) => TREATMENT_CATEGORY_LABELS[c]);
-                      const routeTags = row.routes
-                        .filter((r) => r !== 'oral')
-                        .map((r) => TREATMENT_ROUTE_SHORT_LABELS[r]);
-                      const metaTag = Array.from(new Set([...routeTags, ...catTags])).join(', ');
-                      return (
-                        <div
-                          key={row.name}
-                          className="py-2.5 flex items-center justify-between gap-3"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                              {row.name}
-                            </p>
-                            <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                              {metaTag ? `${metaTag} · ` : ''}
-                              {row.dosages.length > 0 ? `${row.dosages.join(', ')} · ` : ''}
-                              {row.totalLogs} {row.totalLogs === 1 ? 'log' : 'logs'}
-                              {row.prnCount > 0 ? ` · ${row.prnCount} As-Needed` : ''}
-                            </p>
+                  <div className="space-y-2.5">
+                    <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+                      Ranked by average relief score (Helped = 100%, Partially = 50%, No = 0%; Too
+                      soon excluded from score).
+                    </p>
+                    <div className="divide-y divide-[var(--border-hairline)]">
+                      {report.medicationEfficacy.map((row) => {
+                        const catTags = row.categories.map((c) => TREATMENT_CATEGORY_LABELS[c]);
+                        const routeTags = row.routes
+                          .filter((r) => r !== 'oral' && r !== 'oral_pill')
+                          .map((r) => TREATMENT_ROUTE_SHORT_LABELS[r]);
+                        const metaTag = Array.from(new Set([...routeTags, ...catTags])).join(', ');
+                        return (
+                          <div
+                            key={row.name}
+                            className="py-2.5 flex items-start justify-between gap-3"
+                          >
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <span
+                                className="px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums shrink-0 mt-0.5"
+                                style={{
+                                  backgroundColor: 'var(--accent-soft-bg)',
+                                  color: 'var(--accent-text)',
+                                  border: '1px solid var(--accent-border)',
+                                }}
+                              >
+                                #{row.reliefRank}
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                                  {row.name}
+                                </p>
+                                <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                                  {metaTag ? `${metaTag} · ` : ''}
+                                  {row.dosages.length > 0 ? `${row.dosages.join(', ')} · ` : ''}
+                                  {row.totalLogs} {row.totalLogs === 1 ? 'log' : 'logs'} (
+                                  {row.ratedCount} rated)
+                                  {row.prnCount > 0 ? ` · ${row.prnCount} As-Needed` : ''}
+                                </p>
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <p className="text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                                Avg Relief:{' '}
+                                {row.avgReliefScore !== null ? `${row.avgReliefScore}%` : 'Pending'}
+                              </p>
+                              <p className="text-[11px] text-[var(--text-secondary)] tabular-nums">
+                                {row.yesCount} Helped · {row.partiallyCount} Partial · {row.noCount}{' '}
+                                No
+                                {row.tooSoonCount > 0 ? ` · ${row.tooSoonCount} Pending` : ''}
+                              </p>
+                            </div>
                           </div>
-                          <p className="text-[11px] text-[var(--text-secondary)] tabular-nums shrink-0">
-                            {row.yesCount} Helped · {row.partiallyCount} Partial · {row.noCount} No
-                          </p>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
 
@@ -953,7 +1256,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                         .map((dose) => {
                           const time24 = formatDoseTime24h(dose.timestamp);
                           const routeLabel =
-                            dose.route && dose.route !== 'oral'
+                            dose.route && dose.route !== 'oral' && dose.route !== 'oral_pill'
                               ? TREATMENT_ROUTE_SHORT_LABELS[dose.route]
                               : null;
                           const catLabel = dose.category
@@ -983,7 +1286,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                   </div>
                 )}
               </div>
-            )}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </section>
         );
 
@@ -1037,26 +1342,44 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               )}
             </button>
 
-            {clinicalExpanded && (
-              <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-5">
-                {!showThresholds && !showRescue && !showSystemic && (
-                  <p className="text-xs text-[var(--text-muted)]">
-                    All clinical screening sub-sections are currently hidden. Open{' '}
-                    <span className="font-semibold text-[var(--text-secondary)]">
-                      Customize Insights
-                    </span>{' '}
-                    to turn them back on.
-                  </p>
-                )}
+            <AnimatePresence initial={false}>
+              {clinicalExpanded && (
+                <motion.div
+                  key="clinical-body"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: 'auto', opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                  className="overflow-hidden"
+                >
+                  <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-5">
+                    {!showThresholds && !showRescue && !showSystemic && (
+                      <p className="text-xs text-[var(--text-muted)]">
+                        All clinical screening sub-sections are currently hidden. Open{' '}
+                        <span className="font-semibold text-[var(--text-secondary)]">
+                          Customize Insights
+                        </span>{' '}
+                        to turn them back on.
+                      </p>
+                    )}
 
-                {/* Sub-section A: Clinical Screening Thresholds */}
-                {showThresholds && (
-                  <div className="space-y-2.5">
+                    {/* Sub-section A: Clinical Screening Thresholds */}
+                    <AnimatePresence initial={false}>
+                      {showThresholds && (
+                        <motion.div
+                          key="clinical-thresholds-section"
+                          initial={{ height: 0, opacity: 0 }}
+                          animate={{ height: 'auto', opacity: 1 }}
+                          exit={{ height: 0, opacity: 0 }}
+                          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                          className="overflow-hidden"
+                        >
+                          <div className="space-y-2.5">
                     <h4 className="text-xs font-semibold text-[var(--text-secondary)]">
                       Clinical Screening Thresholds
                     </h4>
                     <div className="flex flex-col gap-2.5">
-                      {thresholdCards.map((card) => (
+                      {visibleThresholdCards.map((card) => (
                         <div
                           key={card.title}
                           className="rounded-xl p-3.5 border transition-colors"
@@ -1113,15 +1436,26 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                       ))}
                     </div>
                   </div>
-                )}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
 
                 {/* Sub-section B: Breakthrough / Rescue Medication Frequency */}
-                {showRescue && (
-                  <div
-                    className={`${
-                      showThresholds ? 'pt-4 border-t border-[var(--border-hairline)] ' : ''
-                    }space-y-2.5`}
-                  >
+                <AnimatePresence initial={false}>
+                  {showRescue && (
+                    <motion.div
+                      key="clinical-rescue-section"
+                      initial={{ height: 0, opacity: 0 }}
+                      animate={{ height: 'auto', opacity: 1 }}
+                      exit={{ height: 0, opacity: 0 }}
+                      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                      className="overflow-hidden"
+                    >
+                      <div
+                        className={`${
+                          showThresholds ? 'pt-4 border-t border-[var(--border-hairline)] ' : ''
+                        }space-y-2.5`}
+                      >
                     <div className="flex items-center gap-2">
                       <Pill className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
                       <h4 className="text-xs font-semibold text-[var(--text-primary)]">
@@ -1178,98 +1512,127 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                         </div>
                       );
                     })()}
-                  </div>
-                )}
+                    </div>
+                  </motion.div>
+                  )}
+                </AnimatePresence>
 
                 {/* Sub-section C: Systemic Flare & Hormonal Clue Correlation */}
-                {showSystemic && (
-                  <div
-                    className={`${
-                      showThresholds || showRescue
-                        ? 'pt-4 border-t border-[var(--border-hairline)] '
-                        : ''
-                    }space-y-2.5`}
-                  >
+                <AnimatePresence initial={false}>
+                  {showSystemic && (
+                    <motion.div
+                      key="clinical-systemic-section"
+                      initial={{ height: 0, opacity: 0 }}
+                      animate={{ height: 'auto', opacity: 1 }}
+                      exit={{ height: 0, opacity: 0 }}
+                      transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                      className="overflow-hidden"
+                    >
+                      <div
+                        className={`${
+                          showThresholds || showRescue
+                            ? 'pt-4 border-t border-[var(--border-hairline)] '
+                            : ''
+                        }space-y-2.5`}
+                      >
                     <div className="flex items-center gap-2">
                       <Activity className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
                       <h4 className="text-xs font-semibold text-[var(--text-primary)]">
                         Systemic Flare &amp; Hormonal Clue Correlation
                       </h4>
                     </div>
-                    {report.systemicFlareDaysCount === 0 &&
-                    report.hormonalClueCounts.length === 0 &&
-                    report.topSystemicBodyZones.length === 0 &&
-                    report.topPainQualities.length === 0 ? (
-                      <p className="text-xs text-[var(--text-muted)]">
-                        No systemic flares or hormonal clue tags logged yet.
-                      </p>
-                    ) : (
-                      <div className="space-y-2">
-                        {report.systemicPhaseCorrelationNote && (
-                          <p
-                            className="text-xs font-medium px-3 py-2 rounded-xl"
-                            style={{
-                              backgroundColor: 'var(--accent-soft-bg)',
-                              color: 'var(--accent-text)',
-                              border: '1px solid var(--accent-border)',
-                            }}
-                          >
-                            {report.systemicPhaseCorrelationNote}
+                    {(() => {
+                      const canShowSystemicPain =
+                        featureVisibility.pain.enabled && featureVisibility.pain.systemicFlares;
+                      const canShowHormonalClues =
+                        featureVisibility.journal.enabled && featureVisibility.journal.hormonalClues;
+                      const hasVisibleSystemicData =
+                        (canShowSystemicPain &&
+                          (report.systemicFlareDaysCount > 0 ||
+                            report.topSystemicBodyZones.length > 0 ||
+                            report.topPainQualities.length > 0)) ||
+                        (canShowHormonalClues && report.hormonalClueCounts.length > 0);
+
+                      if (!hasVisibleSystemicData) {
+                        return (
+                          <p className="text-xs text-[var(--text-muted)]">
+                            No systemic flares or hormonal clue tags logged yet.
                           </p>
-                        )}
-                        {report.systemicFlareByPhase.length > 0 && (
-                          <div className="flex flex-wrap gap-2">
-                            {report.systemicFlareByPhase.map((stat) => (
-                              <span
-                                key={stat.phase}
-                                className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[var(--bg-canvas)] border border-[var(--border-hairline)] tabular-nums"
-                              >
-                                {stat.phase}: {stat.days}d (avg {stat.avgSeverity}/10)
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {report.systemicTopFlares.length > 0 && (
-                          <p className="text-xs text-[var(--text-secondary)]">
-                            Top flares:{' '}
-                            {report.systemicTopFlares
-                              .slice(0, 4)
-                              .map((f) => `${SYSTEMIC_FLARE_LABELS[f.flare]} (${f.count}d)`)
-                              .join(', ')}
-                          </p>
-                        )}
-                        {report.topSystemicBodyZones.length > 0 && (
-                          <p className="text-xs text-[var(--text-secondary)]">
-                            WPI body locations:{' '}
-                            {report.topSystemicBodyZones
-                              .slice(0, 5)
-                              .map((z) => `${SYSTEMIC_BODY_ZONE_LABELS[z.zone]} (${z.count}d)`)
-                              .join(', ')}
-                          </p>
-                        )}
-                        {report.topPainQualities.length > 0 && (
-                          <p className="text-xs text-[var(--text-secondary)]">
-                            Pain qualities (SF-MPQ):{' '}
-                            {report.topPainQualities
-                              .slice(0, 5)
-                              .map((q) => `${PAIN_QUALITY_LABELS[q.quality]} (${q.count}d)`)
-                              .join(', ')}
-                          </p>
-                        )}
-                        {report.hormonalClueCounts.length > 0 && (
-                          <p className="text-xs text-[var(--text-secondary)]">
-                            Hormonal clues:{' '}
-                            {report.hormonalClueCounts
-                              .map((c) => `${HORMONAL_CLUE_LABELS[c.clue]} (${c.count}d)`)
-                              .join(', ')}
-                          </p>
-                        )}
-                      </div>
-                    )}
+                        );
+                      }
+
+                      return (
+                        <div className="space-y-2">
+                          {canShowSystemicPain && report.systemicPhaseCorrelationNote && (
+                            <p
+                              className="text-xs font-medium px-3 py-2 rounded-xl"
+                              style={{
+                                backgroundColor: 'var(--accent-soft-bg)',
+                                color: 'var(--accent-text)',
+                                border: '1px solid var(--accent-border)',
+                              }}
+                            >
+                              {report.systemicPhaseCorrelationNote}
+                            </p>
+                          )}
+                          {canShowSystemicPain && report.systemicFlareByPhase.length > 0 && (
+                            <div className="flex flex-wrap gap-2">
+                              {report.systemicFlareByPhase.map((stat) => (
+                                <span
+                                  key={stat.phase}
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[var(--bg-canvas)] border border-[var(--border-hairline)] tabular-nums"
+                                >
+                                  {stat.phase}: {stat.days}d (avg {stat.avgSeverity}/10)
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {canShowSystemicPain && report.systemicTopFlares.length > 0 && (
+                            <p className="text-xs text-[var(--text-secondary)]">
+                              Top flares:{' '}
+                              {report.systemicTopFlares
+                                .slice(0, 4)
+                                .map((f) => `${SYSTEMIC_FLARE_LABELS[f.flare]} (${f.count}d)`)
+                                .join(', ')}
+                            </p>
+                          )}
+                          {canShowSystemicPain && report.topSystemicBodyZones.length > 0 && (
+                            <p className="text-xs text-[var(--text-secondary)]">
+                              WPI body locations:{' '}
+                              {report.topSystemicBodyZones
+                                .slice(0, 5)
+                                .map((z) => `${SYSTEMIC_BODY_ZONE_LABELS[z.zone]} (${z.count}d)`)
+                                .join(', ')}
+                            </p>
+                          )}
+                          {canShowSystemicPain && report.topPainQualities.length > 0 && (
+                            <p className="text-xs text-[var(--text-secondary)]">
+                              Pain qualities (SF-MPQ):{' '}
+                              {report.topPainQualities
+                                .slice(0, 5)
+                                .map((q) => `${PAIN_QUALITY_LABELS[q.quality]} (${q.count}d)`)
+                                .join(', ')}
+                            </p>
+                          )}
+                          {canShowHormonalClues && report.hormonalClueCounts.length > 0 && (
+                            <p className="text-xs text-[var(--text-secondary)]">
+                              Hormonal clues:{' '}
+                              {report.hormonalClueCounts
+                                .map((c) => `${HORMONAL_CLUE_LABELS[c.clue]} (${c.count}d)`)
+                                .join(', ')}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
-                )}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
-            )}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </section>
         );
     }
@@ -1280,7 +1643,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   );
 
   return (
-    <div className="max-w-lg mx-auto flex flex-col gap-4">
+    <div className="relative max-w-lg mx-auto flex flex-col gap-4">
       {/* Top Action Banner */}
       <div className="card-surface rounded-2xl p-4 space-y-3">
         <div className="flex items-start justify-between gap-3">
@@ -1307,229 +1670,301 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
             <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
             Customize Insights
           </button>
-          <button
-            type="button"
-            onClick={onGoToExport}
-            className="min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center gap-2 whitespace-nowrap ml-auto"
-            style={{ backgroundColor: 'var(--accent-primary)' }}
-          >
-            <FileLock2 className="w-4 h-4 shrink-0" />
-            Encrypted Doctor Export
-          </button>
         </div>
       </div>
 
-      {/* Visual Cycle Overview Card (Phase Progress Bar) */}
-      <section className="card-surface rounded-2xl p-4 space-y-3">
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                Cycle Overview
-              </h3>
-              {cycleOverview.hasCycleAnchor && cycleOverview.currentPhase && activeSegment && (
-                <span
-                  className="px-2 py-0.5 rounded-lg text-[11px] font-semibold"
-                  style={{
-                    backgroundColor: activeSegment.softBg,
-                    color: activeSegment.color,
-                  }}
-                >
-                  {cycleOverview.currentPhase} Phase
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-              {cycleOverview.hasCycleAnchor
-                ? `${cycleOverview.asOfLabel} · Day ${cycleOverview.currentCycleDay} of ~${cycleOverview.referenceCycleLen} (${
-                    cycleOverview.isEstimatedLength
-                      ? '28d baseline'
-                      : `${report.completedCyclesCount} completed cycle avg`
-                  })`
-                : 'Log a bleeding day to anchor Cycle Day 1 and track phase progress'}
-            </p>
-          </div>
-          {cycleOverview.hasCycleAnchor && cycleOverview.currentCycleDay !== null && (
-            <span
-              className="px-2.5 py-1 rounded-xl text-xs font-bold tabular-nums shrink-0"
-              style={{
-                backgroundColor: 'var(--accent-soft-bg)',
-                color: 'var(--accent-text)',
-                border: '1px solid var(--accent-border)',
-              }}
-            >
-              Day {cycleOverview.currentCycleDay}
-            </span>
-          )}
-        </div>
-
-        {/* Simplified 4-Phase Progress Bar */}
-        <div className="relative pt-1">
-          <div
-            className="w-full h-3.5 rounded-full overflow-hidden flex gap-0.5 bg-[var(--bg-canvas)] p-0.5 border border-[var(--border-hairline)]"
-            role="img"
-            aria-label={
-              cycleOverview.hasCycleAnchor
-                ? `Cycle phase progress: ${cycleOverview.currentPhase} phase, Day ${cycleOverview.currentCycleDay} of ${cycleOverview.referenceCycleLen}`
-                : 'Cycle phase bar awaiting first bleeding day'
-            }
+      {/* Visual Cycle Overview Card (Phase Progress Bar) — only when Bleeding is enabled */}
+      <AnimatePresence initial={false}>
+        {featureVisibility.bleeding.enabled && (
+          <motion.section
+            key="visual-cycle-overview"
+            layout="position"
+            initial={{ opacity: 0, y: 10, scale: 0.985 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.985 }}
+            transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            className="card-surface rounded-2xl p-4 space-y-3"
           >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Cycle Overview
+                </h3>
+                {cycleOverview.hasCycleAnchor && cycleOverview.currentPhase && activeSegment && (
+                  <span
+                    className="px-2 py-0.5 rounded-lg text-[11px] font-semibold"
+                    style={{
+                      backgroundColor: activeSegment.softBg,
+                      color: activeSegment.color,
+                    }}
+                  >
+                    {cycleOverview.currentPhase} Phase
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
+                {cycleOverview.hasCycleAnchor
+                  ? `${cycleOverview.asOfLabel} · Day ${cycleOverview.currentCycleDay} of ~${cycleOverview.referenceCycleLen} (${
+                      cycleOverview.isEstimatedLength
+                        ? '28d baseline'
+                        : `${report.completedCyclesCount} completed cycle avg`
+                    })`
+                  : 'Log a bleeding day to anchor Cycle Day 1 and track phase progress'}
+              </p>
+            </div>
+            {cycleOverview.hasCycleAnchor && cycleOverview.currentCycleDay !== null && (
+              <span
+                className="px-2.5 py-1 rounded-xl text-xs font-bold tabular-nums shrink-0"
+                style={{
+                  backgroundColor: 'var(--accent-soft-bg)',
+                  color: 'var(--accent-text)',
+                  border: '1px solid var(--accent-border)',
+                }}
+              >
+                Day {cycleOverview.currentCycleDay}
+              </span>
+            )}
+          </div>
+
+          {/* Simplified 4-Phase Progress Bar */}
+          <div className="relative pt-1">
+            <div
+              className="w-full h-3.5 rounded-full overflow-hidden flex gap-0.5 bg-[var(--bg-canvas)] p-0.5 border border-[var(--border-hairline)]"
+              role="img"
+              aria-label={
+                cycleOverview.hasCycleAnchor
+                  ? `Cycle phase progress: ${cycleOverview.currentPhase} phase, Day ${cycleOverview.currentCycleDay} of ${cycleOverview.referenceCycleLen}`
+                  : 'Cycle phase bar awaiting first bleeding day'
+              }
+            >
+              {cycleOverview.segments.map((seg) => {
+                const isCurrent =
+                  cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
+                const widthPct = (seg.days / cycleOverview.referenceCycleLen) * 100;
+                return (
+                  <div
+                    key={seg.phase}
+                    className="h-full rounded-full transition-opacity"
+                    style={{
+                      width: `${widthPct}%`,
+                      backgroundColor: seg.color,
+                      opacity: cycleOverview.hasCycleAnchor ? (isCurrent ? 1 : 0.28) : 0.22,
+                    }}
+                    title={`${seg.label}: Days ${seg.startDay}–${seg.endDay}`}
+                  />
+                );
+              })}
+            </div>
+
+            {cycleOverview.hasCycleAnchor && (
+              <div
+                className="absolute top-0 -translate-x-1/2 pointer-events-none"
+                style={{ left: `${cycleOverview.progressPercent}%` }}
+              >
+                <div
+                  className="w-5 h-5 rounded-full border-2 border-white shadow-sm"
+                  style={{ backgroundColor: activeSegment?.color ?? 'var(--accent-primary)' }}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Phase Labels */}
+          <div className="grid grid-cols-4 gap-1.5 pt-0.5">
             {cycleOverview.segments.map((seg) => {
               const isCurrent =
                 cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
-              const widthPct = (seg.days / cycleOverview.referenceCycleLen) * 100;
               return (
                 <div
                   key={seg.phase}
-                  className="h-full rounded-full transition-opacity"
-                  style={{
-                    width: `${widthPct}%`,
-                    backgroundColor: seg.color,
-                    opacity: cycleOverview.hasCycleAnchor ? (isCurrent ? 1 : 0.28) : 0.22,
-                  }}
-                  title={`${seg.label}: Days ${seg.startDay}–${seg.endDay}`}
-                />
+                  className="rounded-lg px-2 py-1.5 border text-center"
+                  style={
+                    isCurrent
+                      ? {
+                          backgroundColor: seg.softBg,
+                          borderColor: seg.color,
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-hairline)',
+                        }
+                  }
+                >
+                  <div className="flex items-center justify-center gap-1">
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: seg.color }}
+                    />
+                    <span
+                      className="text-[11px] font-semibold truncate"
+                      style={{ color: isCurrent ? seg.color : 'var(--text-secondary)' }}
+                    >
+                      {seg.label}
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-[var(--text-muted)] tabular-nums mt-0.5">
+                    D{seg.startDay}–{seg.endDay}
+                  </p>
+                </div>
               );
             })}
           </div>
+          </motion.section>
+        )}
+      </AnimatePresence>
 
-          {cycleOverview.hasCycleAnchor && (
-            <div
-              className="absolute top-0 -translate-x-1/2 pointer-events-none"
-              style={{ left: `${cycleOverview.progressPercent}%` }}
-            >
-              <div
-                className="w-5 h-5 rounded-full border-2 border-white shadow-sm"
-                style={{ backgroundColor: activeSegment?.color ?? 'var(--accent-primary)' }}
-              />
+      {/* Core KPI Summary Cards (2x2 Compact Grid) */}
+      <motion.div layout="position" className="grid grid-cols-2 gap-3">
+        {featureVisibility.bleeding.enabled ? (
+          <>
+            <div className="card-surface rounded-2xl p-3.5">
+              <p className="text-xs text-[var(--text-muted)]">Avg Cycle Length</p>
+              <p className="text-xl font-bold tabular-nums mt-1">
+                {report.avgCycleLengthDays !== null ? `${report.avgCycleLengthDays} d` : '—'}
+              </p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                {report.cycleVariationDays !== null
+                  ? `Variation ${report.cycleVariationDays} d`
+                  : `${report.completedCyclesCount} completed`}
+              </p>
             </div>
-          )}
-        </div>
 
-        {/* Phase Labels */}
-        <div className="grid grid-cols-4 gap-1.5 pt-0.5">
-          {cycleOverview.segments.map((seg) => {
-            const isCurrent =
-              cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
-            return (
-              <div
-                key={seg.phase}
-                className="rounded-lg px-2 py-1.5 border text-center"
-                style={
-                  isCurrent
-                    ? {
-                        backgroundColor: seg.softBg,
-                        borderColor: seg.color,
-                      }
-                    : {
-                        backgroundColor: 'var(--bg-canvas)',
-                        borderColor: 'var(--border-hairline)',
-                      }
-                }
-              >
-                <div className="flex items-center justify-center gap-1">
-                  <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: seg.color }}
-                  />
-                  <span
-                    className="text-[11px] font-semibold truncate"
-                    style={{ color: isCurrent ? seg.color : 'var(--text-secondary)' }}
-                  >
-                    {seg.label}
-                  </span>
-                </div>
-                <p className="text-[10px] text-[var(--text-muted)] tabular-nums mt-0.5">
-                  D{seg.startDay}–{seg.endDay}
+            <div className="card-surface rounded-2xl p-3.5">
+              <p className="text-xs text-[var(--text-muted)]">Avg Bleed Duration</p>
+              <p className="text-xl font-bold tabular-nums mt-1">
+                {report.avgBleedDurationDays !== null ? `${report.avgBleedDurationDays} d` : '—'}
+              </p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                Max {report.maxBleedDurationDays ?? 0} d
+              </p>
+            </div>
+
+            <div className="card-surface rounded-2xl p-3.5">
+              <p className="text-xs text-[var(--text-muted)]">Avg Cycle Blood Loss</p>
+              <p className="text-xl font-bold tabular-nums mt-1">
+                {report.avgCycleBleedMl !== null ? `${report.avgCycleBleedMl} mL` : '—'}
+              </p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                Peak {report.maxCycleBleedMl ?? 0} mL
+              </p>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="card-surface rounded-2xl p-3.5">
+              <p className="text-xs text-[var(--text-muted)]">Days Logged</p>
+              <p className="text-xl font-bold tabular-nums mt-1">{report.totalDaysLogged}</p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                {report.endoHighPainDaysCount} high-pain days
+              </p>
+            </div>
+
+            {featureVisibility.tabs.meds && (
+              <div className="card-surface rounded-2xl p-3.5">
+                <p className="text-xs text-[var(--text-muted)]">As-Needed Doses</p>
+                <p className="text-xl font-bold tabular-nums mt-1">
+                  {report.prnRescueTotalDoses}
+                </p>
+                <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                  {report.prnRescueDaysCount} rescue days
                 </p>
               </div>
-            );
-          })}
-        </div>
-      </section>
+            )}
+          </>
+        )}
 
-      {/* 4 Core KPI Summary Cards (2x2 Compact Grid) */}
-      <div className="grid grid-cols-2 gap-3">
-        <div className="card-surface rounded-2xl p-3.5">
-          <p className="text-xs text-[var(--text-muted)]">Avg Cycle Length</p>
-          <p className="text-xl font-bold tabular-nums mt-1">
-            {report.avgCycleLengthDays !== null ? `${report.avgCycleLengthDays} d` : '—'}
-          </p>
-          <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-            {report.cycleVariationDays !== null
-              ? `Variation ${report.cycleVariationDays} d`
-              : `${report.completedCyclesCount} completed`}
-          </p>
-        </div>
+        {featureVisibility.pain.enabled ? (
+          <div className="card-surface rounded-2xl p-3.5">
+            <p className="text-xs text-[var(--text-muted)]">Primary Pain Region</p>
+            <p className="text-sm font-semibold mt-1 truncate">
+              {report.topPainZones.length > 0
+                ? PELVIC_ZONE_LABELS[report.topPainZones[0].zone]
+                : 'None logged'}
+            </p>
+            <p className="text-[11px] text-[var(--text-muted)] mt-1 tabular-nums">
+              {report.topPainZones.length > 0
+                ? `${report.topPainZones[0].count} days affected`
+                : 'No pelvic zones active'}
+            </p>
+          </div>
+        ) : (
+          featureVisibility.bleeding.enabled && (
+            <div className="card-surface rounded-2xl p-3.5">
+              <p className="text-xs text-[var(--text-muted)]">Days Logged</p>
+              <p className="text-xl font-bold tabular-nums mt-1">{report.totalDaysLogged}</p>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                {report.cycles.length} {report.cycles.length === 1 ? 'cycle' : 'cycles'} tracked
+              </p>
+            </div>
+          )
+        )}
+      </motion.div>
 
-        <div className="card-surface rounded-2xl p-3.5">
-          <p className="text-xs text-[var(--text-muted)]">Avg Bleed Duration</p>
-          <p className="text-xl font-bold tabular-nums mt-1">
-            {report.avgBleedDurationDays !== null ? `${report.avgBleedDurationDays} d` : '—'}
-          </p>
-          <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-            Max {report.maxBleedDurationDays ?? 0} d
-          </p>
-        </div>
-
-        <div className="card-surface rounded-2xl p-3.5">
-          <p className="text-xs text-[var(--text-muted)]">Avg Cycle Blood Loss</p>
-          <p className="text-xl font-bold tabular-nums mt-1">
-            {report.avgCycleBleedMl !== null ? `${report.avgCycleBleedMl} mL` : '—'}
-          </p>
-          <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-            Peak {report.maxCycleBleedMl ?? 0} mL
-          </p>
-        </div>
-
-        <div className="card-surface rounded-2xl p-3.5">
-          <p className="text-xs text-[var(--text-muted)]">Primary Pain Region</p>
-          <p className="text-sm font-semibold mt-1 truncate">
-            {report.topPainZones.length > 0
-              ? PELVIC_ZONE_LABELS[report.topPainZones[0].zone]
-              : 'None logged'}
-          </p>
-          <p className="text-[11px] text-[var(--text-muted)] mt-1 tabular-nums">
-            {report.topPainZones.length > 0
-              ? `${report.topPainZones[0].count} days affected`
-              : 'No pelvic zones active'}
-          </p>
-        </div>
-      </div>
-
-      {/* Customizable 5 Main Collapsible Cards */}
-      {visibleCards.length === 0 ? (
-        <div className="card-surface rounded-2xl p-5 text-center space-y-2.5">
-          <p className="text-xs text-[var(--text-secondary)]">
-            All insight cards are currently hidden.
-          </p>
-          <button
-            type="button"
-            onClick={() => setIsCustomizeOpen(true)}
-            className="min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5"
-            style={{ backgroundColor: 'var(--accent-primary)' }}
+      {/* Customizable Main Collapsible Cards with Enter, Exit & Layout Reorder Animations */}
+      <AnimatePresence initial={false} mode="popLayout">
+        {visibleCards.length === 0 ? (
+          <motion.div
+            key="empty-insights-cards"
+            layout="position"
+            initial={{ opacity: 0, y: 10, scale: 0.985 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.985 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="card-surface rounded-2xl p-5 text-center space-y-2.5"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            Customize Insights
-          </button>
-        </div>
-      ) : (
-        visibleCards.map((cardId) => renderCard(cardId))
-      )}
+            <p className="text-xs text-[var(--text-secondary)]">
+              All insight cards are currently hidden.
+            </p>
+            <button
+              type="button"
+              onClick={() => setIsCustomizeOpen(true)}
+              className="min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              style={{ backgroundColor: 'var(--accent-primary)' }}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              Customize Insights
+            </button>
+          </motion.div>
+        ) : (
+          visibleCards.map((cardId) => (
+            <motion.div
+              key={cardId}
+              layout="position"
+              initial={{ opacity: 0, y: 12, scale: 0.985 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.985 }}
+              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            >
+              {renderCard(cardId)}
+            </motion.div>
+          ))
+        )}
+      </AnimatePresence>
 
       {/* Customize Insights Modal */}
-      {isCustomizeOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setIsCustomizeOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="customize-insights-title"
-            className="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-t-3xl sm:rounded-2xl card-surface border border-[var(--border-hairline)] shadow-xl p-5 space-y-5"
-            onClick={(e) => e.stopPropagation()}
+      <AnimatePresence>
+        {isCustomizeOpen && (
+          <motion.div
+            key="customize-insights-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={() => setIsCustomizeOpen(false)}
           >
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="customize-insights-title"
+              initial={{ opacity: 0, y: 24, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 18, scale: 0.98 }}
+              transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full max-w-md max-h-[85vh] overflow-y-auto rounded-t-3xl sm:rounded-2xl card-surface border border-[var(--border-hairline)] shadow-xl p-5 space-y-5"
+              onClick={(e) => e.stopPropagation()}
+            >
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3
@@ -1539,7 +1974,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                   Customize Insights
                 </h3>
                 <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                  Reorder the 5 main insight cards or toggle clinical sections on and off.
+                  Reorder the main insight cards or toggle clinical sections on and off.
                 </p>
               </div>
               <button
@@ -1552,18 +1987,20 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               </button>
             </div>
 
-            {/* Section 1: Reorder & Toggle 5 Main Cards */}
+            {/* Section 1: Reorder & Toggle Main Cards */}
             <div className="space-y-2">
               <p className="text-xs font-semibold text-[var(--text-secondary)]">
                 Insight Cards Order &amp; Visibility
               </p>
               <div className="flex flex-col gap-2">
-                {customization.cardOrder.map((cardId, idx) => {
+                {availableModalCards.map((cardId, visIdx) => {
                   const meta = CARD_META[cardId];
                   const isVisible = !customization.hiddenCards.includes(cardId);
                   return (
-                    <div
+                    <motion.div
                       key={cardId}
+                      layout="position"
+                      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                       className="rounded-xl p-2.5 border flex items-center justify-between gap-2"
                       style={{
                         backgroundColor: isVisible ? 'var(--bg-canvas)' : 'var(--bg-subtle)',
@@ -1582,8 +2019,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                       <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          onClick={() => moveCard(idx, -1)}
-                          disabled={idx === 0}
+                          onClick={() => moveCard(cardId, -1)}
+                          disabled={visIdx === 0}
                           aria-label={`Move ${meta.title} up`}
                           className="min-h-[38px] min-w-[38px] rounded-lg border border-[var(--border-hairline)] flex items-center justify-center disabled:opacity-30"
                         >
@@ -1591,8 +2028,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => moveCard(idx, 1)}
-                          disabled={idx === customization.cardOrder.length - 1}
+                          onClick={() => moveCard(cardId, 1)}
+                          disabled={visIdx === availableModalCards.length - 1}
                           aria-label={`Move ${meta.title} down`}
                           className="min-h-[38px] min-w-[38px] rounded-lg border border-[var(--border-hairline)] flex items-center justify-center disabled:opacity-30"
                         >
@@ -1626,7 +2063,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                           )}
                         </button>
                       </div>
-                    </div>
+                    </motion.div>
                   );
                 })}
               </div>
@@ -1638,7 +2075,16 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                 Clinical Screening Sections
               </p>
               <div className="flex flex-col gap-2">
-                {CLINICAL_SUBSECTION_META.map((sub) => {
+                {CLINICAL_SUBSECTION_META.filter((sub) => {
+                  if (sub.id === 'rescue') return featureVisibility.tabs.meds;
+                  if (sub.id === 'systemic') {
+                    return (
+                      (featureVisibility.pain.enabled && featureVisibility.pain.systemicFlares) ||
+                      (featureVisibility.journal.enabled && featureVisibility.journal.hormonalClues)
+                    );
+                  }
+                  return true;
+                }).map((sub) => {
                   const isVisible = !customization.hiddenClinicalSubSections.includes(sub.id);
                   return (
                     <button
@@ -1703,9 +2149,10 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                 Done
               </button>
             </div>
-          </div>
-        </div>
-      )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

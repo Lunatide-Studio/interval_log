@@ -1,11 +1,14 @@
 import React from 'react';
-import { MoodDrspLog, PainLog } from '../../types/health';
+import { FeatureVisibility, MoodDrspLog, PainLog } from '../../types/health';
+import { DEFAULT_FEATURE_VISIBILITY } from '../../data/featureVisibility';
 
 interface MoodPmddTabProps {
   mood: MoodDrspLog;
   onChange: (updated: MoodDrspLog) => void;
   pain?: PainLog;
   onChangePain?: (updated: PainLog) => void;
+  visibility?: FeatureVisibility['mood'];
+  showPostBleedSymptoms?: boolean;
 }
 
 const DRSP_CLUSTERS: {
@@ -76,14 +79,27 @@ export const MoodPmddTab: React.FC<MoodPmddTabProps> = ({
   onChange,
   pain,
   onChangePain,
+  visibility = DEFAULT_FEATURE_VISIBILITY.mood,
+  showPostBleedSymptoms = true,
 }) => {
   const meanScore = (
     (mood.depression + mood.anxiety + mood.moodSwings + mood.irritability) /
     4
   ).toFixed(2);
+  const showDrsp = visibility.drspSymptoms;
+  const showPostBleed = showPostBleedSymptoms && Boolean(pain && onChangePain);
 
   return (
     <div className="space-y-4">
+      {!showDrsp && !showPostBleed && (
+        <div className="card-surface rounded-2xl p-4 text-xs text-[var(--text-muted)]">
+          Mood and post-bleed check-in sections are currently hidden in Settings &rarr; Modular
+          Features &amp; Tabs.
+        </div>
+      )}
+
+      {showDrsp && (
+      <>
       <div
         className="rounded-2xl p-4 flex items-center justify-between gap-4"
         style={{
@@ -180,9 +196,11 @@ export const MoodPmddTab: React.FC<MoodPmddTabProps> = ({
           );
         })}
       </div>
+      </>
+      )}
 
       {/* Post-Bleed Physical Symptoms Check-In */}
-      {pain && onChangePain && (
+      {showPostBleed && pain && onChangePain && (
         <section className="card-surface rounded-2xl p-4">
           <div className="mb-2">
             <h3 className="text-sm font-semibold text-[var(--text-primary)]">
@@ -232,6 +250,7 @@ export const MoodPmddTab: React.FC<MoodPmddTabProps> = ({
         </section>
       )}
 
+      {showDrsp && (
       <section className="card-surface rounded-2xl p-4">
         <button
           type="button"
@@ -273,6 +292,7 @@ export const MoodPmddTab: React.FC<MoodPmddTabProps> = ({
           </span>
         </button>
       </section>
+      )}
     </div>
   );
 };

@@ -3,21 +3,40 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ClipboardCheck,
+  Copy,
   Download,
   Eye,
   EyeOff,
   FileSpreadsheet,
   FileText,
   HardDriveDownload,
+  Info,
   Lock,
+  Plus,
+  RotateCcw,
+  Share2,
+  Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   AppVaultData,
   ClinicalInsightsReport,
+  ClinicPrepChecklistItem,
   EncryptedVaultEnvelope,
+  FeatureVisibility,
 } from '../types/health';
+import { DEFAULT_FEATURE_VISIBILITY } from '../data/featureVisibility';
 import {
+  createClinicPrepChecklistItem,
+  createDefaultClinicPrepChecklist,
+  resolveClinicPrepChecklist,
+} from '../data/clinicPrep';
+import {
+  ExportDeliveryMode,
   exportEncryptedVaultBackupFile,
   generateEncryptedCsvZipBlob,
   generateEncryptedPdfBlob,
@@ -37,6 +56,11 @@ interface ExportViewProps {
     envelope: EncryptedVaultEnvelope,
     decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array }
   ) => Promise<void>;
+  clinicPrepChecklist?: ClinicPrepChecklistItem[];
+  onAddClinicPrepItem?: (text: string) => boolean | void;
+  onChangeClinicPrepChecklist: (items: ClinicPrepChecklistItem[]) => void;
+  onClearAllData: () => Promise<void>;
+  featureVisibility?: FeatureVisibility;
 }
 
 interface PendingRestoreBackup {
@@ -51,35 +75,70 @@ interface VerifiedRestorePayload {
   logCount: number;
 }
 
+type ExportBusyAction =
+  | 'pdf-download'
+  | 'pdf-share'
+  | 'csv-download'
+  | 'csv-share'
+  | 'backup-download'
+  | 'backup-share';
+
+interface LastPdfExportInfo {
+  password: string;
+  filename: string;
+  includeSafetyNotes: boolean;
+}
+
 export const ExportView: React.FC<ExportViewProps> = ({
   report,
   vault,
   accentHex,
   onGetEncryptedEnvelope,
   onRestoreVault,
+  clinicPrepChecklist,
+  onAddClinicPrepItem,
+  onChangeClinicPrepChecklist,
+  onClearAllData,
+  featureVisibility = DEFAULT_FEATURE_VISIBILITY,
 }) => {
   const [exportPassword, setExportPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [includeSafetyNotes, setIncludeSafetyNotes] = useState(false);
-  const [busyType, setBusyType] = useState<'pdf' | 'csv' | 'backup' | null>(null);
+  const [busyAction, setBusyAction] = useState<ExportBusyAction | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusTone, setStatusTone] = useState<'success' | 'cancelled'>('success');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [lastPdfExport, setLastPdfExport] = useState<LastPdfExportInfo | null>(null);
+  const [copiedPdfPassword, setCopiedPdfPassword] = useState(false);
+  const [prepExpanded, setPrepExpanded] = useState(false);
+  const [newPrepItemText, setNewPrepItemText] = useState('');
+  const [pdfContentsExpanded, setPdfContentsExpanded] = useState(false);
+  const [csvSchemaExpanded, setCsvSchemaExpanded] = useState(false);
+  const [dataExpanded, setDataExpanded] = useState(false);
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [isClearingData, setIsClearingData] = useState(false);
+  const [dataMsg, setDataMsg] = useState<string | null>(null);
+  const [dataErrorMsg, setDataErrorMsg] = useState<string | null>(null);
 
   const safetyEntriesCount = useMemo(
     () => getSafetyNoteLogs(vault.logs).length,
     [vault.logs]
   );
 
+  const safetyNoteAllowed =
+    featureVisibility.journal.enabled && featureVisibility.journal.clinicianSafetyNote;
+
   useEffect(() => {
-    if (safetyEntriesCount === 0 && includeSafetyNotes) {
+    if ((safetyEntriesCount === 0 || !safetyNoteAllowed) && includeSafetyNotes) {
       setIncludeSafetyNotes(false);
     }
-  }, [safetyEntriesCount, includeSafetyNotes]);
+  }, [safetyEntriesCount, safetyNoteAllowed, includeSafetyNotes]);
 
   // Encrypted Vault Backup & Restore state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [backupStatusMsg, setBackupStatusMsg] = useState<string | null>(null);
+  const [backupStatusTone, setBackupStatusTone] = useState<'success' | 'cancelled'>('success');
   const [backupErrorMsg, setBackupErrorMsg] = useState<string | null>(null);
   const [pendingBackup, setPendingBackup] = useState<PendingRestoreBackup | null>(null);
   const [backupPin, setBackupPin] = useState('');
@@ -91,12 +150,59 @@ export const ExportView: React.FC<ExportViewProps> = ({
   );
   const [isApplyingRestore, setIsApplyingRestore] = useState(false);
   const [restoreToast, setRestoreToast] = useState<string | null>(null);
+  const [showPasteRestore, setShowPasteRestore] = useState(false);
+  const [pastedBackupText, setPastedBackupText] = useState('');
 
   useEffect(() => {
     if (!restoreToast) return;
     const timer = window.setTimeout(() => setRestoreToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [restoreToast]);
+
+  useEffect(() => {
+    if (!copiedPdfPassword) return;
+    const timer = window.setTimeout(() => setCopiedPdfPassword(false), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copiedPdfPassword]);
+
+  const prepItems = useMemo<ClinicPrepChecklistItem[]>(() => {
+    if (Array.isArray(clinicPrepChecklist)) {
+      return clinicPrepChecklist;
+    }
+    return resolveClinicPrepChecklist(vault.clinicPrepChecklist);
+  }, [clinicPrepChecklist, vault.clinicPrepChecklist]);
+
+  const checkedPrepCount = prepItems.filter((item) => item.checked).length;
+
+  const handleTogglePrepItem = (id: string) => {
+    const next = prepItems.map((item) =>
+      item.id === id ? { ...item, checked: !item.checked } : item
+    );
+    onChangeClinicPrepChecklist(next);
+  };
+
+  const handleAddPrepItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newPrepItemText.trim();
+    if (!trimmed) return;
+    if (onAddClinicPrepItem) {
+      onAddClinicPrepItem(trimmed);
+    } else {
+      onChangeClinicPrepChecklist([
+        ...prepItems,
+        createClinicPrepChecklistItem(trimmed),
+      ]);
+    }
+    setNewPrepItemText('');
+  };
+
+  const handleRemovePrepItem = (id: string) => {
+    onChangeClinicPrepChecklist(prepItems.filter((item) => item.id !== id));
+  };
+
+  const handleResetDefaultPrepChecklist = () => {
+    onChangeClinicPrepChecklist(createDefaultClinicPrepChecklist());
+  };
 
   const validatePassword = (): boolean => {
     setErrorMsg(null);
@@ -112,9 +218,63 @@ export const ExportView: React.FC<ExportViewProps> = ({
     return true;
   };
 
-  const handleExportPdf = async () => {
+  const handleCopyPdfPassword = async () => {
+    if (!lastPdfExport?.password) return;
+    const text = lastPdfExport.password;
+    let copied = false;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedPdfPassword(true);
+    }
+  };
+
+  const handleRestorePastedText = () => {
+    setBackupErrorMsg(null);
+    setBackupStatusMsg(null);
+    setPinVerifyError(null);
+    setBackupPin('');
+    setShowBackupPin(false);
+    setVerifiedRestore(null);
+
+    const envelope = parseEncryptedVaultBackup(pastedBackupText);
+    if (!envelope) {
+      setBackupErrorMsg(
+        'Invalid backup text. Paste the full Interval Log JSON backup containing salt, iv, and ciphertext.'
+      );
+      return;
+    }
+    setPendingBackup({ filename: 'pasted-backup.json', envelope });
+    setShowPasteRestore(false);
+    setPastedBackupText('');
+  };
+
+  const handleExportPdf = async (mode: ExportDeliveryMode) => {
     if (!validatePassword()) return;
-    setBusyType('pdf');
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setBusyAction(mode === 'share' ? 'pdf-share' : 'pdf-download');
     try {
       const blob = generateEncryptedPdfBlob(
         report,
@@ -123,47 +283,123 @@ export const ExportView: React.FC<ExportViewProps> = ({
         accentHex,
         includeSafetyNotes
       );
+      if (!blob || blob.size === 0) {
+        setErrorMsg('Encrypted PDF generation returned an empty file.');
+        return;
+      }
+
       const filename = `Interval_Log_Clinical_Report_${formatLocalDateISO(new Date())}.pdf`;
-      const outcome = await saveOrShareFile(
+      const result = await saveOrShareFile(
         blob,
         filename,
-        'Interval Log — Encrypted Clinical Report'
+        'Interval Log — Encrypted Clinical Report',
+        mode
       );
-      setStatusMsg(
-        `Encrypted PDF ${outcome === 'shared' ? 'ready to share' : 'downloaded'} (${filename}). Share the temporary password verbally with your clinician.`
+
+      if (result.outcome === 'downloaded') {
+        const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        setStatusTone('success');
+        setStatusMsg(
+          `Encrypted PDF downloaded locally (${filename}, ${sizeKb} KB)${
+            result.savedLocation ? ` to ${result.savedLocation}` : ''
+          }.`
+        );
+        setLastPdfExport({
+          password: exportPassword,
+          filename,
+          includeSafetyNotes,
+        });
+        setCopiedPdfPassword(false);
+        setPrepExpanded(true);
+      } else if (result.outcome === 'shared') {
+        const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        setStatusTone('success');
+        setStatusMsg(
+          `Encrypted PDF shared (${filename}, ${sizeKb} KB). Share the temporary password verbally or separately.`
+        );
+        setLastPdfExport({
+          password: exportPassword,
+          filename,
+          includeSafetyNotes,
+        });
+        setCopiedPdfPassword(false);
+        setPrepExpanded(true);
+      } else if (result.outcome === 'cancelled') {
+        setStatusTone('cancelled');
+        setStatusMsg('PDF share sheet was cancelled — file was not shared.');
+      } else {
+        setErrorMsg(
+          result.errorDetail ||
+            'Could not save or share the encrypted PDF on this device.'
+        );
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? `PDF export error: ${err.message}` : 'Could not generate encrypted PDF.'
       );
-    } catch {
-      setErrorMsg('Could not generate encrypted PDF.');
     } finally {
-      setBusyType(null);
+      setBusyAction(null);
     }
   };
 
-  const handleExportCsvZip = async () => {
+  const handleExportCsvZip = async (mode: ExportDeliveryMode) => {
     if (!validatePassword()) return;
-    setBusyType('csv');
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setBusyAction(mode === 'share' ? 'csv-share' : 'csv-download');
     try {
       const blob = await generateEncryptedCsvZipBlob(report, exportPassword);
+      if (!blob || blob.size === 0) {
+        setErrorMsg('Encrypted ZIP generation returned an empty file.');
+        return;
+      }
+
       const filename = `Interval_Log_Clinical_CSV_${formatLocalDateISO(new Date())}.zip`;
-      const outcome = await saveOrShareFile(
+      const result = await saveOrShareFile(
         blob,
         filename,
-        'Interval Log — Encrypted Clinical CSV (AES-256 ZIP)'
+        'Interval Log — Encrypted Clinical CSV (AES-256 ZIP)',
+        mode
       );
-      setStatusMsg(
-        `AES-256 encrypted ZIP containing standardized CSV ${outcome === 'shared' ? 'ready to share' : 'downloaded'} (${filename}).`
+
+      if (result.outcome === 'downloaded') {
+        const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        setStatusTone('success');
+        setStatusMsg(
+          `AES-256 encrypted CSV ZIP downloaded locally (${filename}, ${sizeKb} KB)${
+            result.savedLocation ? ` to ${result.savedLocation}` : ''
+          }.`
+        );
+      } else if (result.outcome === 'shared') {
+        const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        setStatusTone('success');
+        setStatusMsg(
+          `AES-256 encrypted CSV ZIP shared (${filename}, ${sizeKb} KB).`
+        );
+      } else if (result.outcome === 'cancelled') {
+        setStatusTone('cancelled');
+        setStatusMsg('CSV ZIP share sheet was cancelled — file was not shared.');
+      } else {
+        setErrorMsg(
+          result.errorDetail ||
+            'Could not save or share the encrypted CSV ZIP on this device.'
+        );
+      }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? `CSV ZIP export error: ${err.message}`
+          : 'Could not generate encrypted ZIP archive.'
       );
-    } catch {
-      setErrorMsg('Could not generate encrypted ZIP archive.');
     } finally {
-      setBusyType(null);
+      setBusyAction(null);
     }
   };
 
-  const handleExportVaultBackup = async () => {
+  const handleExportVaultBackup = async (mode: ExportDeliveryMode) => {
     setBackupErrorMsg(null);
     setBackupStatusMsg(null);
-    setBusyType('backup');
+    setBusyAction(mode === 'share' ? 'backup-share' : 'backup-download');
     try {
       const envelope = await onGetEncryptedEnvelope();
       if (!envelope) {
@@ -171,14 +407,38 @@ export const ExportView: React.FC<ExportViewProps> = ({
         return;
       }
       const filename = `interval-log-backup-${formatLocalDateISO(new Date())}.json`;
-      const outcome = await exportEncryptedVaultBackupFile(envelope, filename);
-      setBackupStatusMsg(
-        `Encrypted vault backup ${outcome === 'shared' ? 'ready to share' : 'downloaded'} (${filename}). Your PIN is required to restore it.`
+      const result = await exportEncryptedVaultBackupFile(envelope, filename, mode);
+
+      if (result.outcome === 'downloaded') {
+        const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        setBackupStatusTone('success');
+        setBackupStatusMsg(
+          `Encrypted vault backup downloaded locally (${filename}, ${sizeKb} KB)${
+            result.savedLocation ? ` to ${result.savedLocation}` : ''
+          }. Your PIN is required to restore it.`
+        );
+      } else if (result.outcome === 'shared') {
+        const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        setBackupStatusTone('success');
+        setBackupStatusMsg(
+          `Encrypted vault backup shared (${filename}, ${sizeKb} KB). Your PIN is required to restore it.`
+        );
+      } else if (result.outcome === 'cancelled') {
+        setBackupStatusTone('cancelled');
+        setBackupStatusMsg('Backup share sheet was cancelled — file was not shared.');
+      } else {
+        setBackupErrorMsg(
+          result.errorDetail || 'Could not save or share the encrypted vault backup.'
+        );
+      }
+    } catch (err) {
+      setBackupErrorMsg(
+        err instanceof Error
+          ? `Backup export error: ${err.message}`
+          : 'Could not export encrypted vault backup.'
       );
-    } catch {
-      setBackupErrorMsg('Could not export encrypted vault backup.');
     } finally {
-      setBusyType(null);
+      setBusyAction(null);
     }
   };
 
@@ -261,6 +521,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
         verifiedRestore.logCount === 1 ? '' : 's'
       }`;
       setVerifiedRestore(null);
+      setBackupStatusTone('success');
       setBackupStatusMsg(
         `Backup restored (${countText}). Local encrypted storage has been updated.`
       );
@@ -366,19 +627,32 @@ export const ExportView: React.FC<ExportViewProps> = ({
 
         {statusMsg && (
           <div
+            role="status"
             className="p-3 rounded-xl text-xs flex items-start gap-2"
-            style={{
-              backgroundColor: 'var(--accent-soft-bg)',
-              border: '1px solid var(--accent-border)',
-              color: 'var(--accent-text)',
-            }}
+            style={
+              statusTone === 'cancelled'
+                ? {
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-hairline)',
+                    color: 'var(--text-secondary)',
+                  }
+                : {
+                    backgroundColor: 'var(--accent-soft-bg)',
+                    border: '1px solid var(--accent-border)',
+                    color: 'var(--accent-text)',
+                  }
+            }
           >
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            {statusTone === 'cancelled' ? (
+              <Info className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
             <span>{statusMsg}</span>
           </div>
         )}
 
-        {safetyEntriesCount > 0 && (
+        {safetyEntriesCount > 0 && safetyNoteAllowed && (
           <button
             type="button"
             role="checkbox"
@@ -416,29 +690,269 @@ export const ExportView: React.FC<ExportViewProps> = ({
         )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
-          <button
-            type="button"
-            disabled={busyType !== null}
-            onClick={() => void handleExportPdf()}
-            className="min-h-[54px] px-4 py-3 rounded-2xl text-white text-sm font-semibold flex items-center justify-center gap-2.5 disabled:opacity-50 active:scale-[0.99] transition-transform"
-            style={{ backgroundColor: 'var(--accent-primary)' }}
-          >
-            <FileText className="w-5 h-5 shrink-0" />
-            <span>{busyType === 'pdf' ? 'Encrypting PDF...' : 'Export Encrypted PDF Report'}</span>
-          </button>
+          <div className="rounded-2xl p-3.5 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5">
+            <div className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                Encrypted PDF Report
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleExportPdf('download')}
+                className="min-h-[46px] px-3 py-2.5 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 active:scale-[0.99] transition-transform"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>
+                  {busyAction === 'pdf-download' ? 'Encrypting...' : 'Download Locally'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleExportPdf('share')}
+                className="min-h-[46px] px-3 py-2.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 active:scale-[0.99] transition-transform"
+              >
+                <Share2 className="w-4 h-4 shrink-0" />
+                <span>{busyAction === 'pdf-share' ? 'Sharing...' : 'Share'}</span>
+              </button>
+            </div>
+          </div>
 
-          <button
-            type="button"
-            disabled={busyType !== null}
-            onClick={() => void handleExportCsvZip()}
-            className="min-h-[54px] px-4 py-3 rounded-2xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-sm font-semibold flex items-center justify-center gap-2.5 disabled:opacity-50 active:scale-[0.99] transition-transform"
-          >
-            <FileSpreadsheet className="w-5 h-5 shrink-0" />
-            <span>
-              {busyType === 'csv' ? 'Encrypting CSV ZIP...' : 'Export Encrypted CSV (AES ZIP)'}
-            </span>
-          </button>
+          <div className="rounded-2xl p-3.5 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5">
+            <div className="flex items-center gap-2">
+              <FileSpreadsheet className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                Encrypted CSV (AES-256 ZIP)
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleExportCsvZip('download')}
+                className="min-h-[46px] px-3 py-2.5 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 active:scale-[0.99] transition-transform"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>
+                  {busyAction === 'csv-download' ? 'Encrypting...' : 'Download Locally'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleExportCsvZip('share')}
+                className="min-h-[46px] px-3 py-2.5 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 active:scale-[0.99] transition-transform"
+              >
+                <Share2 className="w-4 h-4 shrink-0" />
+                <span>{busyAction === 'csv-share' ? 'Sharing...' : 'Share'}</span>
+              </button>
+            </div>
+          </div>
         </div>
+      </section>
+
+      {/* Post-PDF 1-Tap Copy PDF Password Card */}
+      {lastPdfExport && (
+        <section className="card-surface rounded-2xl p-4 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                1-Tap Copy PDF Password
+              </h3>
+              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 break-all">
+                {lastPdfExport.filename}
+              </p>
+            </div>
+            <span
+              className="px-2 py-0.5 rounded-lg text-[10px] font-semibold shrink-0"
+              style={{
+                backgroundColor: 'var(--accent-soft-bg)',
+                color: 'var(--accent-text)',
+                border: '1px solid var(--accent-border)',
+              }}
+            >
+              Temporary key
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 p-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+            <code className="flex-1 min-w-0 font-mono text-sm font-semibold text-[var(--text-primary)] truncate select-all px-1">
+              {lastPdfExport.password}
+            </code>
+            <button
+              type="button"
+              onClick={() => void handleCopyPdfPassword()}
+              className="min-h-[44px] px-3.5 rounded-xl text-xs font-semibold text-white flex items-center gap-1.5 shrink-0 active:scale-[0.99] transition-transform"
+              style={{ backgroundColor: 'var(--accent-primary)' }}
+            >
+              {copiedPdfPassword ? (
+                <>
+                  <Check className="w-4 h-4 shrink-0" />
+                  <span>Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-4 h-4 shrink-0" />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          </div>
+          <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+            Give this password verbally at your appointment or send it separately from the PDF file.
+          </p>
+        </section>
+      )}
+
+      {/* Clinic Visit Prep Checklist (Editable, persisted in vault.clinicPrepChecklist; auto-expands after PDF export) */}
+      <section className="card-surface rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setPrepExpanded((prev) => !prev)}
+          aria-expanded={prepExpanded}
+          className="w-full min-h-[56px] px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+              style={{
+                backgroundColor: 'var(--accent-soft-bg)',
+                color: 'var(--accent-text)',
+                border: '1px solid var(--accent-border)',
+              }}
+            >
+              <ClipboardCheck className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Clinic Visit Prep Checklist
+                </h3>
+                <span
+                  className="px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums"
+                  style={{
+                    backgroundColor: 'var(--accent-soft-bg)',
+                    color: 'var(--accent-text)',
+                    border: '1px solid var(--accent-border)',
+                  }}
+                >
+                  {checkedPrepCount}/{prepItems.length}
+                </span>
+              </div>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                Editable appointment checklist &amp; questions stored encrypted in your vault
+              </p>
+            </div>
+          </div>
+          {prepExpanded ? (
+            <ChevronUp className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
+          ) : (
+            <ChevronDown className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
+          )}
+        </button>
+
+        {prepExpanded && (
+          <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3">
+            {prepItems.length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                No checklist items left. Add a question below or click Reset Default.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {prepItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-stretch overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={item.checked}
+                      onClick={() => handleTogglePrepItem(item.id)}
+                      className="flex-1 min-w-0 min-h-[44px] px-3 py-2.5 flex items-start gap-2.5 text-left"
+                    >
+                      <span
+                        className="w-4 h-4 mt-0.5 rounded flex items-center justify-center border shrink-0"
+                        style={
+                          item.checked
+                            ? {
+                                backgroundColor: 'var(--accent-primary)',
+                                borderColor: 'var(--accent-primary)',
+                                color: '#FFFFFF',
+                              }
+                            : {
+                                backgroundColor: 'var(--bg-subtle)',
+                                borderColor: 'var(--border-hairline)',
+                              }
+                        }
+                      >
+                        {item.checked && <Check className="w-3 h-3" />}
+                      </span>
+                      <span
+                        className={`text-xs leading-snug ${
+                          item.checked
+                            ? 'line-through text-[var(--text-muted)]'
+                            : 'text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        {item.text}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRemovePrepItem(item.id);
+                      }}
+                      aria-label={`Remove checklist item: ${item.text}`}
+                      title="Remove item"
+                      className="min-h-[44px] min-w-[44px] px-2 flex items-center justify-center border-l border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <form onSubmit={handleAddPrepItem} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={newPrepItemText}
+                onChange={(e) => setNewPrepItemText(e.target.value)}
+                placeholder="Add custom question or checklist item..."
+                aria-label="Add custom clinic prep checklist item"
+                maxLength={240}
+                className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)]"
+              />
+              <button
+                type="submit"
+                disabled={!newPrepItemText.trim()}
+                className="min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-45 active:scale-[0.99] transition-transform"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>Add</span>
+              </button>
+            </form>
+
+            <div className="flex justify-end pt-0.5">
+              <button
+                type="button"
+                onClick={handleResetDefaultPrepChecklist}
+                className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                <span>Reset Default</span>
+              </button>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Full Encrypted Vault Backup & Restore Card */}
@@ -474,99 +988,314 @@ export const ExportView: React.FC<ExportViewProps> = ({
 
         {backupStatusMsg && (
           <div
+            role="status"
             className="p-3 rounded-xl text-xs flex items-start gap-2"
-            style={{
-              backgroundColor: 'var(--accent-soft-bg)',
-              border: '1px solid var(--accent-border)',
-              color: 'var(--accent-text)',
-            }}
+            style={
+              backupStatusTone === 'cancelled'
+                ? {
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-hairline)',
+                    color: 'var(--text-secondary)',
+                  }
+                : {
+                    backgroundColor: 'var(--accent-soft-bg)',
+                    border: '1px solid var(--accent-border)',
+                    color: 'var(--accent-text)',
+                  }
+            }
           >
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            {backupStatusTone === 'cancelled' ? (
+              <Info className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
             <span>{backupStatusMsg}</span>
           </div>
         )}
 
         <div className="space-y-2.5 pt-1">
-          <button
-            type="button"
-            disabled={busyType !== null}
-            onClick={() => void handleExportVaultBackup()}
-            className="w-full min-h-[52px] px-4 py-3 rounded-2xl text-white text-sm font-semibold flex items-center justify-center gap-2.5 disabled:opacity-50 active:scale-[0.99] transition-transform"
-            style={{ backgroundColor: 'var(--accent-primary)' }}
-          >
-            <Download className="w-5 h-5 shrink-0" />
-            <span>
-              {busyType === 'backup'
-                ? 'Preparing Encrypted Backup...'
-                : 'Export Encrypted Backup'}
-            </span>
-          </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleExportVaultBackup('download')}
+              className="min-h-[48px] px-4 py-3 rounded-2xl text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50 active:scale-[0.99] transition-transform"
+              style={{ backgroundColor: 'var(--accent-primary)' }}
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>
+                {busyAction === 'backup-download'
+                  ? 'Downloading Backup...'
+                  : 'Download Locally'}
+              </span>
+            </button>
 
-          <div className="pt-1">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleExportVaultBackup('share')}
+              className="min-h-[48px] px-4 py-3 rounded-2xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50 active:scale-[0.99] transition-transform"
+            >
+              <Share2 className="w-4 h-4 shrink-0" />
+              <span>
+                {busyAction === 'backup-share' ? 'Sharing Backup...' : 'Share Backup'}
+              </span>
+            </button>
+          </div>
+
+          <div className="pt-1 space-y-2">
             <input
               ref={fileInputRef}
               id="restore-vault-file-input"
               type="file"
-              accept=".json"
+              accept=".json,.txt,application/json,text/plain"
               onChange={(e) => void handleBackupFileSelected(e)}
               className="sr-only"
             />
             <button
               type="button"
-              disabled={busyType !== null}
+              disabled={busyAction !== null}
               onClick={() => fileInputRef.current?.click()}
               className="w-full min-h-[50px] px-4 py-3 rounded-2xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-primary)] text-sm font-semibold flex items-center justify-center gap-2.5 disabled:opacity-50 active:scale-[0.99] transition-transform"
             >
               <Upload className="w-4 h-4 shrink-0" />
-              <span>Restore From Backup (.json)</span>
+              <span>Restore From Backup (.json / .txt)</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setShowPasteRestore((s) => !s)}
+              className="w-full min-h-[44px] px-3 text-xs font-medium text-[var(--text-secondary)] underline underline-offset-2"
+            >
+              {showPasteRestore
+                ? 'Hide pasted backup box'
+                : 'Or paste encrypted backup text'}
+            </button>
+
+            {showPasteRestore && (
+              <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5">
+                <textarea
+                  value={pastedBackupText}
+                  onChange={(e) => setPastedBackupText(e.target.value)}
+                  placeholder='Paste your Interval Log backup JSON text here...'
+                  aria-label="Paste encrypted backup JSON text"
+                  rows={4}
+                  className="w-full p-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] font-mono text-[11px] text-[var(--text-primary)]"
+                />
+                <button
+                  type="button"
+                  onClick={handleRestorePastedText}
+                  disabled={!pastedBackupText.trim()}
+                  className="w-full min-h-[44px] px-4 rounded-xl text-xs font-semibold text-white disabled:opacity-50"
+                  style={{ backgroundColor: 'var(--accent-primary)' }}
+                >
+                  Verify &amp; Restore Pasted Backup
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </section>
 
-      {/* Report Contents Manifest */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <section className="card-surface rounded-2xl p-4 space-y-2">
-          <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-            Encrypted PDF Contents (1–2 Pages)
-          </h3>
-          <ul className="text-xs text-[var(--text-secondary)] space-y-1.5 list-disc pl-4 leading-relaxed">
-            <li>Header: &ldquo;Interval Log — Clinical Cycle &amp; Symptom Report&rdquo;</li>
-            <li>
-              Identifier: {vault.aliasIdentifier.trim() || 'Not specified'} · Range:{' '}
-              {report.dateRangeStart && report.dateRangeEnd
-                ? `${report.dateRangeStart} to ${report.dateRangeEnd}`
-                : 'No logs yet'}
-            </li>
-            <li>
-              Cycle Stats &amp; Flagged Clinical Thresholds box (AUB, HMB, PMOS [formerly PCOS],
-              Adenomyosis, Perimenopause, Catamenial Migraine, PMDD, Post-Bleed Flare, Endo)
-            </li>
-            <li>
-              Embedded 90-day timeline chart (Bleed mL, Pain 0–10, DRSP 1–6, Luteal &amp; Post-Bleed
-              shading)
-            </li>
-            <li>
-              Breakthrough PRN Rescue frequency, Systemic Flare &amp; WPI Body Map locations,
-              SF-MPQ Pain Qualities, Medication Efficacy &amp; Journal Notes
-            </li>
-          </ul>
+      {/* Local Vault Data Management (Directly beneath Full Encrypted Vault Backup, collapsed by default) */}
+      <section className="card-surface rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setDataExpanded((prev) => !prev)}
+          aria-expanded={dataExpanded}
+          className="w-full min-h-[56px] px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+        >
+          <div className="min-w-0 flex-1">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              Local Vault Data Management
+            </h2>
+            <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              100% offline local storage · Erase all logged records
+            </p>
+          </div>
+          {dataExpanded ? (
+            <ChevronUp className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+          )}
+        </button>
+
+        {dataExpanded && (
+          <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3">
+            <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+              Permanently wipe all logged records, saved regimens, reminders, and alias settings
+              from your encrypted vault while keeping your current PIN and module preferences active.
+            </p>
+
+            <div className="pt-1 border-t border-[var(--border-hairline)]">
+              <button
+                type="button"
+                disabled={busyAction !== null || isClearingData}
+                onClick={() => {
+                  setDataErrorMsg(null);
+                  setShowClearConfirm(true);
+                }}
+                className="w-full min-h-[46px] mt-2 px-4 rounded-xl bg-red-600/10 border border-red-500/35 text-red-600 dark:text-red-400 text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50 hover:bg-red-600/15 transition-colors"
+              >
+                <Trash2 className="w-4 h-4 shrink-0" />
+                <span>Erase All Local Data</span>
+              </button>
+            </div>
+
+            {dataErrorMsg && (
+              <p className="text-xs font-medium text-red-600 dark:text-red-400" role="alert">
+                {dataErrorMsg}
+              </p>
+            )}
+
+            {dataMsg && (
+              <p className="text-xs text-[var(--accent-text)] font-medium" role="status">
+                {dataMsg}
+              </p>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Report Contents Manifest (Collapsible, collapsed by default) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+        <section className="card-surface rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setPdfContentsExpanded((prev) => !prev)}
+            aria-expanded={pdfContentsExpanded}
+            className="w-full min-h-[56px] px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+          >
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                Encrypted PDF Contents (Clinical Report)
+              </h3>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5 truncate">
+                {report.dateRangeStart && report.dateRangeEnd
+                  ? `${report.dateRangeStart} to ${report.dateRangeEnd} · Tap to view sections`
+                  : 'No logs yet · Tap for details'}
+              </p>
+            </div>
+            {pdfContentsExpanded ? (
+              <ChevronUp className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+            )}
+          </button>
+
+          {pdfContentsExpanded && (
+            <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)]">
+              <ul className="text-xs text-[var(--text-secondary)] space-y-1.5 list-disc pl-4 leading-relaxed">
+                <li>Header: &ldquo;Interval Log — Clinical Cycle &amp; Symptom Report&rdquo;</li>
+                <li>
+                  Identifier: {vault.aliasIdentifier.trim() || 'Not specified'} · Range:{' '}
+                  {report.dateRangeStart && report.dateRangeEnd
+                    ? `${report.dateRangeStart} to ${report.dateRangeEnd}`
+                    : 'No logs yet'}
+                </li>
+                {featureVisibility.bleeding.enabled && (
+                  <li>
+                    Cycle Stats &amp; Flagged Clinical Thresholds (AUB, HMB, PMOS [formerly PCOS],
+                    Adenomyosis, Perimenopause, Catamenial Migraine, PMDD, Post-Bleed Flare, Endo)
+                  </li>
+                )}
+                <li>
+                  Embedded 90-day timeline chart (
+                  {[
+                    featureVisibility.bleeding.enabled ? 'Bleed mL' : null,
+                    featureVisibility.pain.enabled ? 'Pain 0–10' : null,
+                    featureVisibility.mood.enabled ? 'DRSP 1–6' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(', ') || 'Logged metrics'}
+                  )
+                </li>
+                {(featureVisibility.tabs.meds ||
+                  featureVisibility.pain.enabled ||
+                  featureVisibility.journal.enabled ||
+                  featureVisibility.journal.weightTracking) && (
+                  <li>
+                    {[
+                      featureVisibility.tabs.meds
+                        ? 'Breakthrough PRN Rescue frequency & Medication Efficacy'
+                        : null,
+                      featureVisibility.pain.enabled
+                        ? 'Pelvic, Systemic Flare & WPI Body Map locations + SF-MPQ Qualities'
+                        : null,
+                      featureVisibility.journal.enabled ? 'Journal Notes' : null,
+                      featureVisibility.journal.weightTracking ? 'Body Weight Trends' : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </li>
+                )}
+              </ul>
+            </div>
+          )}
         </section>
 
-        <section className="card-surface rounded-2xl p-4 space-y-2">
-          <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-            Standardized CSV Schema (AES-256 ZIP)
-          </h3>
-          <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-            Packaged inside a password-protected AES-256 ZIP archive with columns:
-          </p>
-          <p className="text-[11px] font-mono text-[var(--text-muted)] bg-[var(--bg-app)] border border-[var(--accent-border)] rounded-xl p-2.5 break-all leading-relaxed">
-            Date, Cycle_Day, Phase, Bleed_mL, Large_Clots, Intermenstrual, Postcoital, Pain_0_10,
-            Pain_Zones, Functional_Impact_0_3, Bowel_Bladder_Pain, Dyspareunia, DRSP_Depression,
-            DRSP_Anxiety, DRSP_MoodSwings, DRSP_Irritability, Medications, Relief, Journal_Notes,
-            Systemic_Pain_0_10, Systemic_Flare_Types, PRN_Rescue_Med_Count, Post_Bleed_Window,
-            Post_Bleed_Symptoms, Hormonal_Cycle_Clues, Systemic_Body_Zones, Pain_Qualities
-          </p>
+        <section className="card-surface rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setCsvSchemaExpanded((prev) => !prev)}
+            aria-expanded={csvSchemaExpanded}
+            className="w-full min-h-[56px] px-4 py-3.5 flex items-center justify-between gap-3 text-left"
+          >
+            <div className="min-w-0 flex-1">
+              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                CSV Spreadsheet Fields
+              </h3>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5 truncate">
+                Encrypted CSV file · View fields · Tap to view columns
+              </p>
+            </div>
+            {csvSchemaExpanded ? (
+              <ChevronUp className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+            )}
+          </button>
+
+          {csvSchemaExpanded && (
+            <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-2">
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                Packaged inside a password-protected AES-256 ZIP archive with columns:
+              </p>
+              <p className="text-[11px] font-mono text-[var(--text-muted)] bg-[var(--bg-app)] border border-[var(--accent-border)] rounded-xl p-2.5 break-all leading-relaxed">
+                {[
+                  'Date',
+                  featureVisibility.bleeding.enabled
+                    ? 'Cycle_Day, Phase, Bleed_mL, Bleeding_Context, Large_Clots, Intermenstrual, Postcoital'
+                    : null,
+                  featureVisibility.pain.enabled
+                    ? 'Pain_0_10, Pain_Zones, Functional_Impact_0_3, Bowel_Bladder_Pain, Dyspareunia'
+                    : null,
+                  featureVisibility.mood.enabled
+                    ? 'DRSP_Depression, DRSP_Anxiety, DRSP_MoodSwings, DRSP_Irritability'
+                    : null,
+                  featureVisibility.tabs.meds
+                    ? 'Medications, Category, Route, Dose_Unit, Timestamp, Breakthrough_As_Needed, Relief, PRN_Rescue_Med_Count'
+                    : null,
+                  featureVisibility.journal.enabled ? 'Journal_Notes' : null,
+                  featureVisibility.pain.enabled && featureVisibility.pain.systemicFlares
+                    ? 'Systemic_Pain_0_10, Systemic_Flare_Types, Systemic_Body_Zones, Pain_Qualities'
+                    : null,
+                  featureVisibility.bleeding.enabled &&
+                  (featureVisibility.mood.enabled || featureVisibility.pain.postBleedSymptoms)
+                    ? 'Post_Bleed_Window, Post_Bleed_Symptoms'
+                    : null,
+                  featureVisibility.journal.enabled && featureVisibility.journal.hormonalClues
+                    ? 'Hormonal_Cycle_Clues'
+                    : null,
+                  featureVisibility.journal.weightTracking
+                    ? 'Weight_kg, Weight_lbs'
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(', ')}
+              </p>
+            </div>
+          )}
         </section>
       </div>
 
@@ -713,6 +1442,60 @@ export const ExportView: React.FC<ExportViewProps> = ({
                 style={{ backgroundColor: 'var(--accent-primary)' }}
               >
                 {isApplyingRestore ? 'Restoring...' : 'Continue'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal: Erase All Local Data */}
+      {showClearConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-vault-confirm-title"
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm rounded-3xl bg-[var(--bg-card)] border border-[var(--border-hairline)] p-6 shadow-xl">
+            <div className="flex items-center gap-3 text-red-600 dark:text-red-400 mb-3">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 id="clear-vault-confirm-title" className="text-base font-semibold">
+                Erase All Local Data?
+              </h3>
+            </div>
+            <p className="text-sm text-[var(--text-secondary)] leading-relaxed mb-5">
+              This will permanently remove all logged days, saved regimens, reminders, and alias
+              settings from your encrypted vault while keeping your current PIN active.
+            </p>
+            <div className="flex items-center justify-end gap-3">
+              <button
+                type="button"
+                disabled={isClearingData}
+                onClick={() => setShowClearConfirm(false)}
+                className="min-h-[44px] px-4 rounded-xl bg-[var(--bg-subtle)] text-sm font-medium text-[var(--text-primary)] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isClearingData}
+                onClick={async () => {
+                  setIsClearingData(true);
+                  setDataErrorMsg(null);
+                  try {
+                    await onClearAllData();
+                    setShowClearConfirm(false);
+                    setDataMsg('All logged data erased from encrypted storage.');
+                  } catch {
+                    setShowClearConfirm(false);
+                    setDataErrorMsg('Could not erase local encrypted storage.');
+                  } finally {
+                    setIsClearingData(false);
+                  }
+                }}
+                className="min-h-[44px] px-4 rounded-xl bg-red-600 text-white text-sm font-medium disabled:opacity-50"
+              >
+                {isClearingData ? 'Erasing...' : 'Erase All Local Data'}
               </button>
             </div>
           </div>
