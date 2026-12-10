@@ -40,22 +40,22 @@ jobs:
       - name: Generate Android project, icons & version metadata
         run: |
           rm -rf android
-          npx cap add android
+          npx --yes @capacitor/cli add android
           if [ -f "resources/icon.png" ]; then
-            npx capacitor-assets generate --android
+            npx --yes @capacitor/assets generate --android
           elif [ -f "interval-log-icon-1024.png" ]; then
             mkdir -p resources
             cp interval-log-icon-1024.png resources/icon.png
-            npx capacitor-assets generate --android
+            npx --yes @capacitor/assets generate --android
           fi
-          npx cap sync android
+          npx --yes @capacitor/cli sync android
 
-          RAW_TAG="${GITHUB_REF_NAME:-v1.3.4}"
+          RAW_TAG="${GITHUB_REF_NAME:-v1.4.0}"
           CLEAN_VER="${RAW_TAG#v}"
           IFS='.' read -r MAJOR MINOR PATCH _ <<< "$CLEAN_VER"
           MAJOR="${MAJOR:-1}"
-          MINOR="${MINOR:-3}"
-          PATCH="${PATCH:-4}"
+          MINOR="${MINOR:-4}"
+          PATCH="${PATCH:-0}"
           VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
 
           python3 - <<EOF
@@ -71,12 +71,12 @@ jobs:
           root_text = root_gradle.read_text(encoding="utf-8")
           hook = """
           subprojects { sub ->
-          sub.plugins.withId('com.android.library') {
-          if (sub.file('src/main/kotlin').exists()) {
-            sub.apply plugin: 'org.jetbrains.kotlin.android'
+            sub.plugins.withId('com.android.library') {
+              if (sub.file('src/main/kotlin').exists()) {
+                sub.apply plugin: 'org.jetbrains.kotlin.android'
+              }
             }
-            }
-            }
+          }
           """
           if "sub.apply plugin: 'org.jetbrains.kotlin.android'" not in root_text:
               root_gradle.write_text(root_text.rstrip() + "\n" + hook, encoding="utf-8")
@@ -113,7 +113,7 @@ jobs:
 
       - name: Verify APK & rename with version tag
         run: |
-          TAG_NAME=${GITHUB_REF_NAME:-v1.3.4}
+          TAG_NAME=${GITHUB_REF_NAME:-v1.4.0}
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
             echo "Signed release APK not found."
