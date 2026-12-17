@@ -33,12 +33,15 @@ import {
   SYSTEMIC_FLARE_LABELS,
   TREATMENT_CATEGORY_LABELS,
   TREATMENT_ROUTE_SHORT_LABELS,
+  addDaysISO,
   diffDaysISO,
   formatCycleDayRanges,
   formatDoseTime24h,
   formatLocalDateISO,
+  parseISODateLocal,
 } from '../services/clinicalAnalytics';
-import { renderTimelineChartDataUrl } from '../services/exportService';
+import { InteractiveTimelineChart } from './InteractiveTimelineChart';
+import { CycleComparisonChart } from './CycleComparisonChart';
 import { WeightTrendsCard } from './WeightTrendsCard';
 
 interface InsightsViewProps {
@@ -195,6 +198,8 @@ interface PhaseSegment {
   days: number;
   color: string;
   softBg: string;
+  calendarStart?: string | null;
+  calendarEnd?: string | null;
 }
 
 export const InsightsView: React.FC<InsightsViewProps> = ({
@@ -213,6 +218,11 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   );
   const [isCustomizeOpen, setIsCustomizeOpen] = useState<boolean>(false);
 
+  const [hoveredPhase, setHoveredPhase] = useState<Exclude<CyclePhase, 'Unclassified'> | null>(
+    null
+  );
+  const [pinnedPhase, setPinnedPhase] = useState<Exclude<CyclePhase, 'Unclassified'> | null>(null);
+
   useEffect(() => {
     try {
       window.localStorage.setItem(INSIGHTS_PREFS_KEY, JSON.stringify(customization));
@@ -220,14 +230,6 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
       // Ignore storage quota or private browsing errors
     }
   }, [customization]);
-
-  const chartDataUrl = useMemo(
-    () =>
-      report.annotatedDays.length > 0
-        ? renderTimelineChartDataUrl(report.annotatedDays, accentHex)
-        : null,
-    [report.annotatedDays, accentHex]
-  );
 
   const plainEnglishPatterns = useMemo<PlainPatternSummary[]>(() => {
     const list: PlainPatternSummary[] = [];
@@ -369,7 +371,8 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
       referenceCycleLen - menstrualLen - ovulatoryLen - lutealLen
     );
 
-    const segments: PhaseSegment[] = [
+    const anchorStart = latestCycle?.startDate ?? null;
+    const rawSegments: PhaseSegment[] = [
       {
         phase: 'Menstrual',
         label: 'Menstrual',
@@ -407,6 +410,12 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
         softBg: 'rgba(124, 58, 237, 0.14)',
       },
     ];
+
+    const segments: PhaseSegment[] = rawSegments.map((seg) => ({
+      ...seg,
+      calendarStart: anchorStart ? addDaysISO(anchorStart, seg.startDay - 1) : null,
+      calendarEnd: anchorStart ? addDaysISO(anchorStart, seg.endDay - 1) : null,
+    }));
 
     if (!latestCycle) {
       return {
@@ -793,23 +802,13 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                   transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
                   className="overflow-hidden"
                 >
-                  <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-2">
-                    <p className="text-[11px] text-[var(--text-muted)]">
-                      Purple shading: Luteal (pre-period) · Amber shading: 5-day post-bleed window
-                    </p>
-                    {chartDataUrl ? (
-                      <div className="overflow-x-auto rounded-xl border border-[var(--border-hairline)] bg-white">
-                        <img
-                          src={chartDataUrl}
-                          alt="90-day cycle, bleeding, pain, and DRSP mood timeline chart"
-                          className="w-full min-w-[600px] h-auto block"
-                        />
-                      </div>
-                    ) : (
-                      <p className="text-xs text-[var(--text-muted)]">
-                        Log entries to view your timeline graph.
-                      </p>
-                    )}
+                  <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)]">
+                    <InteractiveTimelineChart
+                      annotatedDays={report.annotatedDays}
+                      accentHex={accentHex}
+                      featureVisibility={featureVisibility}
+                      preferredWeightUnit={preferredWeightUnit}
+                    />
                   </div>
                 </motion.div>
               )}
@@ -1083,8 +1082,15 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                     Log menstrual period bleeding days to separate cycles automatically.
                   </p>
                 ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs tabular-nums">
+                  <>
+                    <CycleComparisonChart
+                      cycles={report.cycles}
+                      avgCycleLengthDays={report.avgCycleLengthDays}
+                      accentHex={accentHex}
+                      featureVisibility={featureVisibility}
+                    />
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs tabular-nums">
                       <thead>
                         <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
                           <th className="pb-2 pr-2 font-medium">Cycle</th>
@@ -1123,6 +1129,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                       </tbody>
                     </table>
                   </div>
+                  </>
                 )}
               </div>
                 </motion.div>
@@ -1727,11 +1734,16 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
             )}
           </div>
 
-          {/* Simplified 4-Phase Progress Bar */}
-          <div className="relative pt-1">
+          {/* Interactive 4-Phase Progress Bar */}
+          <div
+            className="relative pt-1"
+            onMouseLeave={() => {
+              if (pinnedPhase === null) setHoveredPhase(null);
+            }}
+          >
             <div
-              className="w-full h-3.5 rounded-full overflow-hidden flex gap-0.5 bg-[var(--bg-canvas)] p-0.5 border border-[var(--border-hairline)]"
-              role="img"
+              className="w-full h-4 rounded-full overflow-hidden flex gap-0.5 bg-[var(--bg-canvas)] p-0.5 border border-[var(--border-hairline)]"
+              role="group"
               aria-label={
                 cycleOverview.hasCycleAnchor
                   ? `Cycle phase progress: ${cycleOverview.currentPhase} phase, Day ${cycleOverview.currentCycleDay} of ${cycleOverview.referenceCycleLen}`
@@ -1741,17 +1753,37 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               {cycleOverview.segments.map((seg) => {
                 const isCurrent =
                   cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
+                const activeInspectedPhase = hoveredPhase ?? pinnedPhase;
+                const isInspected = activeInspectedPhase === seg.phase;
                 const widthPct = (seg.days / cycleOverview.referenceCycleLen) * 100;
                 return (
-                  <div
+                  <button
                     key={seg.phase}
-                    className="h-full rounded-full transition-opacity"
+                    type="button"
+                    onPointerEnter={() => setHoveredPhase(seg.phase)}
+                    onFocus={() => setHoveredPhase(seg.phase)}
+                    onBlur={() => setHoveredPhase(null)}
+                    onClick={() =>
+                      setPinnedPhase((prev) => (prev === seg.phase ? null : seg.phase))
+                    }
+                    aria-pressed={pinnedPhase === seg.phase}
+                    aria-label={`${seg.label} phase, Cycle Days ${seg.startDay} to ${seg.endDay}${
+                      seg.calendarStart && seg.calendarEnd
+                        ? `, ${seg.calendarStart} to ${seg.calendarEnd}`
+                        : ''
+                    }`}
+                    className="h-full rounded-full transition-opacity focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--text-primary)]"
                     style={{
                       width: `${widthPct}%`,
                       backgroundColor: seg.color,
-                      opacity: cycleOverview.hasCycleAnchor ? (isCurrent ? 1 : 0.28) : 0.22,
+                      opacity: isInspected
+                        ? 1
+                        : cycleOverview.hasCycleAnchor
+                          ? isCurrent
+                            ? 1
+                            : 0.34
+                          : 0.25,
                     }}
-                    title={`${seg.label}: Days ${seg.startDay}–${seg.endDay}`}
                   />
                 );
               })}
@@ -1768,19 +1800,108 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                 />
               </div>
             )}
+
+            {/* Floating Interactive Phase Tooltip */}
+            {(() => {
+              const inspectedPhase = hoveredPhase ?? pinnedPhase;
+              const seg = inspectedPhase
+                ? cycleOverview.segments.find((s) => s.phase === inspectedPhase)
+                : null;
+              if (!seg) return null;
+
+              const midDay = (seg.startDay + seg.endDay) / 2;
+              const pct = Math.min(88, Math.max(12, (midDay / cycleOverview.referenceCycleLen) * 100));
+              const alignRight = pct > 54;
+
+              const formatShortCal = (iso: string) =>
+                parseISODateLocal(iso).toLocaleDateString(undefined, {
+                  month: 'short',
+                  day: 'numeric',
+                });
+
+              const isCurrent =
+                cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
+              const isCompleted =
+                cycleOverview.hasCycleAnchor &&
+                cycleOverview.currentCycleDay !== null &&
+                cycleOverview.currentCycleDay > seg.endDay;
+
+              return (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="absolute top-7 z-20 w-[212px] rounded-xl border p-2.5 shadow-lg backdrop-blur-md"
+                  style={{
+                    left: alignRight
+                      ? `clamp(4px, calc(${pct.toFixed(2)}% - 212px), calc(100% - 216px))`
+                      : `clamp(4px, ${pct.toFixed(2)}%, calc(100% - 216px))`,
+                    backgroundColor: 'var(--bg-card)',
+                    borderColor: seg.color,
+                  }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-semibold" style={{ color: seg.color }}>
+                        {seg.label} Phase
+                      </p>
+                      <p className="text-[10px] text-[var(--text-muted)] tabular-nums">
+                        Days {seg.startDay}–{seg.endDay} ({seg.days}d)
+                      </p>
+                    </div>
+                    {pinnedPhase && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPinnedPhase(null);
+                          setHoveredPhase(null);
+                        }}
+                        aria-label="Close phase tooltip"
+                        className="min-h-[26px] min-w-[26px] rounded-md flex items-center justify-center text-[var(--text-muted)]"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  {seg.calendarStart && seg.calendarEnd && (
+                    <p className="text-[11px] font-medium text-[var(--text-primary)] mt-1 tabular-nums">
+                      {formatShortCal(seg.calendarStart)} – {formatShortCal(seg.calendarEnd)}
+                    </p>
+                  )}
+                  <p className="text-[10px] text-[var(--text-secondary)] mt-0.5">
+                    {!cycleOverview.hasCycleAnchor
+                      ? 'Estimated baseline window'
+                      : isCurrent
+                        ? `Active now · Day ${cycleOverview.currentCycleDay}`
+                        : isCompleted
+                          ? 'Completed this cycle'
+                          : 'Upcoming in cycle'}
+                  </p>
+                </div>
+              );
+            })()}
           </div>
 
-          {/* Phase Labels */}
+          {/* Interactive Phase Labels */}
           <div className="grid grid-cols-4 gap-1.5 pt-0.5">
             {cycleOverview.segments.map((seg) => {
               const isCurrent =
                 cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
+              const isSelected = (hoveredPhase ?? pinnedPhase) === seg.phase;
               return (
-                <div
+                <button
                   key={seg.phase}
-                  className="rounded-lg px-2 py-1.5 border text-center"
+                  type="button"
+                  onPointerEnter={() => setHoveredPhase(seg.phase)}
+                  onPointerLeave={() => {
+                    if (pinnedPhase === null) setHoveredPhase(null);
+                  }}
+                  onClick={() =>
+                    setPinnedPhase((prev) => (prev === seg.phase ? null : seg.phase))
+                  }
+                  aria-pressed={pinnedPhase === seg.phase}
+                  className="min-h-[44px] rounded-lg px-2 py-1.5 border text-center transition-colors"
                   style={
-                    isCurrent
+                    isCurrent || isSelected
                       ? {
                           backgroundColor: seg.softBg,
                           borderColor: seg.color,
@@ -1798,7 +1919,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                     />
                     <span
                       className="text-[11px] font-semibold truncate"
-                      style={{ color: isCurrent ? seg.color : 'var(--text-secondary)' }}
+                      style={{ color: isCurrent || isSelected ? seg.color : 'var(--text-secondary)' }}
                     >
                       {seg.label}
                     </span>
@@ -1806,7 +1927,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                   <p className="text-[10px] text-[var(--text-muted)] tabular-nums mt-0.5">
                     D{seg.startDay}–{seg.endDay}
                   </p>
-                </div>
+                </button>
               );
             })}
           </div>

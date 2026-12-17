@@ -400,7 +400,7 @@ export default function App() {
     setActiveTab('log');
     setIsLocked(false);
     setLockReason(null);
-    setShowWelcomeWalkthrough(initial.hasSeenWalkthrough === false);
+    setShowWelcomeWalkthrough(initial.hasSeenWalkthrough !== true);
   };
 
   const handleUnlockPin = async (pin: string): Promise<boolean> => {
@@ -447,7 +447,7 @@ export default function App() {
       setVaultData(cleanedData);
       setIsLocked(false);
       setLockReason(null);
-      setShowWelcomeWalkthrough(cleanedData.hasSeenWalkthrough === false);
+      setShowWelcomeWalkthrough(cleanedData.hasSeenWalkthrough !== true);
       return true;
     } catch {
       return false;
@@ -546,7 +546,7 @@ export default function App() {
       vaultDataRef.current = cleanedData;
       setVaultData(cleanedData);
       setHasVault(true);
-      setShowWelcomeWalkthrough(cleanedData.hasSeenWalkthrough === false);
+      setShowWelcomeWalkthrough(cleanedData.hasSeenWalkthrough !== true);
     },
     []
   );
@@ -777,7 +777,7 @@ export default function App() {
           lockReason={lockReason}
           themePref={themePref}
           onChangeTheme={handleChangeTheme}
-          isSupporterUnlocked={false}
+          isSupporterUnlocked={Boolean(vaultData?.isSupporterUnlocked)}
           onVerifySupporterPasskey={verifySupporterPasskeyOffline}
         />
       </MotionConfig>

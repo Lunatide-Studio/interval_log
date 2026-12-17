@@ -221,14 +221,23 @@ export function sanitizeThemePreference(
   };
 }
 
-// SHA-256 digests of normalized (trimmed, uppercase) offline Supporter Passkeys
-const BUILTIN_SUPPORTER_PASSKEY_HASHES = [
-  '65585b2f97600d6da510c0444d222ee431135a0b62c61eb9e61bf9e419e5f65b',
-  '74c861817927ed129a6f1ef504bf2007e37be9d7fd2be51b8d06c5b073712622',
-];
+/**
+ * Offline SHA-256 verification for Supporter Passkeys (plain-text codes are never stored in source).
+ *
+ * To generate a SHA-256 hex digest for a new Ko-fi supporter passkey:
+ *   In Node.js:
+ *   node -e "const c=require('crypto');console.log(c.createHash('sha256').update('your-passkey'.trim().toLowerCase()).digest('hex'))"
+ *
+ * Add resulting 64-char lowercase hex digests below or via VITE_SUPPORTER_PASSKEY_HASHES (comma-separated).
+ */
+export const ALLOWED_PASSKEY_HASHES = new Set<string>([
+  '0d8def675b03970f2cf71c3a1018403f7f04060bc852a12292bd20e466aae08b',
+  'bb78550b59c1258c6ceddad12dc2cc8821b7fe54b78a4bfd85b19fbf5324a0b7',
+  'decb80093ce25792bb77ef1857373628f5481e7935b081abd7055d2b8b3f01e6',
+]);
 
 function getAllowedSupporterPasskeyHashes(): Set<string> {
-  const hashes = new Set(BUILTIN_SUPPORTER_PASSKEY_HASHES);
+  const hashes = new Set<string>(ALLOWED_PASSKEY_HASHES);
   const envHashes =
     typeof import.meta !== 'undefined' &&
     import.meta.env &&
@@ -249,7 +258,7 @@ function getAllowedSupporterPasskeyHashes(): Set<string> {
 export async function verifySupporterPasskeyOffline(
   rawPasskey: string
 ): Promise<boolean> {
-  const normalized = rawPasskey.trim().toUpperCase();
+  const normalized = rawPasskey.trim().toLowerCase();
   if (!normalized) return false;
   if (typeof crypto === 'undefined' || !crypto.subtle?.digest) {
     return false;

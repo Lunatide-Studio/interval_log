@@ -211,7 +211,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
       const verifier = onVerifySupporterPasskey ?? verifySupporterPasskeyOffline;
       const valid = await verifier(trimmed);
       if (!valid) {
-        setPasskeyError('Invalid supporter passkey. Check spelling and try again.');
+        setPasskeyError('Invalid passkey. Please check the code from your Ko-fi receipt.');
         return;
       }
       setLocalSupporterUnlocked(true);
@@ -730,7 +730,7 @@ export const PinLockScreen: React.FC<PinLockScreenProps> = ({
                       className="min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold shrink-0 disabled:opacity-45"
                       style={{ backgroundColor: 'var(--accent-primary)' }}
                     >
-                      {isCheckingPasskey ? 'Checking...' : 'Unlock'}
+                      {isCheckingPasskey ? 'Checking...' : 'Verify & Unlock'}
                     </button>
                   </div>
                   {passkeyError && (

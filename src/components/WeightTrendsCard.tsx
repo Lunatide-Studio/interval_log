@@ -1,7 +1,9 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Droplets,
   Eraser,
@@ -9,10 +11,13 @@ import {
   EyeOff,
   Lock,
   Plus,
+  RotateCcw,
   Scale,
   Sparkles,
   TrendingUp,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   DailyLog,
@@ -28,7 +33,8 @@ import {
   addDaysISO,
 } from '../services/clinicalAnalytics';
 
-type TimeframeOption = '30D' | '90D' | 'All';
+type WeightSeriesKey = 'rollingAvg' | 'dailyPoints' | 'flareMarkers';
+const WEIGHT_ZOOM_STEPS = [7, 14, 30, 60, 90, 180] as const;
 
 interface WeightTrendsCardProps {
   weightSummary?: WeightSummary;
@@ -129,9 +135,17 @@ export const WeightTrendsCard: React.FC<WeightTrendsCardProps> = ({
   const todayISO = formatLocalDateISO(new Date());
   const effectiveDefaultDate = defaultDate && defaultDate <= todayISO ? defaultDate : todayISO;
 
-  const [timeframe, setTimeframe] = useState<TimeframeOption>('30D');
+  const [zoomDays, setZoomDays] = useState<number | null>(30);
+  const [panEndDaysAgo, setPanEndDaysAgo] = useState<number>(0);
+  const [visibleSeries, setVisibleSeries] = useState<Record<WeightSeriesKey, boolean>>({
+    rollingAvg: true,
+    dailyPoints: true,
+    flareMarkers: true,
+  });
   const [hideNumbers, setHideNumbers] = useState<boolean>(() => loadHideNumbersPref());
   const [selectedPointDate, setSelectedPointDate] = useState<string | null>(null);
+  const [hoveredPointDate, setHoveredPointDate] = useState<string | null>(null);
+  const weightSvgRef = useRef<SVGSVGElement | null>(null);
 
   // Quick-Entry Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -159,17 +173,100 @@ export const WeightTrendsCard: React.FC<WeightTrendsCardProps> = ({
   const points = weightSummary?.points ?? [];
   const totalEntries = weightSummary?.totalEntries ?? 0;
 
+  const totalSpanDays = useMemo(() => {
+    if (points.length === 0) return 0;
+    return Math.max(1, diffDaysISO(points[0].date, todayISO) + 1);
+  }, [points, todayISO]);
+
+  const maxPanDaysAgo = useMemo(() => {
+    if (zoomDays === null || totalSpanDays <= zoomDays) return 0;
+    return Math.max(0, totalSpanDays - zoomDays);
+  }, [zoomDays, totalSpanDays]);
+
+  const clampedPanDaysAgo = Math.min(maxPanDaysAgo, Math.max(0, panEndDaysAgo));
+
+  useEffect(() => {
+    if (panEndDaysAgo > maxPanDaysAgo) {
+      setPanEndDaysAgo(maxPanDaysAgo);
+    }
+  }, [maxPanDaysAgo, panEndDaysAgo]);
+
+  const windowEndISO = useMemo(
+    () => addDaysISO(todayISO, -clampedPanDaysAgo),
+    [todayISO, clampedPanDaysAgo]
+  );
+
+  const windowStartISO = useMemo(() => {
+    if (zoomDays === null) return points[0]?.date ?? todayISO;
+    return addDaysISO(windowEndISO, -(zoomDays - 1));
+  }, [zoomDays, windowEndISO, points, todayISO]);
+
   const filteredPoints = useMemo<WeightTrendPoint[]>(() => {
     if (points.length === 0) return [];
-    if (timeframe === 'All') return points;
-    const maxDays = timeframe === '30D' ? 29 : 89;
-    return points.filter((p) => {
-      const daysAgo = diffDaysISO(p.date, todayISO);
-      return daysAgo >= 0 && daysAgo <= maxDays;
-    });
-  }, [points, timeframe, todayISO]);
+    if (zoomDays === null) return points;
+    return points.filter((p) => p.date >= windowStartISO && p.date <= windowEndISO);
+  }, [points, zoomDays, windowStartISO, windowEndISO]);
 
-  // Reset selected point if no longer visible in active timeframe
+  const showRollingAvg = visibleSeries.rollingAvg;
+  const showDailyPoints = visibleSeries.dailyPoints;
+  const showFlareMarkers = visibleSeries.flareMarkers;
+  const hasAnyFlarePoint = useMemo(
+    () => points.some((p) => p.hasBloatOrFlare),
+    [points]
+  );
+
+  const toggleWeightSeries = (key: WeightSeriesKey) => {
+    setVisibleSeries((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const canZoomIn = zoomDays === null ? totalSpanDays > 7 : zoomDays > 7;
+  const canZoomOut = zoomDays !== null && zoomDays < totalSpanDays;
+  const canPanEarlier = zoomDays !== null && clampedPanDaysAgo < maxPanDaysAgo;
+  const canPanLater = zoomDays !== null && clampedPanDaysAgo > 0;
+  const isDefaultView = zoomDays === 30 && clampedPanDaysAgo === 0;
+
+  const handleZoomIn = () => {
+    if (!canZoomIn) return;
+    if (zoomDays === null) {
+      const smaller = WEIGHT_ZOOM_STEPS.filter((s) => s < totalSpanDays);
+      const next = smaller.length > 0 ? smaller[smaller.length - 1] : 14;
+      setZoomDays(next);
+      setPanEndDaysAgo(0);
+      return;
+    }
+    const smaller = WEIGHT_ZOOM_STEPS.filter((s) => s < zoomDays);
+    setZoomDays(smaller.length > 0 ? smaller[smaller.length - 1] : Math.max(7, Math.floor(zoomDays / 2)));
+  };
+
+  const handleZoomOut = () => {
+    if (!canZoomOut || zoomDays === null) return;
+    const larger = WEIGHT_ZOOM_STEPS.filter((s) => s > zoomDays && s < totalSpanDays);
+    if (larger.length > 0) {
+      setZoomDays(larger[0]);
+    } else {
+      setZoomDays(null);
+      setPanEndDaysAgo(0);
+    }
+  };
+
+  const panStepDays = zoomDays !== null ? Math.max(1, Math.round(zoomDays * 0.5)) : 7;
+
+  const handlePanEarlier = () => {
+    if (!canPanEarlier) return;
+    setPanEndDaysAgo((prev) => Math.min(maxPanDaysAgo, prev + panStepDays));
+  };
+
+  const handlePanLater = () => {
+    if (!canPanLater) return;
+    setPanEndDaysAgo((prev) => Math.max(0, prev - panStepDays));
+  };
+
+  const handleResetView = () => {
+    setZoomDays(30);
+    setPanEndDaysAgo(0);
+  };
+
+  // Reset hovered/selected point if no longer visible in active timeframe
   useEffect(() => {
     if (
       selectedPointDate &&
@@ -177,7 +274,13 @@ export const WeightTrendsCard: React.FC<WeightTrendsCardProps> = ({
     ) {
       setSelectedPointDate(null);
     }
-  }, [filteredPoints, selectedPointDate]);
+    if (
+      hoveredPointDate &&
+      !filteredPoints.some((p) => p.date === hoveredPointDate)
+    ) {
+      setHoveredPointDate(null);
+    }
+  }, [filteredPoints, selectedPointDate, hoveredPointDate]);
 
   const selectedPoint = useMemo(
     () =>
@@ -186,6 +289,8 @@ export const WeightTrendsCard: React.FC<WeightTrendsCardProps> = ({
         : null,
     [filteredPoints, selectedPointDate]
   );
+
+  const activeTooltipDate = hoveredPointDate ?? selectedPointDate;
 
   // Chart geometry (responsive 600x220 SVG)
   const chartData = useMemo(() => {
@@ -609,22 +714,32 @@ export const WeightTrendsCard: React.FC<WeightTrendsCardProps> = ({
               </div>
             ) : (
               <>
-                {/* Timeframe Selector & Chart Legend */}
+                {/* Zoom Presets + Pan & Zoom Controls */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div
                     role="group"
-                    aria-label="Weight chart timeframe"
+                    aria-label="Weight chart zoom presets"
                     className="inline-flex rounded-xl p-0.5 bg-[var(--bg-canvas)] border border-[var(--border-hairline)]"
                   >
-                    {(['30D', '90D', 'All'] as TimeframeOption[]).map((tf) => {
-                      const active = timeframe === tf;
+                    {(
+                      [
+                        { label: '14D', days: 14 },
+                        { label: '30D', days: 30 },
+                        { label: '90D', days: 90 },
+                        { label: 'All', days: null },
+                      ] as { label: string; days: number | null }[]
+                    ).map((tf) => {
+                      const active = zoomDays === tf.days;
                       return (
                         <button
-                          key={tf}
+                          key={tf.label}
                           type="button"
-                          onClick={() => setTimeframe(tf)}
+                          onClick={() => {
+                            setZoomDays(tf.days);
+                            if (tf.days === null) setPanEndDaysAgo(0);
+                          }}
                           aria-pressed={active}
-                          className="min-h-[32px] px-2.5 rounded-lg text-[11px] font-semibold transition-colors"
+                          className="min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 tabular-nums"
                           style={
                             active
                               ? {
@@ -638,207 +753,465 @@ export const WeightTrendsCard: React.FC<WeightTrendsCardProps> = ({
                                 }
                           }
                         >
-                          {tf}
+                          {tf.label}
                         </button>
                       );
                     })}
                   </div>
 
-                  <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
-                    <span className="inline-flex items-center gap-1.5">
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handlePanEarlier}
+                      disabled={!canPanEarlier}
+                      aria-label="Pan weight chart earlier"
+                      title="Pan earlier"
+                      className="min-h-[34px] min-w-[34px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center justify-center text-[var(--text-secondary)] disabled:opacity-35"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handlePanLater}
+                      disabled={!canPanLater}
+                      aria-label="Pan weight chart later"
+                      title="Pan later"
+                      className="min-h-[34px] min-w-[34px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center justify-center text-[var(--text-secondary)] disabled:opacity-35"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleZoomIn}
+                      disabled={!canZoomIn}
+                      aria-label="Zoom in weight chart"
+                      title="Zoom in"
+                      className="min-h-[34px] min-w-[34px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center justify-center text-[var(--text-secondary)] disabled:opacity-35"
+                    >
+                      <ZoomIn className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleZoomOut}
+                      disabled={!canZoomOut}
+                      aria-label="Zoom out weight chart"
+                      title="Zoom out"
+                      className="min-h-[34px] min-w-[34px] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center justify-center text-[var(--text-secondary)] disabled:opacity-35"
+                    >
+                      <ZoomOut className="w-3.5 h-3.5" />
+                    </button>
+                    {!isDefaultView && (
+                      <button
+                        type="button"
+                        onClick={handleResetView}
+                        aria-label="Reset weight chart zoom and pan"
+                        className="min-h-[34px] px-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center gap-1 text-[11px] font-semibold text-[var(--accent-text)] whitespace-nowrap shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Latest
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Visible Window & Interactive Legend Series Toggles */}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div
+                    role="group"
+                    aria-label="Toggle weight chart series"
+                    className="flex items-center flex-wrap gap-1.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleWeightSeries('rollingAvg')}
+                      aria-pressed={showRollingAvg}
+                      className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
+                        showRollingAvg ? '' : 'opacity-50'
+                      }`}
+                      style={{
+                        backgroundColor: showRollingAvg ? 'var(--accent-soft-bg)' : 'var(--bg-canvas)',
+                        borderColor: showRollingAvg ? 'var(--accent-border)' : 'var(--border-hairline)',
+                        color: showRollingAvg ? 'var(--text-primary)' : 'var(--text-muted)',
+                      }}
+                    >
                       <span
-                        className="w-3.5 h-0.5 rounded-full inline-block"
+                        className="w-3.5 h-0.5 rounded-full inline-block shrink-0"
                         style={{ backgroundColor: 'var(--accent-primary)' }}
                       />
-                      7-day avg
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
+                      <span className={showRollingAvg ? '' : 'line-through'}>7-day avg</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => toggleWeightSeries('dailyPoints')}
+                      aria-pressed={showDailyPoints}
+                      className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
+                        showDailyPoints ? '' : 'opacity-50'
+                      }`}
+                      style={{
+                        backgroundColor: showDailyPoints ? 'var(--bg-card)' : 'var(--bg-canvas)',
+                        borderColor: showDailyPoints ? 'var(--accent-border)' : 'var(--border-hairline)',
+                        color: showDailyPoints ? 'var(--text-primary)' : 'var(--text-muted)',
+                      }}
+                    >
                       <span
-                        className="w-2 h-2 rounded-full border-2 inline-block"
+                        className="w-2 h-2 rounded-full border-2 inline-block shrink-0"
                         style={{
                           backgroundColor: 'var(--bg-card)',
                           borderColor: 'var(--accent-primary)',
                         }}
                       />
-                      Daily log
-                    </span>
+                      <span className={showDailyPoints ? '' : 'line-through'}>Daily log</span>
+                    </button>
+
+                    {hasAnyFlarePoint && (
+                      <button
+                        type="button"
+                        onClick={() => toggleWeightSeries('flareMarkers')}
+                        aria-pressed={showFlareMarkers}
+                        className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
+                          showFlareMarkers ? '' : 'opacity-50'
+                        }`}
+                        style={{
+                          backgroundColor: showFlareMarkers ? 'var(--accent-soft-bg)' : 'var(--bg-canvas)',
+                          borderColor: showFlareMarkers ? 'var(--accent-border)' : 'var(--border-hairline)',
+                          color: showFlareMarkers ? 'var(--text-primary)' : 'var(--text-muted)',
+                        }}
+                      >
+                        <span
+                          className="w-2.5 h-2.5 rounded-full border inline-block shrink-0"
+                          style={{
+                            backgroundColor: 'var(--accent-soft-bg)',
+                            borderColor: 'var(--accent-border)',
+                          }}
+                        />
+                        <span className={showFlareMarkers ? '' : 'line-through'}>Flare days</span>
+                      </button>
+                    )}
                   </div>
+
+                  {zoomDays !== null && (
+                    <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                      {formatShortDateLabel(windowStartISO)} – {formatShortDateLabel(windowEndISO)}
+                    </span>
+                  )}
                 </div>
 
-                {/* Gentle Trend Line Chart */}
+                {/* Gentle Trend Line Chart with Interactive Floating Tooltip */}
                 {chartData ? (
                   <div className="rounded-xl p-2.5 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2">
-                    <svg
-                      viewBox={`0 0 ${chartData.width} ${chartData.height}`}
-                      className="w-full h-auto block select-none overflow-visible"
-                      role="img"
-                      aria-label="Weight trend and 7-day rolling average chart"
+                    <div
+                      className="relative"
+                      onMouseLeave={() => setHoveredPointDate(null)}
+                      onWheel={(e) => {
+                        if (e.ctrlKey || e.metaKey) {
+                          e.preventDefault();
+                          if (e.deltaY < 0) handleZoomIn();
+                          else if (e.deltaY > 0) handleZoomOut();
+                          return;
+                        }
+                        if (
+                          zoomDays !== null &&
+                          maxPanDaysAgo > 0 &&
+                          Math.abs(e.deltaX) > Math.abs(e.deltaY) &&
+                          Math.abs(e.deltaX) > 12
+                        ) {
+                          e.preventDefault();
+                          const shift = Math.max(1, Math.round(zoomDays * 0.15));
+                          if (e.deltaX < 0) {
+                            setPanEndDaysAgo((prev) => Math.min(maxPanDaysAgo, prev + shift));
+                          } else {
+                            setPanEndDaysAgo((prev) => Math.max(0, prev - shift));
+                          }
+                        }
+                      }}
                     >
-                      <defs>
-                        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                          <stop
-                            offset="0%"
-                            stopColor="var(--accent-primary)"
-                            stopOpacity="0.22"
-                          />
-                          <stop
-                            offset="100%"
-                            stopColor="var(--accent-primary)"
-                            stopOpacity="0.0"
-                          />
-                        </linearGradient>
-                      </defs>
-
-                      {/* Horizontal Gridlines & Y-axis Labels */}
-                      {chartData.yTicks.map((tick, idx) => (
-                        <g key={idx}>
-                          <line
-                            x1={chartData.padLeft}
-                            y1={tick.y}
-                            x2={chartData.width - chartData.padRight}
-                            y2={tick.y}
-                            stroke="var(--border-hairline)"
-                            strokeDasharray="3 4"
-                            strokeWidth="1"
-                          />
-                          <text
-                            x={chartData.padLeft - 8}
-                            y={tick.y + 3.5}
-                            textAnchor="end"
-                            fontSize="10.5"
-                            fill="var(--text-muted)"
-                            style={{
-                              fontVariantNumeric: 'tabular-nums',
-                            }}
-                          >
-                            {hideNumbers ? '•••' : tick.val.toFixed(1)}
-                          </text>
-                        </g>
-                      ))}
-
-                      {/* X-axis Boundary Labels */}
-                      <text
-                        x={chartData.padLeft}
-                        y={chartData.height - 10}
-                        textAnchor="start"
-                        fontSize="10.5"
-                        fill="var(--text-muted)"
+                      <svg
+                        ref={weightSvgRef}
+                        viewBox={`0 0 ${chartData.width} ${chartData.height}`}
+                        className="w-full h-auto block select-none overflow-visible cursor-crosshair"
+                        role="img"
+                        aria-label="Weight trend and 7-day rolling average chart"
+                        onPointerMove={(e) => {
+                          if (e.pointerType === 'touch') return;
+                          const svg = weightSvgRef.current;
+                          if (!svg || chartData.plotted.length === 0) return;
+                          const rect = svg.getBoundingClientRect();
+                          if (rect.width <= 0) return;
+                          const svgX = ((e.clientX - rect.left) / rect.width) * chartData.width;
+                          let nearest = chartData.plotted[0];
+                          let bestDist = Math.abs(nearest.x - svgX);
+                          for (let i = 1; i < chartData.plotted.length; i++) {
+                            const dist = Math.abs(chartData.plotted[i].x - svgX);
+                            if (dist < bestDist) {
+                              bestDist = dist;
+                              nearest = chartData.plotted[i];
+                            }
+                          }
+                          if (bestDist <= 42) {
+                            setHoveredPointDate(nearest.point.date);
+                          } else {
+                            setHoveredPointDate(null);
+                          }
+                        }}
                       >
-                        {formatShortDateLabel(chartData.firstDate)}
-                      </text>
-                      {chartData.firstDate !== chartData.lastDate && (
+                        <defs>
+                          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                            <stop
+                              offset="0%"
+                              stopColor="var(--accent-primary)"
+                              stopOpacity="0.22"
+                            />
+                            <stop
+                              offset="100%"
+                              stopColor="var(--accent-primary)"
+                              stopOpacity="0.0"
+                            />
+                          </linearGradient>
+                        </defs>
+
+                        {/* Horizontal Gridlines & Y-axis Labels */}
+                        {chartData.yTicks.map((tick, idx) => (
+                          <g key={idx}>
+                            <line
+                              x1={chartData.padLeft}
+                              y1={tick.y}
+                              x2={chartData.width - chartData.padRight}
+                              y2={tick.y}
+                              stroke="var(--border-hairline)"
+                              strokeDasharray="3 4"
+                              strokeWidth="1"
+                            />
+                            <text
+                              x={chartData.padLeft - 8}
+                              y={tick.y + 3.5}
+                              textAnchor="end"
+                              fontSize="10.5"
+                              fill="var(--text-muted)"
+                              style={{
+                                fontVariantNumeric: 'tabular-nums',
+                              }}
+                            >
+                              {hideNumbers ? '•••' : tick.val.toFixed(1)}
+                            </text>
+                          </g>
+                        ))}
+
+                        {/* X-axis Boundary Labels */}
                         <text
-                          x={chartData.width - chartData.padRight}
+                          x={chartData.padLeft}
                           y={chartData.height - 10}
-                          textAnchor="end"
+                          textAnchor="start"
                           fontSize="10.5"
                           fill="var(--text-muted)"
                         >
-                          {formatShortDateLabel(chartData.lastDate)}
+                          {formatShortDateLabel(chartData.firstDate)}
                         </text>
-                      )}
+                        {chartData.firstDate !== chartData.lastDate && (
+                          <text
+                            x={chartData.width - chartData.padRight}
+                            y={chartData.height - 10}
+                            textAnchor="end"
+                            fontSize="10.5"
+                            fill="var(--text-muted)"
+                          >
+                            {formatShortDateLabel(chartData.lastDate)}
+                          </text>
+                        )}
 
-                      {/* Area Wash under 7-day Rolling Average */}
-                      {chartData.areaPath && (
-                        <path d={chartData.areaPath} fill={`url(#${gradientId})`} />
-                      )}
+                        {/* Area Wash under 7-day Rolling Average */}
+                        {showRollingAvg && chartData.areaPath && (
+                          <path d={chartData.areaPath} fill={`url(#${gradientId})`} />
+                        )}
 
-                      {/* Subtle Dashed Connector for Raw Daily Points */}
-                      {chartData.rawLinePath && (
-                        <path
-                          d={chartData.rawLinePath}
-                          fill="none"
-                          stroke="var(--accent-border)"
-                          strokeWidth="1.5"
-                          strokeDasharray="3 3"
-                        />
-                      )}
+                        {/* Subtle Dashed Connector for Raw Daily Points */}
+                        {showDailyPoints && chartData.rawLinePath && (
+                          <path
+                            d={chartData.rawLinePath}
+                            fill="none"
+                            stroke="var(--accent-border)"
+                            strokeWidth="1.5"
+                            strokeDasharray="3 3"
+                          />
+                        )}
 
-                      {/* Smooth 7-day Rolling Average Curve */}
-                      {chartData.rollingPath && chartData.plotted.length >= 2 && (
-                        <path
-                          d={chartData.rollingPath}
-                          fill="none"
-                          stroke="var(--accent-primary)"
-                          strokeWidth="2.75"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      )}
+                        {/* Smooth 7-day Rolling Average Curve */}
+                        {showRollingAvg &&
+                          chartData.rollingPath &&
+                          chartData.plotted.length >= 2 && (
+                            <path
+                              d={chartData.rollingPath}
+                              fill="none"
+                              stroke="var(--accent-primary)"
+                              strokeWidth="2.75"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          )}
 
-                      {/* Tappable Daily Weight Points */}
-                      {chartData.plotted.map((item) => {
-                        const isSelected = selectedPointDate === item.point.date;
-                        return (
-                          <g
-                            key={item.point.date}
-                            className="cursor-pointer"
-                            role="button"
-                            tabIndex={0}
-                            aria-label={`Inspect entry for ${item.point.date}`}
-                            onClick={() =>
-                              setSelectedPointDate((prev) =>
-                                prev === item.point.date ? null : item.point.date
-                              )
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
+                        {/* Tappable & Hoverable Daily Weight Points */}
+                        {chartData.plotted.map((item) => {
+                          const isSelected = selectedPointDate === item.point.date;
+                          const isActive = activeTooltipDate === item.point.date;
+                          const activeY = showDailyPoints ? item.yPoint : item.yRoll;
+                          return (
+                            <g
+                              key={item.point.date}
+                              className="cursor-pointer"
+                              role="button"
+                              tabIndex={0}
+                              aria-label={`Inspect entry for ${item.point.date}`}
+                              onPointerEnter={() => setHoveredPointDate(item.point.date)}
+                              onFocus={() => setHoveredPointDate(item.point.date)}
+                              onBlur={() => setHoveredPointDate(null)}
+                              onClick={() =>
                                 setSelectedPointDate((prev) =>
                                   prev === item.point.date ? null : item.point.date
-                                );
+                                )
                               }
-                            }}
-                          >
-                            {isSelected && (
-                              <line
-                                x1={item.x}
-                                y1={chartData.padTop}
-                                x2={item.x}
-                                y2={chartData.padTop + chartData.plotH}
-                                stroke="var(--accent-border)"
-                                strokeWidth="1.5"
-                              />
-                            )}
-                            {item.point.hasBloatOrFlare && (
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setSelectedPointDate((prev) =>
+                                    prev === item.point.date ? null : item.point.date
+                                  );
+                                } else if (e.key === 'Escape') {
+                                  setSelectedPointDate(null);
+                                  setHoveredPointDate(null);
+                                }
+                              }}
+                            >
+                              {isActive && (
+                                <line
+                                  x1={item.x}
+                                  y1={chartData.padTop}
+                                  x2={item.x}
+                                  y2={chartData.padTop + chartData.plotH}
+                                  stroke="var(--accent-border)"
+                                  strokeDasharray="3 3"
+                                  strokeWidth="1.5"
+                                />
+                              )}
+                              {showFlareMarkers && item.point.hasBloatOrFlare && (
+                                <circle
+                                  cx={item.x}
+                                  cy={activeY}
+                                  r={isActive ? 9 : 7}
+                                  fill="var(--accent-soft-bg)"
+                                  stroke="var(--accent-border)"
+                                  strokeWidth="1"
+                                />
+                              )}
+                              {(showDailyPoints || isActive) && (
+                                <circle
+                                  cx={item.x}
+                                  cy={activeY}
+                                  r={isActive ? 5.5 : 4}
+                                  fill={
+                                    isSelected || isActive
+                                      ? 'var(--accent-primary)'
+                                      : 'var(--bg-card)'
+                                  }
+                                  stroke="var(--accent-primary)"
+                                  strokeWidth={isActive ? 2.5 : 2}
+                                />
+                              )}
+                              {/* Expanded touch target */}
                               <circle
                                 cx={item.x}
-                                cy={item.yPoint}
-                                r={isSelected ? 9 : 7}
-                                fill="var(--accent-soft-bg)"
-                                stroke="var(--accent-border)"
-                                strokeWidth="1"
+                                cy={activeY}
+                                r="15"
+                                fill="transparent"
                               />
+                            </g>
+                          );
+                        })}
+                      </svg>
+
+                      {/* Anchored Floating Weight Tooltip */}
+                      {(() => {
+                        const activeItem = activeTooltipDate
+                          ? chartData.plotted.find((p) => p.point.date === activeTooltipDate) ??
+                            null
+                          : null;
+                        if (!activeItem) return null;
+                        const pct = (activeItem.x / chartData.width) * 100;
+                        const alignRight = pct > 52;
+                        return (
+                          <div
+                            role="status"
+                            aria-live="polite"
+                            className="pointer-events-none absolute top-1 z-20 w-[200px] rounded-xl border p-2.5 shadow-lg backdrop-blur-md"
+                            style={{
+                              left: alignRight
+                                ? `clamp(4px, calc(${pct.toFixed(2)}% - 208px), calc(100% - 204px))`
+                                : `clamp(4px, calc(${pct.toFixed(2)}% + 8px), calc(100% - 204px))`,
+                              backgroundColor: 'var(--bg-card)',
+                              borderColor: 'var(--accent-border)',
+                            }}
+                          >
+                            <p className="text-[11px] font-semibold text-[var(--text-primary)] truncate">
+                              {formatFullDateLabel(activeItem.point.date)}
+                            </p>
+                            <p className="text-[10px] text-[var(--text-muted)] tabular-nums">
+                              {activeItem.point.date}
+                              {activeItem.point.cyclePhase !== 'Unclassified'
+                                ? ` · ${activeItem.point.cyclePhase}${
+                                    activeItem.point.cycleDay !== null
+                                      ? ` D${activeItem.point.cycleDay}`
+                                      : ''
+                                  }`
+                                : ''}
+                            </p>
+                            <div className="mt-1.5 pt-1.5 border-t border-[var(--border-hairline)] grid grid-cols-2 gap-2 text-[11px] tabular-nums">
+                              <div>
+                                <p className="text-[10px] text-[var(--text-muted)]">Logged</p>
+                                <p
+                                  className={`font-semibold text-[var(--text-primary)] ${
+                                    hideNumbers ? 'blur-[4px]' : ''
+                                  }`}
+                                >
+                                  {hideNumbers
+                                    ? '•••'
+                                    : formatWeightWithUnit(
+                                        activeItem.point.weightKg,
+                                        preferredWeightUnit
+                                      )}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-[10px] text-[var(--text-muted)]">7-Day Avg</p>
+                                <p
+                                  className={`font-semibold text-[var(--accent-text)] ${
+                                    hideNumbers ? 'blur-[4px]' : ''
+                                  }`}
+                                >
+                                  {hideNumbers
+                                    ? '•••'
+                                    : formatWeightWithUnit(
+                                        activeItem.point.rolling7dAvgKg,
+                                        preferredWeightUnit
+                                      )}
+                                </p>
+                              </div>
+                            </div>
+                            {activeItem.point.hasBloatOrFlare && (
+                              <p className="mt-1 text-[10px] text-[var(--accent-text)]">
+                                Fluid retention / flare logged
+                              </p>
                             )}
-                            <circle
-                              cx={item.x}
-                              cy={item.yPoint}
-                              r={isSelected ? 5.5 : 4}
-                              fill={
-                                isSelected ? 'var(--accent-primary)' : 'var(--bg-card)'
-                              }
-                              stroke="var(--accent-primary)"
-                              strokeWidth={isSelected ? 2.5 : 2}
-                            />
-                            {/* Expanded touch target */}
-                            <circle
-                              cx={item.x}
-                              cy={item.yPoint}
-                              r="15"
-                              fill="transparent"
-                            />
-                          </g>
+                          </div>
                         );
-                      })}
-                    </svg>
+                      })()}
+                    </div>
 
                     {filteredPoints.length === 1 ? (
                       <p className="text-[11px] text-[var(--text-muted)] text-center pb-1">
-                        Tap the dot to inspect · Log 1 more day to draw a trend line
+                        Hover or tap the dot to inspect · Log 1 more day to draw a trend line
                       </p>
                     ) : (
                       <p className="text-[11px] text-[var(--text-muted)] text-center pb-1">
-                        Tap any point on the chart to inspect date, cycle phase, and symptoms
+                        Zoom, pan, or toggle legend series · Hover or tap points to inspect
                       </p>
                     )}
 
@@ -958,12 +1331,25 @@ export const WeightTrendsCard: React.FC<WeightTrendsCardProps> = ({
                 ) : (
                   <div className="rounded-xl p-4 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-center space-y-2">
                     <p className="text-xs text-[var(--text-secondary)]">
-                      No weight entries logged in the last {timeframe === '30D' ? '30 days' : '90 days'}.
+                      No weight entries logged between {formatShortDateLabel(windowStartISO)} and{' '}
+                      {formatShortDateLabel(windowEndISO)}.
                     </p>
-                    <div className="flex items-center justify-center gap-2">
+                    <div className="flex items-center justify-center gap-2 flex-wrap">
+                      {canPanEarlier && (
+                        <button
+                          type="button"
+                          onClick={handlePanEarlier}
+                          className="min-h-[36px] px-3 rounded-xl text-xs font-semibold border border-[var(--border-hairline)] text-[var(--text-primary)] bg-[var(--bg-card)]"
+                        >
+                          Pan Earlier
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => setTimeframe('All')}
+                        onClick={() => {
+                          setZoomDays(null);
+                          setPanEndDaysAgo(0);
+                        }}
                         className="min-h-[36px] px-3 rounded-xl text-xs font-semibold border border-[var(--accent-border)] text-[var(--accent-text)] bg-[var(--accent-soft-bg)]"
                       >
                         View All ({totalEntries})

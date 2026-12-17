@@ -6,8 +6,10 @@ import {
   ChevronUp,
   Compass,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
+  Heart,
   KeyRound,
   Lock,
   Moon,
@@ -166,6 +168,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [supporterPasskey, setSupporterPasskey] = useState('');
   const [showPasskeyText, setShowPasskeyText] = useState(false);
   const [isVerifyingPasskey, setIsVerifyingPasskey] = useState(false);
+  const [passkeyHighlighted, setPasskeyHighlighted] = useState(false);
   const [supporterMsg, setSupporterMsg] = useState<{
     type: 'ok' | 'err' | 'hint';
     text: string;
@@ -196,11 +199,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const promptPasskeyUnlock = (featureLabel: string) => {
     setSupporterMsg({
       type: 'hint',
-      text: `${featureLabel} unlocks with a Supporter Passkey below. Core clinical tracking and exports stay 100% free.`,
+      text: `${featureLabel} unlocks with a Supporter Passkey below. Core tracking features and the 8 free palettes remain 100% free forever.`,
     });
+    setPasskeyHighlighted(true);
     window.setTimeout(() => {
+      passkeyInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       passkeyInputRef.current?.focus();
     }, 30);
+    window.setTimeout(() => setPasskeyHighlighted(false), 1800);
   };
 
   const handleSupporterSubmit = async (e: React.FormEvent) => {
@@ -208,7 +214,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSupporterMsg(null);
     const trimmed = supporterPasskey.trim();
     if (!trimmed) {
-      setSupporterMsg({ type: 'err', text: 'Please enter a supporter passkey.' });
+      setSupporterMsg({
+        type: 'err',
+        text: 'Invalid passkey. Please check the code from your Ko-fi receipt.',
+      });
       return;
     }
     if (!onUnlockSupporter) {
@@ -221,11 +230,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (!ok) {
         setSupporterMsg({
           type: 'err',
-          text: 'Invalid supporter passkey. Check spelling and try again.',
+          text: 'Invalid passkey. Please check the code from your Ko-fi receipt.',
         });
         return;
       }
       setSupporterPasskey('');
+      setPasskeyHighlighted(false);
       setSupporterMsg({
         type: 'ok',
         text: 'Supporter themes unlocked and saved in your encrypted vault (travels with .json backups).',
@@ -1160,9 +1170,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Offline Supporter Passkey
                   </h3>
                 </div>
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  {isSupporterUnlocked ? 'Unlocked in vault' : '100% offline verification'}
-                </span>
+                {isSupporterUnlocked ? (
+                  <span
+                    className="px-2 py-0.5 rounded-lg text-[11px] font-semibold inline-flex items-center gap-1"
+                    style={{
+                      backgroundColor: 'var(--accent-soft-bg)',
+                      color: 'var(--accent-text)',
+                      border: '1px solid var(--accent-border)',
+                    }}
+                  >
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    Supporter Unlocked
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-[var(--text-muted)]">
+                    100% offline verification
+                  </span>
+                )}
               </div>
 
               {isSupporterUnlocked ? (
@@ -1177,7 +1201,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                   <div className="space-y-0.5">
                     <p className="font-semibold">
-                      Supporter Themes Unlocked
+                      Supporter Unlocked
                     </p>
                     <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
                       All 24 palettes and Subtle / Vibrant tint intensities are enabled and stored
@@ -1191,9 +1215,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Enter your offline Supporter Passkey to unlock 16 additional palettes plus
                     Subtle and Vibrant tint intensities. Core cycle/symptom tracking, AES-GCM
                     encryption, Doctor PDF/CSV exports, .json backups, and 8 palettes + Balanced
-                    intensity remain 100% free.
+                    intensity remain 100% free forever.
                   </p>
-                  <div className="flex items-center gap-2">
+                  <div
+                    className={`flex items-center gap-2 rounded-2xl transition-all ${
+                      passkeyHighlighted ? 'p-1.5 ring-2' : ''
+                    }`}
+                    style={
+                      passkeyHighlighted
+                        ? ({
+                            backgroundColor: 'var(--accent-soft-bg)',
+                            ['--tw-ring-color' as string]: 'var(--accent-primary)',
+                          } as React.CSSProperties)
+                        : undefined
+                    }
+                  >
                     <div className="relative flex-1 min-w-0 flex items-center">
                       <input
                         ref={passkeyInputRef}
@@ -1223,11 +1259,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="submit"
                       disabled={isVerifyingPasskey || !supporterPasskey.trim()}
-                      className="min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-45 active:scale-[0.99] transition-transform"
+                      className="min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-45 active:scale-[0.99] transition-transform whitespace-nowrap"
                       style={{ backgroundColor: 'var(--accent-primary)' }}
                     >
                       <KeyRound className="w-3.5 h-3.5 shrink-0" />
-                      <span>{isVerifyingPasskey ? 'Checking...' : 'Unlock'}</span>
+                      <span>{isVerifyingPasskey ? 'Checking...' : 'Verify & Unlock'}</span>
                     </button>
                   </div>
                 </form>
@@ -1401,7 +1437,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               About &amp; App Info
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-              Interval Log · v1.4.0 · 100% Offline Encrypted Vault
+              Interval Log · v1.4.1 · 100% Offline Encrypted Vault
             </p>
           </div>
 
@@ -1500,6 +1536,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
             </div>
+
+            <a
+              href="https://ko-fi.com/lunatidestudio"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center justify-between gap-2.5 text-left hover:opacity-90 transition-opacity"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Heart className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                    Support Interval Log on Ko-fi (Optional)
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)] truncate">
+                    Core tracking stays 100% free · External link only
+                  </p>
+                </div>
+              </div>
+              <ExternalLink className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+            </a>
           </div>
         )}
       </section>

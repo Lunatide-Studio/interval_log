@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Clock,
   Layers,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
@@ -314,10 +315,25 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [showDropdown, setShowDropdown] = useState(false);
   const [catalogCategoryFilter, setCatalogCategoryFilter] = useState<'All' | MedicationCategory>('All');
   const [regimenNotice, setRegimenNotice] = useState<string | null>(null);
+  const [editingRegimenId, setEditingRegimenId] = useState<string | null>(null);
+  const [regimenEditName, setRegimenEditName] = useState('');
+  const [regimenEditAmount, setRegimenEditAmount] = useState('');
+  const [regimenEditUnit, setRegimenEditUnit] = useState<DosageUnit>('mg');
+  const [regimenEditCategory, setRegimenEditCategory] =
+    useState<TreatmentCategory>('prescription');
+  const [regimenEditRoute, setRegimenEditRoute] =
+    useState<TreatmentRoute>('oral_pill');
+  const [regimenEditCadence, setRegimenEditCadence] =
+    useState<TreatmentCadence>('daily');
+  const [regimenEditIntervalHours, setRegimenEditIntervalHours] = useState('6');
+  const [regimenEditIntervalDays, setRegimenEditIntervalDays] = useState('14');
+  const [regimenEditCycleDays, setRegimenEditCycleDays] = useState('');
+  const [regimenEditError, setRegimenEditError] = useState<string | null>(null);
   const [quickDropdownKey, setQuickDropdownKey] = useState<string>('');
   const [quickLogConfirmation, setQuickLogConfirmation] = useState<string | null>(null);
 
   // Uniform accordion expansion state matching PainPelvicTab
+  const [loggedDosesExpanded, setLoggedDosesExpanded] = useState<boolean>(true);
   const [regimenExpanded, setRegimenExpanded] = useState<boolean>(false);
   const [logMedExpanded, setLogMedExpanded] = useState<boolean>(false);
   const [remindersExpanded, setRemindersExpanded] = useState<boolean>(reminders.length > 0);
@@ -1067,6 +1083,126 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     }
   };
 
+  const cancelEditingRegimenItem = () => {
+    setEditingRegimenId(null);
+    setRegimenEditError(null);
+  };
+
+  const startEditingRegimenItem = (item: SavedRegimenItem) => {
+    if (editingRegimenId === item.id) {
+      cancelEditingRegimenItem();
+      return;
+    }
+    const parsed = parseDosageAmountAndUnit(item.dosageMg);
+    const initialAmount = (item.dosageAmount ?? parsed.dosageAmount).trim();
+    const initialUnit = item.dosageUnit ?? parsed.dosageUnit;
+    const initialCategory = resolveTreatmentCategory({
+      category: item.category,
+      regimenType: item.regimenType,
+      route: item.route,
+    });
+    const initialRoute = resolveTreatmentRoute({
+      route: item.route,
+      category: initialCategory,
+      dosageUnit: initialUnit,
+      name: item.name,
+    });
+    const initialCadence: TreatmentCadence =
+      item.cadence ?? (item.regimenType === 'prn' ? 'as_needed' : 'daily');
+
+    setEditingRegimenId(item.id);
+    setRegimenEditName(item.name);
+    setRegimenEditAmount(initialAmount);
+    setRegimenEditUnit(initialUnit);
+    setRegimenEditCategory(initialCategory);
+    setRegimenEditRoute(initialRoute);
+    setRegimenEditCadence(initialCadence);
+    setRegimenEditIntervalHours(
+      item.intervalHours && item.intervalHours > 0 ? String(item.intervalHours) : '6'
+    );
+    setRegimenEditIntervalDays(
+      item.intervalDays && item.intervalDays > 0 ? String(item.intervalDays) : '14'
+    );
+    setRegimenEditCycleDays(item.cycleDays ?? '');
+    setRegimenEditError(null);
+    setRegimenExpanded(true);
+  };
+
+  const handleEditRegimenCategoryChange = (nextCategory: TreatmentCategory) => {
+    setRegimenEditCategory(nextCategory);
+    setRegimenEditError(null);
+    if (nextCategory === 'as_needed') {
+      setRegimenEditCadence('as_needed');
+    } else if (regimenEditCadence === 'as_needed') {
+      setRegimenEditCadence(nextCategory === 'infusion' ? 'interval' : 'daily');
+    }
+  };
+
+  const handleSaveRegimenItem = (itemId: string) => {
+    setRegimenEditError(null);
+    const trimmedName = regimenEditName.trim();
+    if (!trimmedName) {
+      setRegimenEditError('Enter a medication or treatment name.');
+      return;
+    }
+
+    let nextIntervalHours: number | undefined;
+    if (regimenEditCadence === 'hourly') {
+      const parsedHours = Number.parseInt(regimenEditIntervalHours.trim(), 10);
+      if (!Number.isFinite(parsedHours) || parsedHours < 1) {
+        setRegimenEditError('Enter a valid hourly interval (1 or more hours).');
+        return;
+      }
+      nextIntervalHours = parsedHours;
+    }
+
+    let nextIntervalDays: number | undefined;
+    if (regimenEditCadence === 'interval') {
+      const parsedDays = Number.parseInt(regimenEditIntervalDays.trim(), 10);
+      if (!Number.isFinite(parsedDays) || parsedDays < 1) {
+        setRegimenEditError('Enter a valid day interval (1 or more days).');
+        return;
+      }
+      nextIntervalDays = parsedDays;
+    }
+
+    const trimmedCycleDays = regimenEditCycleDays.trim();
+    const trimmedAmount = regimenEditAmount.trim();
+    const composedDosage = composeDosageString(trimmedAmount, regimenEditUnit);
+    const nextRegimenType: MedicationRegimenType =
+      regimenEditCategory === 'as_needed' || regimenEditCadence === 'as_needed'
+        ? 'prn'
+        : 'daily';
+
+    onChangeSavedRegimen(
+      savedRegimen.map((item) =>
+        item.id === itemId
+          ? {
+              ...item,
+              name: trimmedName,
+              dosageAmount: trimmedAmount,
+              dosageUnit: regimenEditUnit,
+              dosageMg: composedDosage,
+              category: regimenEditCategory,
+              route: regimenEditRoute,
+              cadence: regimenEditCadence,
+              regimenType: nextRegimenType,
+              intervalHours: regimenEditCadence === 'hourly' ? nextIntervalHours : undefined,
+              intervalDays: regimenEditCadence === 'interval' ? nextIntervalDays : undefined,
+              cycleDays:
+                regimenEditCadence === 'cyclic' ? trimmedCycleDays || undefined : undefined,
+            }
+          : item
+      )
+    );
+
+    setEditingRegimenId(null);
+    setRegimenEditError(null);
+    setRegimenNotice(
+      `Updated ${trimmedName}${composedDosage ? ` (${composedDosage})` : ''} in Saved Active Regimen. Existing logged doses remain unchanged.`
+    );
+  };
+
   const handleLogAllDailyRegimen = () => {
     const dailyItems = savedRegimen.filter((r) =>
       r.cadence ? r.cadence === 'daily' : r.regimenType === 'daily'
@@ -1637,11 +1773,37 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
         {/* Logged Doses for Selected Date (with inline dose adjust, quick-offset pills, custom time & Breakthrough/As-Needed toggle) */}
         {normalizedSelectedDateMeds.length > 0 && (
-          <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
-            <p className="text-xs font-semibold text-[var(--text-secondary)]">
-              Logged Doses on {selectedDate}
-            </p>
-            {normalizedSelectedDateMeds.map((m) => {
+          <div className="pt-2.5 border-t border-[var(--border-hairline)] space-y-2.5">
+            <button
+              type="button"
+              onClick={() => setLoggedDosesExpanded((prev) => !prev)}
+              aria-expanded={loggedDosesExpanded}
+              className="w-full min-h-[44px] px-1 py-1.5 flex items-center justify-between gap-2 text-left rounded-xl hover:bg-[var(--bg-subtle)] transition-colors"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs font-semibold text-[var(--text-secondary)] truncate">
+                  Logged Doses on {selectedDate}
+                </span>
+                <span
+                  className="px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums shrink-0"
+                  style={{
+                    backgroundColor: 'var(--accent-soft-bg)',
+                    color: 'var(--accent-text)',
+                    border: '1px solid var(--accent-border)',
+                  }}
+                >
+                  {normalizedSelectedDateMeds.length}
+                </span>
+              </div>
+              {loggedDosesExpanded ? (
+                <ChevronUp className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+              )}
+            </button>
+
+            {loggedDosesExpanded &&
+              normalizedSelectedDateMeds.map((m) => {
               const isBreakthrough = m.isBreakthrough === true || m.regimenType === 'prn';
               const currentRegimen: MedicationRegimenType = isBreakthrough ? 'prn' : 'daily';
               const category = resolveTreatmentCategory(m);
@@ -1969,7 +2131,17 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             </button>
 
             {regimenNotice && (
-              <p className="text-xs font-medium text-[var(--accent-text)]">{regimenNotice}</p>
+              <p
+                role="status"
+                aria-live="polite"
+                className="text-xs font-medium text-[var(--accent-text)] rounded-xl px-3 py-2 border"
+                style={{
+                  backgroundColor: 'var(--accent-soft-bg)',
+                  borderColor: 'var(--accent-border)',
+                }}
+              >
+                {regimenNotice}
+              </p>
             )}
 
             {savedRegimen.length === 0 ? (
@@ -2007,65 +2179,377 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     item.cycleDays,
                     item.intervalHours
                   );
+                  const isEditingRegimen = editingRegimenId === item.id;
                   return (
                     <div
                       key={item.id}
-                      className="min-h-[48px] pl-3 pr-1.5 py-1.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--accent-border)] flex items-center justify-between gap-2"
+                      className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--accent-border)] overflow-hidden"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                            {item.name}
+                      <div className="min-h-[48px] pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                              {item.name}
+                            </p>
+                            <span
+                              className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                              style={{
+                                backgroundColor: 'var(--accent-soft-bg)',
+                                color: 'var(--accent-text)',
+                              }}
+                            >
+                              {badge}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+                            {item.dosageMg || 'Standard'} · {cadenceLabel}
                           </p>
-                          <span
-                            className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
-                            style={{
-                              backgroundColor: 'var(--accent-soft-bg)',
-                              color: 'var(--accent-text)',
-                            }}
-                          >
-                            {badge}
-                          </span>
                         </div>
-                        <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
-                          {item.dosageMg || 'Standard'} · {cadenceLabel}
-                        </p>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleQuickLogCandidate({
+                                key: item.id,
+                                name: item.name,
+                                dosageMg: item.dosageMg,
+                                dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
+                                dosageUnit: unit,
+                                regimenType: item.regimenType,
+                                category,
+                                route,
+                                cadence,
+                                intervalHours: item.intervalHours,
+                                intervalDays: item.intervalDays,
+                                cycleDays: item.cycleDays,
+                                isFromRegimen: true,
+                                hasHistoricalLogs: false,
+                              })
+                            }
+                            className="min-h-[44px] px-3 rounded-lg text-xs font-semibold text-white shrink-0"
+                            style={{ backgroundColor: 'var(--accent-primary)' }}
+                          >
+                            Log
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startEditingRegimenItem(item)}
+                            aria-label={`Edit ${item.name} in saved regimen`}
+                            aria-expanded={isEditingRegimen}
+                            title={isEditingRegimen ? 'Close editor' : `Edit ${item.name}`}
+                            className="min-h-[44px] min-w-[44px] px-2.5 rounded-lg border flex items-center justify-center gap-1 text-xs font-semibold shrink-0 transition-colors"
+                            style={
+                              isEditingRegimen
+                                ? {
+                                    backgroundColor: 'var(--accent-soft-bg)',
+                                    borderColor: 'var(--accent-primary)',
+                                    color: 'var(--accent-text)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--bg-card)',
+                                    borderColor: 'var(--border-hairline)',
+                                    color: 'var(--text-secondary)',
+                                  }
+                            }
+                          >
+                            <Pencil className="w-3.5 h-3.5 shrink-0" />
+                            <span className="hidden sm:inline">Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditingRegimen) cancelEditingRegimenItem();
+                              onChangeSavedRegimen(savedRegimen.filter((r) => r.id !== item.id));
+                            }}
+                            aria-label={`Unpin ${item.name} from regimen`}
+                            className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleQuickLogCandidate({
-                            key: item.id,
-                            name: item.name,
-                            dosageMg: item.dosageMg,
-                            dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
-                            dosageUnit: unit,
-                            regimenType: item.regimenType,
-                            category,
-                            route,
-                            cadence,
-                            intervalHours: item.intervalHours,
-                            intervalDays: item.intervalDays,
-                            cycleDays: item.cycleDays,
-                            isFromRegimen: true,
-                            hasHistoricalLogs: false,
-                          })
-                        }
-                        className="min-h-[36px] px-2.5 rounded-lg text-[11px] font-semibold text-white shrink-0"
-                        style={{ backgroundColor: 'var(--accent-primary)' }}
-                      >
-                        Log
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onChangeSavedRegimen(savedRegimen.filter((r) => r.id !== item.id))
-                        }
-                        aria-label={`Unpin ${item.name} from regimen`}
-                        className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+
+                      {isEditingRegimen && (
+                        <div className="px-3 pb-3 pt-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] space-y-3">
+                          <div>
+                            <label
+                              htmlFor={`edit-regimen-name-${item.id}`}
+                              className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1"
+                            >
+                              Medication or Treatment Name
+                            </label>
+                            <input
+                              id={`edit-regimen-name-${item.id}`}
+                              type="text"
+                              value={regimenEditName}
+                              onChange={(e) => {
+                                setRegimenEditName(e.target.value);
+                                if (regimenEditError) setRegimenEditError(null);
+                              }}
+                              placeholder="Treatment name"
+                              className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
+                            />
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor={`edit-regimen-amount-${item.id}`}
+                              className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1"
+                            >
+                              Dosage Amount &amp; Unit
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <input
+                                id={`edit-regimen-amount-${item.id}`}
+                                type="text"
+                                value={regimenEditAmount}
+                                onChange={(e) => setRegimenEditAmount(e.target.value)}
+                                placeholder="e.g., 400, 50, 1"
+                                className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums text-[var(--text-primary)]"
+                              />
+                              <select
+                                aria-label={`Edit dosage unit for ${item.name}`}
+                                value={regimenEditUnit}
+                                onChange={(e) => setRegimenEditUnit(e.target.value as DosageUnit)}
+                                className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] shrink-0"
+                              >
+                                {DOSAGE_UNITS.map((u) => (
+                                  <option key={u} value={u}>
+                                    {u}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+
+                          <div>
+                            <p className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1.5">
+                              Category
+                            </p>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {(
+                                [
+                                  'prescription',
+                                  'supplement',
+                                  'infusion',
+                                  'as_needed',
+                                ] as TreatmentCategory[]
+                              ).map((cat) => {
+                                const active = regimenEditCategory === cat;
+                                return (
+                                  <button
+                                    key={cat}
+                                    type="button"
+                                    onClick={() => handleEditRegimenCategoryChange(cat)}
+                                    aria-pressed={active}
+                                    className="min-h-[44px] px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border transition-colors leading-snug"
+                                    style={
+                                      active
+                                        ? {
+                                            backgroundColor: 'var(--accent-primary)',
+                                            borderColor: 'var(--accent-primary)',
+                                            color: '#FFFFFF',
+                                          }
+                                        : {
+                                            backgroundColor: 'var(--bg-canvas)',
+                                            borderColor: 'var(--border-hairline)',
+                                            color: 'var(--text-secondary)',
+                                          }
+                                    }
+                                  >
+                                    {TREATMENT_CATEGORY_LABELS[cat]}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div>
+                            <p className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1.5">
+                              Route / Form
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {(
+                                [
+                                  'oral_pill',
+                                  'oral_liquid',
+                                  'inhaler',
+                                  'injection',
+                                  'infusion',
+                                  'patch',
+                                  'topical',
+                                  'suppository',
+                                  'other',
+                                ] as TreatmentRoute[]
+                              ).map((routeOpt) => {
+                                const active = regimenEditRoute === routeOpt;
+                                return (
+                                  <button
+                                    key={routeOpt}
+                                    type="button"
+                                    onClick={() => setRegimenEditRoute(routeOpt)}
+                                    aria-pressed={active}
+                                    className="min-h-[38px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors"
+                                    style={
+                                      active
+                                        ? {
+                                            backgroundColor: 'var(--accent-soft-bg)',
+                                            borderColor: 'var(--accent-primary)',
+                                            color: 'var(--accent-text)',
+                                          }
+                                        : {
+                                            backgroundColor: 'var(--bg-canvas)',
+                                            borderColor: 'var(--border-hairline)',
+                                            color: 'var(--text-secondary)',
+                                          }
+                                    }
+                                  >
+                                    {TREATMENT_ROUTE_LABELS[routeOpt]}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div>
+                            <p className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1.5">
+                              Schedule Cadence
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {(
+                                [
+                                  'hourly',
+                                  'daily',
+                                  'interval',
+                                  'weekly',
+                                  'cyclic',
+                                  'as_needed',
+                                ] as TreatmentCadence[]
+                              ).map((cadOpt) => {
+                                const active = regimenEditCadence === cadOpt;
+                                return (
+                                  <button
+                                    key={cadOpt}
+                                    type="button"
+                                    onClick={() => {
+                                      setRegimenEditCadence(cadOpt);
+                                      if (regimenEditError) setRegimenEditError(null);
+                                    }}
+                                    aria-pressed={active}
+                                    className="min-h-[38px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors"
+                                    style={
+                                      active
+                                        ? {
+                                            backgroundColor: 'var(--accent-soft-bg)',
+                                            borderColor: 'var(--accent-primary)',
+                                            color: 'var(--accent-text)',
+                                          }
+                                        : {
+                                            backgroundColor: 'var(--bg-canvas)',
+                                            borderColor: 'var(--border-hairline)',
+                                            color: 'var(--text-secondary)',
+                                          }
+                                    }
+                                  >
+                                    {TREATMENT_CADENCE_LABELS[cadOpt]}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          {regimenEditCadence === 'hourly' && (
+                            <div>
+                              <label
+                                htmlFor={`edit-regimen-hours-${item.id}`}
+                                className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                              >
+                                Repeat Every X Hours
+                              </label>
+                              <input
+                                id={`edit-regimen-hours-${item.id}`}
+                                type="number"
+                                min={1}
+                                max={72}
+                                value={regimenEditIntervalHours}
+                                onChange={(e) => {
+                                  setRegimenEditIntervalHours(e.target.value);
+                                  if (regimenEditError) setRegimenEditError(null);
+                                }}
+                                placeholder="e.g., 4, 6, 8, or 12"
+                                className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                              />
+                            </div>
+                          )}
+
+                          {regimenEditCadence === 'interval' && (
+                            <div>
+                              <label
+                                htmlFor={`edit-regimen-days-${item.id}`}
+                                className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                              >
+                                Repeat Every X Days
+                              </label>
+                              <input
+                                id={`edit-regimen-days-${item.id}`}
+                                type="number"
+                                min={1}
+                                max={365}
+                                value={regimenEditIntervalDays}
+                                onChange={(e) => {
+                                  setRegimenEditIntervalDays(e.target.value);
+                                  if (regimenEditError) setRegimenEditError(null);
+                                }}
+                                placeholder="e.g., 14 or 28"
+                                className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                              />
+                            </div>
+                          )}
+
+                          {regimenEditCadence === 'cyclic' && (
+                            <div>
+                              <label
+                                htmlFor={`edit-regimen-cycle-${item.id}`}
+                                className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                              >
+                                Cycle Days Window (e.g., 14-28)
+                              </label>
+                              <input
+                                id={`edit-regimen-cycle-${item.id}`}
+                                type="text"
+                                value={regimenEditCycleDays}
+                                onChange={(e) => setRegimenEditCycleDays(e.target.value)}
+                                placeholder="e.g., 14-28"
+                                className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                              />
+                            </div>
+                          )}
+
+                          {regimenEditError && (
+                            <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+                              {regimenEditError}
+                            </p>
+                          )}
+
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={cancelEditingRegimenItem}
+                              className="flex-1 min-h-[44px] px-3.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-semibold text-[var(--text-secondary)]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSaveRegimenItem(item.id)}
+                              className="flex-1 min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold"
+                              style={{ backgroundColor: 'var(--accent-primary)' }}
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
