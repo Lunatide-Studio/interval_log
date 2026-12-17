@@ -6,6 +6,20 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ---
 
+## Changelog (v1.4.2+)
+
+### v1.4.2
+- **Single Unified Cadence Selection:** Replaced the top-level two-button split (`Clock Time` vs. `Interval Timer`) with one unified cadence selection (**Daily**, **Weekdays**, **Weekends**, **Every X Days**, and **Every X Hours**), deduplicating overlapping terms like **Daily** and **Every 24h**.
+- **Strict User-Entered Qty & Time:** Kept **Qty** and **Time** strictly user-entered or user-selected without automatic derivation or overwriting.
+- **Unified Next-Due Engine & Overdue State:** Consolidated fixed-time and interval timer scheduling, snoozes (`+15m Snooze`), manual **Restart Now**, and trigger tracking so due timers hold in an overdue state (`+HH:MM:SS`) until acted upon rather than silently auto-advancing.
+- **Optional Dose-Log Timer Restart:** Added a non-intrusive option to restart a matching active interval timer when logging a dose.
+- **Native System Sounds & Lock-Screen Privacy:** Uses the device/OS/browser's default system notification sound with no extra audio downloads, no bundled audio files, and no new permissions, while keeping lock-screen alerts strictly discreet (`Interval Log` + neutral text).
+- **About & App Info Link:** Added a plain external link to the GitHub repository (`https://github.com/Lunatide-Studio/interval_log`) and releases in **Settings → About & App Info**.
+
+*(Continue adding dated/versioned entries under this `## Changelog (v1.4.2+)` section for future releases.)*
+
+---
+
 ## Download & Install
 
 - **Android (Direct APK):** Download `Interval-Log-latest.apk` (or the latest release APK) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
@@ -47,7 +61,7 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 - **255 Standardized Therapies + Custom Entries:** Bundled offline reference library spanning hormonal treatments, heavy bleeding, pelvic pain, chronic pain/migraines, PMDD/mood, fertility, vitamins/supplements, IV infusions/biologics, dysautonomia/MCAS, GI/nausea rescue, metabolic/GLP-1 therapies, asthma inhalers/nebulizers, and cholesterol/lipid therapies—plus unlimited custom entries.
 - **Saved Active Regimen with Inline Editing:** Pin active treatments and edit their name, dosage amount/unit, category, route, and daily/interval/cyclic cadence directly without altering historical daily logs.
 - **1-Tap Quick Dose Logging & Collapsible Logged Doses:** Log doses in one tap from your saved regimen or recent 14-day history with quick time offsets, time-since-last-dose tracking, breakthrough (PRN) tagging, symptom relief scoring, and a collapsible **Logged Doses** list.
-- **Consolidated Reminders & Interval Timers:** Schedule fixed **Clock Time** reminders (**Daily**, **Weekdays**, **Weekends**, or **Every X Days**) and repeating **Interval Timers** with quick presets, `+15m Snooze`, manual **Restart Now** (keeping unacknowledged timers overdue until acted on), an optional post-dose-log timer restart prompt, default device/browser system alert sounds with no extra permissions or downloaded audio files, and neutral lock-screen copy.
+- **Consolidated Reminders & Interval Timers:** Schedule reminders and interval timers under one cadence selection (**Daily**, **Weekdays**, **Weekends**, **Every X Days**, and **Every X Hours**) with quick presets, `+15m Snooze`, manual **Restart Now** (keeping unacknowledged timers overdue until acted on), an optional post-dose-log timer restart prompt, default device/browser system alert sounds with no extra permissions or downloaded audio files, and neutral lock-screen copy.
 
 ### Discreet Provider Safety Notes
 - Collapsed, low-visibility journal notes for documenting care interference or home safety concerns, exported exclusively when explicitly opted into a password-protected Doctor PDF.

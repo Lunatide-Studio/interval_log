@@ -5,9 +5,6 @@ dev-dist/
 coverage/
 android/app/build/
 android/.gradle/
-android/keystore.properties
-*.jks
-*.keystore
 ios/App/Pods/
 .DS_Store
 *.log
