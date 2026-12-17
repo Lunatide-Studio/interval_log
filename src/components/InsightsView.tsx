@@ -36,6 +36,7 @@ import {
   addDaysISO,
   diffDaysISO,
   formatCycleDayRanges,
+  formatDoseSummaryWithQuantity,
   formatDoseTime24h,
   formatLocalDateISO,
   parseISODateLocal,
@@ -1277,7 +1278,10 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                               <div className="min-w-0">
                                 <p className="font-semibold text-[var(--text-primary)] truncate tabular-nums">
                                   {dose.date} · {time24 || 'Time N/A'} — {dose.medicationName}
-                                  {dose.dosageMg ? ` ${dose.dosageMg}` : ''}
+                                  {(() => {
+                                    const formatted = formatDoseSummaryWithQuantity(dose);
+                                    return formatted ? ` ${formatted}` : '';
+                                  })()}
                                 </p>
                                 <p className="text-[var(--text-muted)] tabular-nums">
                                   {dose.isBreakthrough ? 'Breakthrough / As-Needed' : 'Scheduled'}
@@ -1512,7 +1516,10 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                               className="text-[11px] text-[var(--text-muted)] tabular-nums"
                             >
                               {d.date} {formatDoseTime24h(d.timestamp)} — {d.medicationName}
-                              {d.dosageMg ? ` ${d.dosageMg}` : ''}
+                              {(() => {
+                                const formatted = formatDoseSummaryWithQuantity(d);
+                                return formatted ? ` ${formatted}` : '';
+                              })()}
                               {d.painSeverity > 0 ? ` (Pain ${d.painSeverity}/10)` : ''}
                             </p>
                           ))}

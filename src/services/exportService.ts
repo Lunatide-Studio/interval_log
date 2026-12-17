@@ -17,10 +17,13 @@ import {
   TREATMENT_CATEGORY_LABELS,
   TREATMENT_ROUTE_SHORT_LABELS,
   formatCadenceSummary,
+  formatDoseSummaryWithQuantity,
   formatDoseTime24h,
+  formatQuantityNumber,
   getNormalizedDayMedications,
   hasAnyLoggedData,
   kgToLbs,
+  normalizeMedicationQuantity,
   resolveBleedingContext,
   resolveTreatmentCategory,
   resolveTreatmentRoute,
@@ -1144,7 +1147,8 @@ export function generateEncryptedPdfBlob(
 
         for (const d of items) {
           const time24 = formatDoseTime24h(d.timestamp) || 'Time N/A';
-          const dosePart = d.dosageMg ? ` ${d.dosageMg}` : '';
+          const formattedDose = formatDoseSummaryWithQuantity(d);
+          const dosePart = formattedDose ? ` ${formattedDose}` : '';
           const routeLabel =
             TREATMENT_ROUTE_SHORT_LABELS[
               resolveTreatmentRoute({ route: d.route, category: d.category })
@@ -1355,6 +1359,7 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
     'Category',
     'Route',
     'Dose_Unit',
+    'Dose_Quantity',
     'Timestamp',
     'Breakthrough_As_Needed',
     'Medication_Time',
@@ -1426,7 +1431,8 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
       .map((m) => {
         const isBreakthrough = m.isBreakthrough === true || m.regimenType === 'prn';
         const reg = isBreakthrough ? ' [Breakthrough/As-Needed]' : ' [Scheduled]';
-        return m.dosageMg ? `${m.name} (${m.dosageMg})${reg}` : `${m.name}${reg}`;
+        const formattedDose = formatDoseSummaryWithQuantity(m);
+        return formattedDose ? `${m.name} (${formattedDose})${reg}` : `${m.name}${reg}`;
       })
       .join('; ');
     const medCategoryStr = normalizedMeds
@@ -1442,6 +1448,12 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
       .join('; ');
     const medDoseUnitStr = normalizedMeds
       .map((m) => m.dosageMg || (m.dosageAmount ? `${m.dosageAmount} ${m.dosageUnit ?? ''}`.trim() : 'Unrecorded'))
+      .join('; ');
+    const medQuantityStr = normalizedMeds
+      .map((m) => {
+        const qty = normalizeMedicationQuantity(m.quantity);
+        return qty !== undefined ? formatQuantityNumber(qty) : 'Unrecorded';
+      })
       .join('; ');
     const medTimestampStr = normalizedMeds
       .map((m) => m.timestamp || formatDoseTime24h(m.timestamp) || 'Unrecorded')
@@ -1536,6 +1548,7 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
       medCategoryStr,
       medRouteStr,
       medDoseUnitStr,
+      medQuantityStr,
       medTimestampStr,
       medBreakthroughStr,
       medTimesStr,

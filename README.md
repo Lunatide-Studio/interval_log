@@ -1,6 +1,6 @@
 # Interval Log
 
-**v1.4.1** — A private, offline-first cycle, pelvic pain, and chronic symptom tracker designed for clinical clarity and user discretion.
+**v1.4.2** — A private, offline-first cycle, pelvic pain, and chronic symptom tracker designed for clinical clarity and user discretion.
 
 Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual and intermenstrual bleeding, localized pelvic pain, systemic chronic pain flares, mood/PMDD shifts, body weight trends, and complex medication regimens—translating daily logs into structured, physician-ready summaries while keeping **100% of health data encrypted locally on the device**.
 
@@ -8,7 +8,7 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Download & Install
 
-- **Android (Direct APK):** Download `Interval-Log-latest.apk` (or the latest release APK) from **GitHub Releases** and tap to install.
+- **Android (Direct APK):** Download `Interval-Log-latest.apk` (or the latest release APK) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
 - **iPhone / iPad (Free Offline App):** Open [`lunatide-studio.github.io/interval_log`](https://lunatide-studio.github.io/interval_log) in Safari, tap the **Share** button, and select **Add to Home Screen** for full-screen offline use with on-device AES-256-GCM encryption.
 - **Upgrading from v1.2.1 or earlier to v1.3.4+ (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so all future updates install seamlessly in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Local Backup**, uninstall the old version, install the latest release, and restore your backup file.
 
@@ -18,7 +18,7 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 - **Privacy by Design:** Zero cloud accounts, zero telemetry, zero external API calls, and zero demographic profiling (no age, sex, or birth date required). All records are encrypted on-device using **PBKDF2 + AES-256-GCM** and protected behind a memorized PIN with a **2-minute inactivity auto-lock**, instant lock on backgrounding, and a **1-tap quick-lock** button.
 - **Modular Feature & Tracking Focus:** Tailor the app to how you log today—choose a tracking focus preset (**Full Clinical Suite**, **Simple Cycle Log**, or **Pain & Meds Focus**) during setup or switch anytime, toggle individual tabs and sub-sections on or off without losing underlying data, and navigate collapsible **Settings** cards.
-- **Guided Navigation Walk-Through:** Automatically introduces core tabs and workflows on first vault creation or after updating to v1.4.1, and remains accessible anytime under **Settings → About & App Info → View Navigation Walk-Through**.
+- **Guided Navigation Walk-Through:** Automatically introduces core tabs and workflows on first vault creation or after updating to v1.4.2, and remains accessible anytime under **Settings → About & App Info → View Navigation Walk-Through**.
 - **Discreet Aesthetics & Optional Supporter Themes:** Styled with an understated name, an abstract lunar-and-wave emblem, neutral lock-screen reminders, **Light & Dark Mode**, and **24 color palettes** (**8 free starter palettes** across all color families—Sage, Teal, Ocean, Lavender, Berry, Coral, Amber, Slate—with Balanced intensity free for everyone, plus **16 Supporter palettes** and Subtle/Vibrant intensities unlockable via an **offline SHA-256-verified Supporter Passkey**). Includes an opt-in **Confidential Provider Safety Note** hidden from dashboards and standard exports, included in password-protected Doctor PDFs only when explicitly selected.
 - **Clinically Grounded Insights:** Daily logs are analyzed locally against established medical frameworks—including **FIGO** menstrual & abnormal uterine bleeding guidelines (AUB-IMB), **DSM-5 / DRSP** criteria (PMDD), **ACOG / ESHRE** symptom clusters (Endometriosis & Adenomyosis), **2026 International PMOS** (formerly PCOS) criteria, **ICHD-3** (Catamenial Migraine), and **SF-MPQ / WPI** pain standards.
 - **Physician-Ready Exports:** Generates **password-protected PDF reports**, structured **CSV spreadsheets**, and **encrypted local `.json` vault backups** for seamless device transfers or sharing during medical appointments.
@@ -47,7 +47,7 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 - **255 Standardized Therapies + Custom Entries:** Bundled offline reference library spanning hormonal treatments, heavy bleeding, pelvic pain, chronic pain/migraines, PMDD/mood, fertility, vitamins/supplements, IV infusions/biologics, dysautonomia/MCAS, GI/nausea rescue, metabolic/GLP-1 therapies, asthma inhalers/nebulizers, and cholesterol/lipid therapies—plus unlimited custom entries.
 - **Saved Active Regimen with Inline Editing:** Pin active treatments and edit their name, dosage amount/unit, category, route, and daily/interval/cyclic cadence directly without altering historical daily logs.
 - **1-Tap Quick Dose Logging & Collapsible Logged Doses:** Log doses in one tap from your saved regimen or recent 14-day history with quick time offsets, time-since-last-dose tracking, breakthrough (PRN) tagging, symptom relief scoring, and a collapsible **Logged Doses** list.
-- **Unlimited Discreet Reminders:** Schedule local regimen reminders with neutral lock-screen copy.
+- **Consolidated Reminders & Interval Timers:** Schedule fixed **Clock Time** reminders (**Daily**, **Weekdays**, **Weekends**, or **Every X Days**) and repeating **Interval Timers** with quick presets, `+15m Snooze`, manual **Restart Now** (keeping unacknowledged timers overdue until acted on), an optional post-dose-log timer restart prompt, default device/browser system alert sounds with no extra permissions or downloaded audio files, and neutral lock-screen copy.
 
 ### Discreet Provider Safety Notes
 - Collapsed, low-visibility journal notes for documenting care interference or home safety concerns, exported exclusively when explicitly opted into a password-protected Doctor PDF.
@@ -66,19 +66,3 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 ```bash
 npm install --legacy-peer-deps
 npm run dev
-```
-
-### Type-Check & Production Build
-
-```bash
-npx tsc --noEmit
-npm run build
-```
-
-### Sync & Build with Capacitor (Android / iOS)
-
-```bash
-npm run build
-npx cap sync
-npx cap open android   # or: npx cap open ios
-```

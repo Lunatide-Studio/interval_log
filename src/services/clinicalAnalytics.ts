@@ -12,8 +12,13 @@ import {
   HormonalCycleClue,
   LoggedMedication,
   MedicationEfficacyRow,
+  MedicationReminder,
+  NextReminderSummary,
   PainQualityType,
   PelvicPainZone,
+  ReminderCountdownStatus,
+  ReminderRepeatRule,
+  ReminderScheduleMode,
   SavedRegimenItem,
   SystemicFlareType,
   SystemicPainZone,
@@ -352,6 +357,149 @@ export function composeDosageString(
   return (fallbackDosageMg ?? '').trim();
 }
 
+export function normalizeMedicationQuantity(qty: unknown): number | undefined {
+  if (typeof qty !== 'number' || !Number.isFinite(qty) || qty <= 0) return undefined;
+  return Math.round(qty * 1000) / 1000;
+}
+
+export function parseOptionalQuantityInput(raw: string): number | undefined {
+  const cleaned = raw.trim().replace(/,/g, '.');
+  if (!cleaned) return undefined;
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.round(num * 1000) / 1000;
+}
+
+export function formatQuantityNumber(num: number): string {
+  const rounded = Math.round(num * 1000) / 1000;
+  return String(rounded);
+}
+
+export function computeEffectiveDoseTotal(item: {
+  dosageAmount?: string;
+  dosageUnit?: DosageUnit;
+  dosageMg?: string;
+  quantity?: number;
+}): {
+  unitDoseText: string;
+  quantity: number | undefined;
+  totalDoseText: string | null;
+  numericTotal: number | null;
+  unit: DosageUnit;
+} {
+  const unitDoseText = composeDosageString(item.dosageAmount, item.dosageUnit, item.dosageMg);
+  const parsed = parseDosageAmountAndUnit(unitDoseText);
+  const rawAmt = (item.dosageAmount ?? parsed.dosageAmount).trim().replace(/,/g, '.');
+  const unit = item.dosageUnit ?? parsed.dosageUnit;
+  const quantity = normalizeMedicationQuantity(item.quantity);
+
+  if (quantity !== undefined && rawAmt && !/[-/]/.test(rawAmt) && unit !== 'other') {
+    const perUnit = Number(rawAmt);
+    if (Number.isFinite(perUnit) && perUnit > 0) {
+      const numericTotal = Math.round(perUnit * quantity * 1000) / 1000;
+      return {
+        unitDoseText,
+        quantity,
+        totalDoseText: `${formatQuantityNumber(numericTotal)} ${unit}`,
+        numericTotal,
+        unit,
+      };
+    }
+  }
+
+  return {
+    unitDoseText,
+    quantity,
+    totalDoseText: null,
+    numericTotal: null,
+    unit,
+  };
+}
+
+export function formatDoseSummaryWithQuantity(item: {
+  dosageAmount?: string;
+  dosageUnit?: DosageUnit;
+  dosageMg?: string;
+  quantity?: number;
+}): string {
+  const { unitDoseText, quantity, totalDoseText } = computeEffectiveDoseTotal(item);
+  if (quantity === undefined) {
+    return unitDoseText;
+  }
+  const qtyLabel = `Qty ${formatQuantityNumber(quantity)}`;
+  if (!unitDoseText) return qtyLabel;
+  if (totalDoseText && quantity !== 1) {
+    return `${qtyLabel} × ${unitDoseText} (${totalDoseText})`;
+  }
+  return `${qtyLabel} × ${unitDoseText}`;
+}
+
+export interface DailyMedicationTotalRow {
+  key: string;
+  name: string;
+  doseCount: number;
+  quantifiedDoseCount: number;
+  totalQuantity: number | null;
+  totalDoseLabel: string | null;
+}
+
+export function computeDailyMedicationTotals(
+  meds: LoggedMedication[]
+): DailyMedicationTotalRow[] {
+  const grouped = new Map<
+    string,
+    {
+      name: string;
+      doseCount: number;
+      quantifiedDoseCount: number;
+      totalQuantity: number;
+      totalsByUnit: Map<DosageUnit, number>;
+    }
+  >();
+
+  for (const m of meds) {
+    const cleanName = m.name.trim();
+    if (!cleanName) continue;
+    const key = cleanName.toLowerCase();
+    if (!grouped.has(key)) {
+      grouped.set(key, {
+        name: cleanName,
+        doseCount: 0,
+        quantifiedDoseCount: 0,
+        totalQuantity: 0,
+        totalsByUnit: new Map(),
+      });
+    }
+    const g = grouped.get(key)!;
+    const calc = computeEffectiveDoseTotal(m);
+    g.doseCount += 1;
+    if (calc.quantity !== undefined) {
+      g.quantifiedDoseCount += 1;
+      g.totalQuantity = Math.round((g.totalQuantity + calc.quantity) * 1000) / 1000;
+      if (calc.numericTotal !== null) {
+        g.totalsByUnit.set(
+          calc.unit,
+          Math.round(((g.totalsByUnit.get(calc.unit) ?? 0) + calc.numericTotal) * 1000) / 1000
+        );
+      }
+    }
+  }
+
+  return Array.from(grouped.entries()).map(([key, g]) => {
+    const unitParts = Array.from(g.totalsByUnit.entries()).map(
+      ([unit, val]) => `${formatQuantityNumber(val)} ${unit}`
+    );
+    return {
+      key,
+      name: g.name,
+      doseCount: g.doseCount,
+      quantifiedDoseCount: g.quantifiedDoseCount,
+      totalQuantity: g.quantifiedDoseCount > 0 ? g.totalQuantity : null,
+      totalDoseLabel: unitParts.length > 0 ? unitParts.join(' + ') : null,
+    };
+  });
+}
+
 export function formatCadenceSummary(
   cadence?: TreatmentCadence,
   intervalDays?: number,
@@ -470,6 +618,7 @@ export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
           dosageMg,
           dosageAmount,
           dosageUnit,
+          quantity: normalizeMedicationQuantity(item.quantity),
           relief: item.relief ?? 'too_soon',
           regimenType,
           timestamp: item.timestamp,
@@ -524,6 +673,7 @@ export function getNormalizedDayMedications(log: DailyLog): LoggedMedication[] {
         dosageMg,
         dosageAmount,
         dosageUnit,
+        quantity: normalizeMedicationQuantity(entry.quantity),
         relief: entry.relief ?? 'too_soon',
         regimenType,
         timestamp: entry.timestamp,
@@ -615,6 +765,690 @@ export function buildTimestampForDate(
   const dt = parseISODateLocal(dateISO);
   dt.setHours(hours, minutes, 0, 0);
   return dt.toISOString();
+}
+
+export function buildOptionalDoseTimestamp(
+  dateISO: string,
+  timeHHMM?: string
+): string | undefined {
+  const clean = (timeHHMM ?? '').trim();
+  const match = /^(\d{1,2}):(\d{2})$/.exec(clean);
+  if (!match) return undefined;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (
+    !Number.isInteger(hours) ||
+    !Number.isInteger(minutes) ||
+    hours < 0 ||
+    hours > 23 ||
+    minutes < 0 ||
+    minutes > 59
+  ) {
+    return undefined;
+  }
+  return buildTimestampForDate(dateISO, hours, minutes);
+}
+
+export type { NextReminderSummary, ReminderCountdownStatus };
+
+export function resolveReminderScheduleMode(
+  reminder: Pick<MedicationReminder, 'scheduleMode' | 'intervalMinutes'>
+): ReminderScheduleMode {
+  if (
+    reminder.scheduleMode === 'interval' &&
+    typeof reminder.intervalMinutes === 'number' &&
+    Number.isFinite(reminder.intervalMinutes) &&
+    reminder.intervalMinutes > 0
+  ) {
+    return 'interval';
+  }
+  return 'fixed_time';
+}
+
+export function resolveReminderRepeatRule(
+  reminder: Pick<MedicationReminder, 'repeatRule'>
+): ReminderRepeatRule {
+  if (
+    reminder.repeatRule === 'weekdays' ||
+    reminder.repeatRule === 'weekends' ||
+    reminder.repeatRule === 'interval_days'
+  ) {
+    return reminder.repeatRule;
+  }
+  return 'daily';
+}
+
+export function parseHHMM(time?: string): { hours: number; minutes: number } | null {
+  const clean = (time ?? '').trim();
+  const match = /^(\d{1,2}):(\d{2})$/.exec(clean);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (
+    !Number.isInteger(hours) ||
+    !Number.isInteger(minutes) ||
+    hours < 0 ||
+    hours > 23 ||
+    minutes < 0 ||
+    minutes > 59
+  ) {
+    return null;
+  }
+  return { hours, minutes };
+}
+
+export function formatHHMM(hours: number, minutes: number): string {
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+}
+
+export function formatIntervalDurationLabel(totalMinutes: number): string {
+  const safeMins = Math.max(1, Math.round(totalMinutes));
+  const hrs = Math.floor(safeMins / 60);
+  const mins = safeMins % 60;
+  if (hrs === 0) return `Every ${mins}m`;
+  if (mins === 0) return hrs === 1 ? 'Every 1h' : `Every ${hrs}h`;
+  return `Every ${hrs}h ${mins}m`;
+}
+
+export function formatReminderRepeatRuleLabel(reminder: MedicationReminder): string {
+  const mode = resolveReminderScheduleMode(reminder);
+  if (mode === 'interval') {
+    return formatIntervalDurationLabel(reminder.intervalMinutes ?? 60);
+  }
+  const rule = resolveReminderRepeatRule(reminder);
+  if (rule === 'weekdays') return 'Weekdays';
+  if (rule === 'weekends') return 'Weekends';
+  if (rule === 'interval_days') {
+    const days = Math.max(1, Math.round(reminder.repeatIntervalDays ?? 2));
+    return days === 1 ? 'Daily' : `Every ${days}d`;
+  }
+  return 'Daily';
+}
+
+export function computeReminderNotificationId(
+  reminder: Pick<
+    MedicationReminder,
+    'id' | 'time' | 'label' | 'notificationId' | 'scheduleMode' | 'intervalMinutes'
+  >,
+  usedIds?: Set<number>
+): number {
+  const MIN_ID = 10000;
+  const RANGE = 2000000000;
+
+  if (
+    typeof reminder.notificationId === 'number' &&
+    Number.isSafeInteger(reminder.notificationId) &&
+    reminder.notificationId > 0 &&
+    (!usedIds || !usedIds.has(reminder.notificationId))
+  ) {
+    usedIds?.add(reminder.notificationId);
+    return reminder.notificationId;
+  }
+
+  const mode = reminder.scheduleMode ?? 'fixed_time';
+  const seed = `${reminder.id}|${mode}|${reminder.intervalMinutes ?? ''}|${reminder.time}|${reminder.label}`;
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  let candidate = MIN_ID + ((hash >>> 0) % RANGE);
+  if (usedIds) {
+    while (usedIds.has(candidate)) {
+      candidate = candidate + 1 >= MIN_ID + RANGE ? MIN_ID : candidate + 1;
+    }
+    usedIds.add(candidate);
+  }
+  return candidate;
+}
+
+export function isFixedReminderMatchingDate(
+  reminder: MedicationReminder,
+  dateISO: string
+): boolean {
+  const rule = resolveReminderRepeatRule(reminder);
+  if (rule === 'daily') return true;
+  const dt = parseISODateLocal(dateISO);
+  const dow = dt.getDay(); // 0=Sun..6=Sat
+  if (rule === 'weekdays') return dow >= 1 && dow <= 5;
+  if (rule === 'weekends') return dow === 0 || dow === 6;
+  const intervalDays = Math.max(1, Math.round(reminder.repeatIntervalDays ?? 2));
+  const anchor =
+    reminder.repeatAnchorDate && /^\d{4}-\d{2}-\d{2}$/.test(reminder.repeatAnchorDate)
+      ? reminder.repeatAnchorDate
+      : dateISO;
+  const delta = diffDaysISO(anchor, dateISO);
+  return delta >= 0 && delta % intervalDays === 0;
+}
+
+export function hasActiveReminderSnooze(reminder: MedicationReminder): boolean {
+  return (
+    typeof reminder.snoozedUntilMs === 'number' &&
+    Number.isFinite(reminder.snoozedUntilMs) &&
+    (typeof reminder.lastTriggeredMs !== 'number' ||
+      reminder.lastTriggeredMs < reminder.snoozedUntilMs)
+  );
+}
+
+export function computeReminderNextDueMs(
+  reminder: MedicationReminder,
+  nowMs = Date.now()
+): number | null {
+  if (!reminder.enabled) return null;
+
+  if (hasActiveReminderSnooze(reminder)) {
+    return reminder.snoozedUntilMs!;
+  }
+
+  const mode = resolveReminderScheduleMode(reminder);
+  if (mode === 'interval') {
+    const intervalMs = Math.max(1, Math.round(reminder.intervalMinutes ?? 60)) * 60_000;
+    // Never silently advance overdue interval timers; stay anchored until explicitly restarted/snoozed.
+    const anchorMs =
+      typeof reminder.anchorTimestampMs === 'number' && Number.isFinite(reminder.anchorTimestampMs)
+        ? reminder.anchorTimestampMs
+        : nowMs;
+    return anchorMs + intervalMs;
+  }
+
+  const parsedTime = parseHHMM(reminder.time);
+  if (!parsedTime) return null;
+
+  const baseDate = new Date(nowMs);
+  const baseISO = formatLocalDateISO(baseDate);
+  const repeatRule = resolveReminderRepeatRule(reminder);
+  const searchStartISO =
+    repeatRule === 'interval_days' &&
+    reminder.repeatAnchorDate &&
+    /^\d{4}-\d{2}-\d{2}$/.test(reminder.repeatAnchorDate) &&
+    reminder.repeatAnchorDate > baseISO
+      ? reminder.repeatAnchorDate
+      : baseISO;
+  const maxLookahead =
+    repeatRule === 'interval_days'
+      ? Math.max(366, (reminder.repeatIntervalDays ?? 2) + 2)
+      : 14;
+
+  for (let offset = 0; offset <= maxLookahead; offset++) {
+    const candidateISO = addDaysISO(searchStartISO, offset);
+    if (!isFixedReminderMatchingDate(reminder, candidateISO)) continue;
+    const target = parseISODateLocal(candidateISO);
+    target.setHours(parsedTime.hours, parsedTime.minutes, 0, 0);
+    if (target.getTime() > nowMs) {
+      return target.getTime();
+    }
+  }
+  return null;
+}
+
+export function formatDurationHMS(durationMs: number): string {
+  const totalSec = Math.max(0, Math.floor(durationMs / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatDueClockLabel(dueMs: number, nowMs = Date.now()): string {
+  const dueDate = new Date(dueMs);
+  const dueISO = formatLocalDateISO(dueDate);
+  const todayISO = formatLocalDateISO(new Date(nowMs));
+  const tomorrowISO = addDaysISO(todayISO, 1);
+  const time12 = formatDoseTime12h(dueDate.toISOString());
+  if (dueISO === todayISO) return `Today ${time12}`;
+  if (dueISO === tomorrowISO) return `Tomorrow ${time12}`;
+  return `${dueISO} ${time12}`;
+}
+
+export function getReminderCountdownStatus(
+  reminder: MedicationReminder,
+  nowMs = Date.now()
+): ReminderCountdownStatus {
+  const mode = resolveReminderScheduleMode(reminder);
+  const snoozed = hasActiveReminderSnooze(reminder);
+  const elapsedMs =
+    mode === 'interval' &&
+    typeof reminder.anchorTimestampMs === 'number' &&
+    Number.isFinite(reminder.anchorTimestampMs)
+      ? Math.max(0, nowMs - reminder.anchorTimestampMs)
+      : null;
+
+  let elapsedText: string | null = null;
+  if (elapsedMs !== null) {
+    const mins = Math.floor(elapsedMs / 60_000);
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    elapsedText = hrs > 0 ? `${hrs}h ${remMins}m` : `${remMins}m`;
+  }
+
+  if (!reminder.enabled) {
+    return {
+      mode,
+      enabled: false,
+      dueMs: null,
+      remainingMs: null,
+      elapsedMs,
+      isOverdue: false,
+      isDueNow: false,
+      isSnoozed: snoozed,
+      hmsText: null,
+      overdueText: null,
+      elapsedText,
+      dueClockLabel: null,
+    };
+  }
+
+  const dueMs = computeReminderNextDueMs(reminder, nowMs);
+  if (dueMs === null) {
+    return {
+      mode,
+      enabled: true,
+      dueMs: null,
+      remainingMs: null,
+      elapsedMs,
+      isOverdue: false,
+      isDueNow: false,
+      isSnoozed: snoozed,
+      hmsText: null,
+      overdueText: null,
+      elapsedText,
+      dueClockLabel: null,
+    };
+  }
+
+  const remainingMs = dueMs - nowMs;
+  const isOverdue = remainingMs <= 0;
+  const isDueNow = remainingMs <= 60_000 && remainingMs > -60_000;
+
+  return {
+    mode,
+    enabled: true,
+    dueMs,
+    remainingMs,
+    elapsedMs,
+    isOverdue,
+    isDueNow,
+    isSnoozed: snoozed,
+    hmsText: isOverdue ? '00:00:00' : formatDurationHMS(remainingMs),
+    overdueText: isOverdue ? formatDurationHMS(Math.abs(remainingMs)) : null,
+    elapsedText,
+    dueClockLabel: formatDueClockLabel(dueMs, nowMs),
+  };
+}
+
+export function sortRemindersByNextDue(
+  reminders: MedicationReminder[],
+  nowMs = Date.now()
+): MedicationReminder[] {
+  return [...reminders].sort((a, b) => {
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    const dueA = computeReminderNextDueMs(a, nowMs) ?? Number.MAX_SAFE_INTEGER;
+    const dueB = computeReminderNextDueMs(b, nowMs) ?? Number.MAX_SAFE_INTEGER;
+    if (dueA !== dueB) return dueA - dueB;
+    const timeCmp = (a.time || '').localeCompare(b.time || '');
+    if (timeCmp !== 0) return timeCmp;
+    const labelCmp = a.label.localeCompare(b.label);
+    if (labelCmp !== 0) return labelCmp;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+export function normalizeAndDeduplicateReminders(
+  list: MedicationReminder[],
+  nowMs = Date.now()
+): MedicationReminder[] {
+  const seenKeys = new Set<string>();
+  const seenIds = new Set<string>();
+  const usedNotificationIds = new Set<number>();
+  const cleaned: MedicationReminder[] = [];
+
+  for (const r of list) {
+    if (!r || typeof r !== 'object') continue;
+    const mode = resolveReminderScheduleMode(r);
+    const label = (r.label || (mode === 'interval' ? 'Interval Timer' : 'Daily Dose')).trim();
+    let id =
+      typeof r.id === 'string' && r.id.trim()
+        ? r.id.trim()
+        : `rem-${nowMs}-${Math.random().toString(36).slice(2, 6)}`;
+    while (seenIds.has(id)) {
+      id = `${id}-${Math.random().toString(36).slice(2, 5)}`;
+    }
+
+    const enabled = typeof r.enabled === 'boolean' ? r.enabled : true;
+
+    if (mode === 'interval') {
+      const intervalMinutes = Math.max(1, Math.min(10080, Math.round(r.intervalMinutes ?? 0)));
+      if (!Number.isFinite(intervalMinutes) || intervalMinutes <= 0) continue;
+      const key = `interval::${intervalMinutes}::${label.toLowerCase()}`;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      seenIds.add(id);
+
+      const anchorTimestampMs =
+        typeof r.anchorTimestampMs === 'number' && Number.isFinite(r.anchorTimestampMs)
+          ? r.anchorTimestampMs
+          : typeof r.lastTriggeredMs === 'number' && Number.isFinite(r.lastTriggeredMs)
+            ? r.lastTriggeredMs - intervalMinutes * 60_000
+            : nowMs;
+
+      const parsedTime = parseHHMM(r.time);
+      const time = parsedTime
+        ? formatHHMM(parsedTime.hours, parsedTime.minutes)
+        : formatDoseTime24h(new Date(anchorTimestampMs + intervalMinutes * 60_000).toISOString()) ||
+          '09:00';
+
+      const notificationId = computeReminderNotificationId(
+        {
+          id,
+          time,
+          label,
+          notificationId: r.notificationId,
+          scheduleMode: 'interval',
+          intervalMinutes,
+        },
+        usedNotificationIds
+      );
+      cleaned.push({
+        ...r,
+        id,
+        time,
+        label,
+        enabled,
+        scheduleMode: 'interval',
+        intervalMinutes,
+        anchorTimestampMs,
+        notificationId,
+      });
+      continue;
+    }
+
+    const parsed = parseHHMM(r.time);
+    if (!parsed) continue;
+    const time = formatHHMM(parsed.hours, parsed.minutes);
+    const repeatRule = resolveReminderRepeatRule(r);
+    const repeatIntervalDays =
+      repeatRule === 'interval_days'
+        ? Math.max(1, Math.min(365, Math.round(r.repeatIntervalDays ?? 2)))
+        : undefined;
+    const repeatAnchorDate =
+      repeatRule === 'interval_days' &&
+      typeof r.repeatAnchorDate === 'string' &&
+      /^\d{4}-\d{2}-\d{2}$/.test(r.repeatAnchorDate)
+        ? r.repeatAnchorDate
+        : undefined;
+    const key = `fixed::${repeatRule}::${repeatIntervalDays ?? ''}::${time}::${label.toLowerCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    seenIds.add(id);
+
+    const notificationId = computeReminderNotificationId(
+      {
+        id,
+        time,
+        label,
+        notificationId: r.notificationId,
+        scheduleMode: 'fixed_time',
+      },
+      usedNotificationIds
+    );
+    cleaned.push({
+      ...r,
+      id,
+      time,
+      label,
+      enabled,
+      scheduleMode: 'fixed_time',
+      repeatRule: r.repeatRule,
+      repeatIntervalDays,
+      repeatAnchorDate,
+      notificationId,
+    });
+  }
+
+  return sortRemindersByNextDue(cleaned, nowMs);
+}
+
+export const deduplicateReminders = normalizeAndDeduplicateReminders;
+
+export function restartIntervalReminder(
+  reminder: MedicationReminder,
+  nowMs = Date.now()
+): MedicationReminder {
+  const intervalMinutes = Math.max(1, Math.min(10080, Math.round(reminder.intervalMinutes ?? 60)));
+  const nextDueTime = formatDoseTime24h(new Date(nowMs + intervalMinutes * 60_000).toISOString());
+  return {
+    ...reminder,
+    enabled: true,
+    scheduleMode: 'interval',
+    intervalMinutes,
+    anchorTimestampMs: nowMs,
+    lastTriggeredMs: undefined,
+    snoozedUntilMs: undefined,
+    time: nextDueTime || reminder.time,
+  };
+}
+
+export function snoozeReminder(
+  reminder: MedicationReminder,
+  snoozeMinutes = 15,
+  nowMs = Date.now()
+): MedicationReminder {
+  const safeMinutes = Math.max(1, Math.round(snoozeMinutes));
+  return {
+    ...reminder,
+    enabled: true,
+    snoozedUntilMs: nowMs + safeMinutes * 60_000,
+  };
+}
+
+export function clearReminderSnooze(reminder: MedicationReminder): MedicationReminder {
+  return {
+    ...reminder,
+    snoozedUntilMs: undefined,
+  };
+}
+
+const TIMER_MATCH_STOP_WORDS = new Set([
+  'timer',
+  'dose',
+  'doses',
+  'med',
+  'meds',
+  'medication',
+  'medications',
+  'treatment',
+  'next',
+  'every',
+  'hour',
+  'hours',
+  'min',
+  'mins',
+  'minute',
+  'minutes',
+  'day',
+  'days',
+  'daily',
+  'reminder',
+  'reminders',
+  'checkin',
+  'tablet',
+  'tablets',
+  'capsule',
+  'capsules',
+  'pill',
+  'pills',
+  'liquid',
+  'patch',
+  'patches',
+  'drops',
+  'pain',
+  'relief',
+  'take',
+]);
+
+function extractMedicationMatchTokens(raw: string): { normalized: string; tokens: string[] } {
+  const withoutParens = raw.replace(/\([^)]*\)/g, ' ');
+  const normalize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+
+  const normalizedFull = normalize(raw);
+  const normalizedBase = normalize(withoutParens);
+  const combinedTokens = new Set<string>();
+  for (const part of `${normalizedFull} ${normalizedBase}`.split(/\s+/)) {
+    if (part.length >= 3 && !TIMER_MATCH_STOP_WORDS.has(part) && !/^\d+$/.test(part)) {
+      combinedTokens.add(part);
+    }
+  }
+  return {
+    normalized: normalizedBase || normalizedFull,
+    tokens: Array.from(combinedTokens),
+  };
+}
+
+export function findMatchingActiveIntervalTimer(
+  reminders: MedicationReminder[],
+  medicationNames: string | string[],
+  nowMs = Date.now()
+): MedicationReminder | null {
+  const names = (Array.isArray(medicationNames) ? medicationNames : [medicationNames])
+    .map((n) => n.trim())
+    .filter(Boolean);
+  if (names.length === 0) return null;
+
+  const activeTimers = sortRemindersByNextDue(
+    reminders.filter((r) => r.enabled && resolveReminderScheduleMode(r) === 'interval'),
+    nowMs
+  );
+  if (activeTimers.length === 0) return null;
+
+  const parsedNames = names.map((n) => extractMedicationMatchTokens(n));
+  let bestTimer: MedicationReminder | null = null;
+  let bestScore = 0;
+
+  for (const timer of activeTimers) {
+    const labelMeta = extractMedicationMatchTokens(timer.label);
+    if (!labelMeta.normalized && labelMeta.tokens.length === 0) continue;
+
+    let timerScore = 0;
+    for (const medMeta of parsedNames) {
+      if (!medMeta.normalized && medMeta.tokens.length === 0) continue;
+
+      if (labelMeta.normalized && medMeta.normalized && labelMeta.normalized === medMeta.normalized) {
+        timerScore = Math.max(timerScore, 100);
+        continue;
+      }
+
+      if (
+        labelMeta.normalized.length >= 3 &&
+        medMeta.normalized.length >= 3 &&
+        (labelMeta.normalized.includes(medMeta.normalized) ||
+          medMeta.normalized.includes(labelMeta.normalized))
+      ) {
+        timerScore = Math.max(timerScore, 80);
+        continue;
+      }
+
+      const sharedTokens = medMeta.tokens.filter((t) => labelMeta.tokens.includes(t));
+      if (sharedTokens.length > 0) {
+        timerScore = Math.max(timerScore, 40 + sharedTokens.length * 10);
+      }
+    }
+
+    if (timerScore > bestScore) {
+      bestScore = timerScore;
+      bestTimer = timer;
+    }
+  }
+
+  return bestScore > 0 ? bestTimer : null;
+}
+
+export function computeNextReminderSummary(
+  reminders: MedicationReminder[],
+  nowMs = Date.now()
+): NextReminderSummary | null {
+  const candidates: { reminder: MedicationReminder; status: ReminderCountdownStatus }[] = [];
+  for (const r of reminders) {
+    if (!r.enabled) continue;
+    const status = getReminderCountdownStatus(r, nowMs);
+    if (status.dueMs === null) continue;
+    candidates.push({ reminder: r, status });
+  }
+  if (candidates.length === 0) return null;
+
+  const overdueCount = candidates.filter((c) => c.status.isOverdue).length;
+  // Soonest due first (overdue timers sorted by earliest dueMs, followed by soonest upcoming dueMs)
+  candidates.sort((a, b) => (a.status.dueMs ?? 0) - (b.status.dueMs ?? 0));
+  const best = candidates[0];
+  const dueMs = best.status.dueMs!;
+
+  return {
+    reminder: best.reminder,
+    label: best.reminder.label,
+    scheduleLabel: best.status.isSnoozed
+      ? 'Snoozed'
+      : formatReminderRepeatRuleLabel(best.reminder),
+    dueMs,
+    countdown: best.status.hmsText ?? '00:00:00',
+    overdueDuration: best.status.overdueText,
+    isOverdue: best.status.isOverdue,
+    isSnoozed: best.status.isSnoozed,
+    nextDueClock: best.status.dueClockLabel ?? formatDoseTime24h(new Date(dueMs).toISOString()),
+    overdueCount,
+  };
+}
+
+export function isReminderDueForTrigger(
+  reminder: MedicationReminder,
+  nowMs = Date.now()
+): { due: boolean; triggerTimeMs: number } {
+  if (!reminder.enabled) return { due: false, triggerTimeMs: 0 };
+
+  if (hasActiveReminderSnooze(reminder)) {
+    const snoozeMs = reminder.snoozedUntilMs!;
+    if (nowMs >= snoozeMs && (reminder.lastTriggeredMs ?? -Infinity) < snoozeMs) {
+      return { due: true, triggerTimeMs: nowMs };
+    }
+    return { due: false, triggerTimeMs: 0 };
+  }
+
+  const mode = resolveReminderScheduleMode(reminder);
+  if (mode === 'interval') {
+    const dueMs = computeReminderNextDueMs(reminder, nowMs);
+    if (
+      dueMs !== null &&
+      nowMs >= dueMs &&
+      (typeof reminder.lastTriggeredMs !== 'number' || reminder.lastTriggeredMs < dueMs)
+    ) {
+      return { due: true, triggerTimeMs: nowMs };
+    }
+    return { due: false, triggerTimeMs: 0 };
+  }
+
+  const parsed = parseHHMM(reminder.time);
+  if (!parsed) return { due: false, triggerTimeMs: 0 };
+
+  const now = new Date(nowMs);
+  const todayISO = formatLocalDateISO(now);
+  if (!isFixedReminderMatchingDate(reminder, todayISO)) {
+    return { due: false, triggerTimeMs: 0 };
+  }
+
+  const scheduledToday = parseISODateLocal(todayISO);
+  scheduledToday.setHours(parsed.hours, parsed.minutes, 0, 0);
+  const scheduledMs = scheduledToday.getTime();
+  // Fire once within the scheduled minute [scheduledMs, scheduledMs + 60_000)
+  if (
+    nowMs >= scheduledMs &&
+    nowMs < scheduledMs + 60_000 &&
+    (typeof reminder.lastTriggeredMs !== 'number' || reminder.lastTriggeredMs < scheduledMs)
+  ) {
+    return { due: true, triggerTimeMs: nowMs };
+  }
+  return { due: false, triggerTimeMs: 0 };
 }
 
 export function hasAnyLoggedData(log: DailyLog): boolean {
@@ -1714,6 +2548,7 @@ export function analyzeClinicalInsights(
         dosageMg: m.dosageMg.trim(),
         dosageAmount: m.dosageAmount,
         dosageUnit: m.dosageUnit,
+        quantity: normalizeMedicationQuantity(m.quantity),
         category,
         route,
         cadence: m.cadence,
@@ -1740,7 +2575,8 @@ export function analyzeClinicalInsights(
         });
       }
       const entry = medMap.get(key)!;
-      if (m.dosageMg.trim()) entry.dosages.add(m.dosageMg.trim());
+      const formattedDoseForRow = formatDoseSummaryWithQuantity(m).trim();
+      if (formattedDoseForRow) entry.dosages.add(formattedDoseForRow);
       entry.categories.add(category);
       entry.routes.add(route);
       entry.totalLogs++;
@@ -2236,6 +3072,7 @@ export function buildBulkUpdatedLogs(
             dosageMg: item.dosageMg,
             dosageAmount: item.dosageAmount,
             dosageUnit: item.dosageUnit,
+            quantity: normalizeMedicationQuantity(item.quantity),
             relief: 'too_soon',
             regimenType: item.regimenType,
             isBreakthrough: item.regimenType === 'prn' || item.category === 'as_needed',
@@ -2273,6 +3110,7 @@ export interface BulkMedicationTemplate {
   dosageMg: string;
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
+  quantity?: number;
   regimenType: 'daily' | 'prn';
   category?: TreatmentCategory;
   route?: TreatmentRoute;
@@ -2398,6 +3236,7 @@ export function buildBulkMedicationLogs(
         dosageMg: dosage,
         dosageAmount: amount,
         dosageUnit: unit,
+        quantity: normalizeMedicationQuantity(item.quantity),
         relief,
         regimenType: isBreakthrough ? 'prn' : 'daily',
         isBreakthrough,

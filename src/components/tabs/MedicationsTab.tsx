@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
+  BellRing,
   Bookmark,
   BookmarkCheck,
   CalendarRange,
@@ -10,11 +11,14 @@ import {
   ChevronUp,
   Clock,
   Layers,
+  Pause,
   Pencil,
+  Play,
   Plus,
   RotateCcw,
   Search,
   ShieldAlert,
+  Timer,
   Trash2,
   X,
   Zap,
@@ -29,6 +33,8 @@ import {
   MedicationCategory,
   MedicationRegimenType,
   MedicationReminder,
+  ReminderRepeatRule,
+  ReminderScheduleMode,
   SavedRegimenItem,
   SymptomReliefOption,
   TreatmentCadence,
@@ -38,7 +44,6 @@ import {
 import { DEFAULT_FEATURE_VISIBILITY } from '../../data/featureVisibility';
 import {
   DEFAULT_DISCREET_NOTIFICATION_TEXT,
-  computeReminderNotificationId,
   notificationService,
 } from '../../services/notificationService';
 import {
@@ -51,18 +56,40 @@ import {
   TREATMENT_ROUTE_LABELS,
   TREATMENT_ROUTE_SHORT_LABELS,
   addDaysISO,
+  buildOptionalDoseTimestamp,
   buildTimestampForDate,
+  clearReminderSnooze,
   composeDosageString,
+  computeDailyMedicationTotals,
+  computeEffectiveDoseTotal,
+  computeNextReminderSummary,
+  computeReminderNotificationId,
   diffDaysISO,
+  findMatchingActiveIntervalTimer,
   formatCadenceSummary,
+  formatDoseSummaryWithQuantity,
   formatDoseTime12h,
+  formatDoseTime24h,
+  formatDueClockLabel,
+  formatIntervalDurationLabel,
   formatLocalDateISO,
+  formatQuantityNumber,
+  formatReminderRepeatRuleLabel,
   formatTimeSinceDose,
   getNormalizedDayMedications,
+  getReminderCountdownStatus,
+  normalizeMedicationQuantity,
   parseDosageAmountAndUnit,
   parseDoseTimestampMs,
+  parseHHMM,
+  parseOptionalQuantityInput,
+  resolveReminderRepeatRule,
+  resolveReminderScheduleMode,
   resolveTreatmentCategory,
   resolveTreatmentRoute,
+  restartIntervalReminder,
+  snoozeReminder,
+  sortRemindersByNextDue,
 } from '../../services/clinicalAnalytics';
 
 interface MedicationsTabProps {
@@ -99,6 +126,7 @@ interface QuickLogCandidate {
   dosageMg: string;
   dosageAmount: string;
   dosageUnit: DosageUnit;
+  defaultQuantity?: number;
   regimenType: MedicationRegimenType;
   category: TreatmentCategory;
   route: TreatmentRoute;
@@ -110,6 +138,16 @@ interface QuickLogCandidate {
   hasHistoricalLogs: boolean;
   lastTimestamp?: string;
   lastDate?: string;
+}
+
+interface DoseLogConfirmation {
+  message: string;
+  matchingTimer?: {
+    id: string;
+    label: string;
+    scheduleLabel: string;
+    isOverdue: boolean;
+  };
 }
 
 function formatDoseDateTimeLocal(timestamp?: string, fallbackDate?: string): string {
@@ -244,44 +282,6 @@ const CATALOG_CATEGORY_FILTERS: Array<'All' | MedicationCategory> = [
   'Cardiovascular / Cholesterol',
 ];
 
-function computeNextReminderCountdown(reminders: MedicationReminder[]): {
-  label: string;
-  countdown: string;
-  nextTime: string;
-} | null {
-  const enabled = reminders.filter((r) => r.enabled);
-  if (enabled.length === 0) return null;
-
-  const now = new Date();
-  let bestDiffMs = Infinity;
-  let bestReminder: MedicationReminder | null = null;
-
-  for (const r of enabled) {
-    const [hh, mm] = r.time.split(':').map(Number);
-    if (Number.isNaN(hh) || Number.isNaN(mm)) continue;
-    const target = new Date(now);
-    target.setHours(hh, mm, 0, 0);
-    if (target.getTime() <= now.getTime()) {
-      target.setDate(target.getDate() + 1);
-    }
-    const diff = target.getTime() - now.getTime();
-    if (diff < bestDiffMs) {
-      bestDiffMs = diff;
-      bestReminder = r;
-    }
-  }
-
-  if (!bestReminder) return null;
-  const totalSec = Math.max(0, Math.floor(bestDiffMs / 1000));
-  const hrs = Math.floor(totalSec / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  return {
-    label: bestReminder.label,
-    nextTime: bestReminder.time,
-    countdown: `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`,
-  };
-}
 
 export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   selectedDate,
@@ -299,10 +299,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   onBulkLogDoses,
   visibility = DEFAULT_FEATURE_VISIBILITY.meds,
 }) => {
+  const todayISO = formatLocalDateISO(new Date());
   const [query, setQuery] = useState('');
   const [selectedName, setSelectedName] = useState('');
   const [dosageAmount, setDosageAmount] = useState('');
   const [dosageUnit, setDosageUnit] = useState<DosageUnit>('mg');
+  const [dosageQuantity, setDosageQuantity] = useState('');
+  const [dosageTime, setDosageTime] = useState('');
   const [treatmentCategory, setTreatmentCategory] = useState<TreatmentCategory>('prescription');
   const [treatmentRoute, setTreatmentRoute] = useState<TreatmentRoute>('oral_pill');
   const [treatmentCadence, setTreatmentCadence] = useState<TreatmentCadence>('daily');
@@ -311,14 +314,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [cycleDaysInput, setCycleDaysInput] = useState('');
   const [scheduleDetailsExpanded, setScheduleDetailsExpanded] = useState(false);
   const [editingDoseId, setEditingDoseId] = useState<string | null>(null);
+  const [editingDoseQtyDraft, setEditingDoseQtyDraft] = useState<string>('');
   const [relief, setRelief] = useState<SymptomReliefOption>('too_soon');
   const [showDropdown, setShowDropdown] = useState(false);
   const [catalogCategoryFilter, setCatalogCategoryFilter] = useState<'All' | MedicationCategory>('All');
-  const [regimenNotice, setRegimenNotice] = useState<string | null>(null);
+  const [regimenNotice, setRegimenNotice] = useState<DoseLogConfirmation | null>(null);
   const [editingRegimenId, setEditingRegimenId] = useState<string | null>(null);
   const [regimenEditName, setRegimenEditName] = useState('');
   const [regimenEditAmount, setRegimenEditAmount] = useState('');
   const [regimenEditUnit, setRegimenEditUnit] = useState<DosageUnit>('mg');
+  const [regimenEditQuantity, setRegimenEditQuantity] = useState('');
   const [regimenEditCategory, setRegimenEditCategory] =
     useState<TreatmentCategory>('prescription');
   const [regimenEditRoute, setRegimenEditRoute] =
@@ -329,8 +334,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [regimenEditIntervalDays, setRegimenEditIntervalDays] = useState('14');
   const [regimenEditCycleDays, setRegimenEditCycleDays] = useState('');
   const [regimenEditError, setRegimenEditError] = useState<string | null>(null);
+  const [regimenDailyTime, setRegimenDailyTime] = useState('');
+  const [regimenLogQuantities, setRegimenLogQuantities] = useState<Record<string, string>>({});
+  const [regimenLogTimes, setRegimenLogTimes] = useState<Record<string, string>>({});
   const [quickDropdownKey, setQuickDropdownKey] = useState<string>('');
-  const [quickLogConfirmation, setQuickLogConfirmation] = useState<string | null>(null);
+  const [quickDropdownQuantity, setQuickDropdownQuantity] = useState<string>('');
+  const [quickDropdownTime, setQuickDropdownTime] = useState<string>('');
+  const [quickLogQuantities, setQuickLogQuantities] = useState<Record<string, string>>({});
+  const [quickLogTimes, setQuickLogTimes] = useState<Record<string, string>>({});
+  const [quickLogConfirmation, setQuickLogConfirmation] = useState<DoseLogConfirmation | null>(null);
 
   // Uniform accordion expansion state matching PainPelvicTab
   const [loggedDosesExpanded, setLoggedDosesExpanded] = useState<boolean>(true);
@@ -339,7 +351,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [remindersExpanded, setRemindersExpanded] = useState<boolean>(reminders.length > 0);
 
   // Reminder states
+  const [newReminderMode, setNewReminderMode] = useState<ReminderScheduleMode>('fixed_time');
   const [newReminderTime, setNewReminderTime] = useState('09:00');
+  const [newReminderRepeatRule, setNewReminderRepeatRule] =
+    useState<ReminderRepeatRule>('daily');
+  const [newReminderIntervalDays, setNewReminderIntervalDays] = useState('2');
+  const [newReminderAnchorDate, setNewReminderAnchorDate] = useState(todayISO);
+  const [newIntervalHours, setNewIntervalHours] = useState('6');
+  const [newIntervalMinutes, setNewIntervalMinutes] = useState('0');
+  const [newIntervalStartMode, setNewIntervalStartMode] = useState<'now' | 'custom_today'>('now');
+  const [newIntervalStartTime, setNewIntervalStartTime] = useState('');
   const [newReminderLabel, setNewReminderLabel] = useState('');
   const [reminderError, setReminderError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
@@ -348,16 +369,18 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   // Bulk Log Doses modal states
   const [showBulkLogModal, setShowBulkLogModal] = useState(false);
   const [bulkSelectedKeys, setBulkSelectedKeys] = useState<string[]>([]);
+  const [bulkQuantities, setBulkQuantities] = useState<Record<string, string>>({});
   const [bulkCustomName, setBulkCustomName] = useState('');
   const [bulkCustomAmount, setBulkCustomAmount] = useState('');
   const [bulkCustomUnit, setBulkCustomUnit] = useState<DosageUnit>('mg');
+  const [bulkCustomQuantity, setBulkCustomQuantity] = useState('');
   const [bulkCustomCategory, setBulkCustomCategory] = useState<TreatmentCategory>('prescription');
   const [bulkDateMode, setBulkDateMode] = useState<'range' | 'multiple'>('range');
   const [bulkStartDate, setBulkStartDate] = useState(selectedDate);
   const [bulkEndDate, setBulkEndDate] = useState(selectedDate);
   const [bulkPickedDates, setBulkPickedDates] = useState<string[]>([selectedDate]);
   const [bulkDateInput, setBulkDateInput] = useState(selectedDate);
-  const [bulkDoseTime, setBulkDoseTime] = useState('09:00');
+  const [bulkDoseTime, setBulkDoseTime] = useState('');
   const [bulkRelief, setBulkRelief] = useState<SymptomReliefOption>('too_soon');
   const [bulkSkipDuplicates, setBulkSkipDuplicates] = useState(true);
   const [bulkError, setBulkError] = useState<string | null>(null);
@@ -382,18 +405,34 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
   useEffect(() => {
     if (!quickLogConfirmation) return;
-    const timer = window.setTimeout(() => setQuickLogConfirmation(null), 8000);
+    const delayMs = quickLogConfirmation.matchingTimer ? 12000 : 8000;
+    const timer = window.setTimeout(() => setQuickLogConfirmation(null), delayMs);
     return () => window.clearTimeout(timer);
   }, [quickLogConfirmation]);
 
-  const todayISO = formatLocalDateISO(new Date());
+  const nowMs = useMemo(() => Date.now() + tick * 0, [tick]);
 
-  const makeCurrentDoseTimestamp = (offsetMinutes = 0): string => {
-    const target = new Date(Date.now() - offsetMinutes * 60000);
-    if (selectedDate === todayISO) {
-      return target.toISOString();
-    }
-    return buildTimestampForDate(selectedDate, target.getHours(), target.getMinutes());
+  const buildDoseLogConfirmation = (
+    message: string,
+    loggedMedicationNames?: string | string[]
+  ): DoseLogConfirmation => {
+    if (!loggedMedicationNames) return { message };
+    const matched = findMatchingActiveIntervalTimer(
+      reminders,
+      loggedMedicationNames,
+      nowMs
+    );
+    if (!matched) return { message };
+    const matchedStatus = getReminderCountdownStatus(matched, nowMs);
+    return {
+      message,
+      matchingTimer: {
+        id: matched.id,
+        label: matched.label,
+        scheduleLabel: formatReminderRepeatRuleLabel(matched),
+        isOverdue: matchedStatus.isOverdue,
+      },
+    };
   };
 
   const normalizedSelectedDateMeds = useMemo(() => {
@@ -502,12 +541,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       const cadence: TreatmentCadence =
         item.cadence ?? (item.regimenType === 'prn' ? 'as_needed' : 'daily');
       const key = buildQuickLogCandidateKey(name, dosage, category, route);
+      const defaultQuantity = normalizeMedicationQuantity(item.quantity);
       const candidate: QuickLogCandidate = {
         key,
         name,
         dosageMg: dosage,
         dosageAmount: amount,
         dosageUnit: unit,
+        defaultQuantity,
         regimenType: item.regimenType,
         category,
         route,
@@ -562,6 +603,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           dosageMg: dosage,
           dosageAmount: amount,
           dosageUnit: unit,
+          defaultQuantity: undefined,
           regimenType: regType,
           category,
           route,
@@ -620,6 +662,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         dosageMg: dosage,
         dosageAmount: amount,
         dosageUnit: unit,
+        defaultQuantity: undefined,
         regimenType: regType,
         category,
         route,
@@ -694,15 +737,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       setQuickDropdownKey('');
       return;
     }
-    if (!allExistingCandidates.some((c) => c.key === quickDropdownKey)) {
+    const found = allExistingCandidates.find((c) => c.key === quickDropdownKey);
+    if (!found) {
       setQuickDropdownKey(allExistingCandidates[0].key);
     }
   }, [allExistingCandidates, quickDropdownKey]);
 
-  const nextCountdown = useMemo(
-    () => computeNextReminderCountdown(reminders),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [reminders, tick]
+  const nextReminderSummary = useMemo(
+    () => computeNextReminderSummary(reminders, nowMs),
+    [reminders, nowMs]
   );
 
   const filteredCatalog = useMemo(() => {
@@ -808,16 +851,25 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setShowDropdown(false);
   };
 
-  const handleQuickLogCandidate = (candidate: QuickLogCandidate) => {
-    const timestamp = makeCurrentDoseTimestamp(0);
+  const handleQuickLogCandidate = (
+    candidate: QuickLogCandidate,
+    overrideQuantity?: number | string,
+    overrideTimeHHMM?: string
+  ) => {
+    const timestamp = buildOptionalDoseTimestamp(selectedDate, overrideTimeHHMM);
     const isBreakthrough =
       candidate.regimenType === 'prn' || candidate.category === 'as_needed';
+    const resolvedQty =
+      typeof overrideQuantity === 'string'
+        ? parseOptionalQuantityInput(overrideQuantity)
+        : normalizeMedicationQuantity(overrideQuantity);
     const entry: LoggedMedication = {
       id: `med-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name: candidate.name,
       dosageMg: candidate.dosageMg,
       dosageAmount: candidate.dosageAmount,
       dosageUnit: candidate.dosageUnit,
+      quantity: resolvedQty,
       relief: 'too_soon',
       regimenType: isBreakthrough ? 'prn' : 'daily',
       isBreakthrough,
@@ -830,9 +882,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       timestamp,
     };
     onChangeMedications([...normalizedSelectedDateMeds, entry]);
+    const formattedDose = formatDoseSummaryWithQuantity(entry);
     const formattedTime = formatDoseTime12h(timestamp);
     setQuickLogConfirmation(
-      `Logged ${candidate.name}${candidate.dosageMg ? ` (${candidate.dosageMg})` : ''} at ${formattedTime}`
+      buildDoseLogConfirmation(
+        `Logged ${candidate.name}${formattedDose ? ` (${formattedDose})` : ''}${
+          formattedTime ? ` at ${formattedTime}` : ''
+        } for ${selectedDate}`,
+        candidate.name
+      )
     );
   };
 
@@ -864,18 +922,18 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         onChangeHiddenQuickLogKeys([...hiddenQuickLogKeys, candidate.key]);
       }
 
-      setQuickLogConfirmation(
-        `Removed ${label} from Quick-Log and Saved Active Regimen. Historical logs are preserved.`
-      );
+      setQuickLogConfirmation({
+        message: `Removed ${label} from Quick-Log and Saved Active Regimen. Historical logs are preserved.`,
+      });
       return;
     }
 
     if (onChangeHiddenQuickLogKeys && !hiddenQuickLogKeySet.has(candidate.key)) {
       onChangeHiddenQuickLogKeys([...hiddenQuickLogKeys, candidate.key]);
     }
-    setQuickLogConfirmation(
-      `Hid ${label} from Quick-Log. Past logged doses remain saved.`
-    );
+    setQuickLogConfirmation({
+      message: `Hid ${label} from Quick-Log. Past logged doses remain saved.`,
+    });
   };
 
   const parsedIntervalHours = useMemo(() => {
@@ -893,10 +951,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     [dosageAmount, dosageUnit]
   );
 
+  const currentDoseQuantity = useMemo(
+    () => parseOptionalQuantityInput(dosageQuantity),
+    [dosageQuantity]
+  );
+
   const handleAddMedication = () => {
     const nameToUse = (selectedName || query).trim();
     if (!nameToUse) return;
-    const timestamp = makeCurrentDoseTimestamp(0);
+    const timestamp = buildOptionalDoseTimestamp(selectedDate, dosageTime);
     const isBreakthrough =
       treatmentCategory === 'as_needed' || treatmentCadence === 'as_needed';
     const regimenType: MedicationRegimenType = isBreakthrough ? 'prn' : 'daily';
@@ -906,6 +969,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       dosageMg: currentComposedDosage,
       dosageAmount: dosageAmount.trim(),
       dosageUnit,
+      quantity: currentDoseQuantity,
       relief,
       regimenType,
       isBreakthrough,
@@ -927,13 +991,22 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     if (onChangeHiddenQuickLogKeys && hiddenQuickLogKeySet.has(addedKey)) {
       onChangeHiddenQuickLogKeys(hiddenQuickLogKeys.filter((k) => k !== addedKey));
     }
+    const formattedDose = formatDoseSummaryWithQuantity(entry);
+    const formattedTime = formatDoseTime12h(timestamp);
     setQuickLogConfirmation(
-      `Logged ${nameToUse}${currentComposedDosage ? ` (${currentComposedDosage})` : ''} at ${formatDoseTime12h(timestamp)}`
+      buildDoseLogConfirmation(
+        `Logged ${nameToUse}${formattedDose ? ` (${formattedDose})` : ''}${
+          formattedTime ? ` at ${formattedTime}` : ''
+        } for ${selectedDate}`,
+        nameToUse
+      )
     );
     setQuery('');
     setSelectedName('');
     setDosageAmount('');
     setDosageUnit('mg');
+    setDosageQuantity('');
+    setDosageTime('');
     setTreatmentCategory('prescription');
     setTreatmentRoute('oral_pill');
     setTreatmentCadence('daily');
@@ -951,7 +1024,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const handleUpdateDoseAmountAndUnit = (
     id: string,
     nextAmount: string,
-    nextUnit: DosageUnit
+    nextUnit: DosageUnit,
+    nextQuantity?: number
   ) => {
     const nextDosageMg = composeDosageString(nextAmount, nextUnit);
     onChangeMedications(
@@ -962,6 +1036,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               dosageAmount: nextAmount,
               dosageUnit: nextUnit,
               dosageMg: nextDosageMg,
+              quantity: nextQuantity,
             }
           : m
       )
@@ -992,17 +1067,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     );
   };
 
-  const handleApplyDoseOffset = (id: string, offsetMinutes: number) => {
-    const nextTimestamp = makeCurrentDoseTimestamp(offsetMinutes);
-    onChangeMedications(
-      normalizedSelectedDateMeds.map((m) =>
-        m.id === id ? { ...m, timestamp: nextTimestamp } : m
-      )
-    );
-  };
-
   const handleCustomDoseDateTimeChange = (id: string, dateTimeLocal: string) => {
-    if (!dateTimeLocal) return;
+    if (!dateTimeLocal.trim()) {
+      onChangeMedications(
+        normalizedSelectedDateMeds.map((m) =>
+          m.id === id ? { ...m, timestamp: undefined } : m
+        )
+      );
+      return;
+    }
     const [datePart, timePart] = dateTimeLocal.split('T');
     if (!datePart || !timePart || !/^\d{4}-\d{2}-\d{2}$/.test(datePart)) return;
     const [hh, mm] = timePart.split(':').map(Number);
@@ -1035,6 +1108,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       route?: TreatmentRoute;
       dosageAmount?: string;
       dosageUnit?: DosageUnit;
+      quantity?: number;
       cadence?: TreatmentCadence;
       intervalHours?: number;
       intervalDays?: number;
@@ -1069,6 +1143,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         route,
         dosageAmount: details?.dosageAmount ?? parsed.dosageAmount,
         dosageUnit: unit,
+        quantity: normalizeMedicationQuantity(details?.quantity),
         cadence,
         intervalHours: cadence === 'hourly' ? details?.intervalHours : undefined,
         intervalDays: cadence === 'interval' ? details?.intervalDays : undefined,
@@ -1096,6 +1171,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     const parsed = parseDosageAmountAndUnit(item.dosageMg);
     const initialAmount = (item.dosageAmount ?? parsed.dosageAmount).trim();
     const initialUnit = item.dosageUnit ?? parsed.dosageUnit;
+    const initialQuantity = normalizeMedicationQuantity(item.quantity);
     const initialCategory = resolveTreatmentCategory({
       category: item.category,
       regimenType: item.regimenType,
@@ -1114,6 +1190,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setRegimenEditName(item.name);
     setRegimenEditAmount(initialAmount);
     setRegimenEditUnit(initialUnit);
+    setRegimenEditQuantity(initialQuantity !== undefined ? String(initialQuantity) : '');
     setRegimenEditCategory(initialCategory);
     setRegimenEditRoute(initialRoute);
     setRegimenEditCadence(initialCadence);
@@ -1144,6 +1221,17 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     if (!trimmedName) {
       setRegimenEditError('Enter a medication or treatment name.');
       return;
+    }
+
+    let nextQuantity: number | undefined = undefined;
+    const trimmedQty = regimenEditQuantity.trim();
+    if (trimmedQty !== '') {
+      const parsedQtyRaw = Number(trimmedQty.replace(/,/g, '.'));
+      if (!Number.isFinite(parsedQtyRaw) || parsedQtyRaw <= 0) {
+        setRegimenEditError('Enter a valid quantity greater than 0, or leave blank.');
+        return;
+      }
+      nextQuantity = Math.round(parsedQtyRaw * 1000) / 1000;
     }
 
     let nextIntervalHours: number | undefined;
@@ -1183,6 +1271,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               dosageAmount: trimmedAmount,
               dosageUnit: regimenEditUnit,
               dosageMg: composedDosage,
+              quantity: nextQuantity,
               category: regimenEditCategory,
               route: regimenEditRoute,
               cadence: regimenEditCadence,
@@ -1196,11 +1285,17 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       )
     );
 
+    const summary = formatDoseSummaryWithQuantity({
+      dosageAmount: trimmedAmount,
+      dosageUnit: regimenEditUnit,
+      dosageMg: composedDosage,
+      quantity: nextQuantity,
+    });
     setEditingRegimenId(null);
     setRegimenEditError(null);
-    setRegimenNotice(
-      `Updated ${trimmedName}${composedDosage ? ` (${composedDosage})` : ''} in Saved Active Regimen. Existing logged doses remain unchanged.`
-    );
+    setRegimenNotice({
+      message: `Updated ${trimmedName}${summary ? ` (${summary})` : ''} in Saved Active Regimen. Existing logged doses remain unchanged.`,
+    });
   };
 
   const handleLogAllDailyRegimen = () => {
@@ -1208,11 +1303,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       r.cadence ? r.cadence === 'daily' : r.regimenType === 'daily'
     );
     if (dailyItems.length === 0) {
-      setRegimenNotice('Pin at least one Daily treatment to use Log All Daily.');
+      setRegimenNotice({
+        message: 'Pin at least one Daily treatment to use Log All Daily.',
+      });
       return;
     }
 
-    const timestamp = makeCurrentDoseTimestamp(0);
+    const timestamp = buildOptionalDoseTimestamp(selectedDate, regimenDailyTime);
     const toAdd: LoggedMedication[] = [];
     for (const item of dailyItems) {
       const alreadyLogged = normalizedSelectedDateMeds.some(
@@ -1240,6 +1337,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           dosageMg: item.dosageMg,
           dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
           dosageUnit: unit,
+          quantity: normalizeMedicationQuantity(item.quantity),
           relief: 'too_soon',
           regimenType: 'daily',
           isBreakthrough: false,
@@ -1255,43 +1353,155 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     }
 
     if (toAdd.length === 0) {
-      setRegimenNotice(`All ${dailyItems.length} daily treatments are already logged for ${selectedDate}.`);
+      setRegimenNotice({
+        message: `All ${dailyItems.length} daily treatments are already logged for ${selectedDate}.`,
+      });
       return;
     }
 
     onChangeMedications([...normalizedSelectedDateMeds, ...toAdd]);
-    setRegimenNotice(`Logged ${toAdd.length} daily treatment${toAdd.length > 1 ? 's' : ''} for ${selectedDate}.`);
+    const formattedTime = formatDoseTime12h(timestamp);
+    const confirmation = buildDoseLogConfirmation(
+      `Logged ${toAdd.length} daily treatment${toAdd.length > 1 ? 's' : ''}${
+        formattedTime ? ` at ${formattedTime}` : ''
+      } for ${selectedDate}.`,
+      toAdd.map((m) => m.name)
+    );
+    setRegimenNotice(confirmation);
+    setQuickLogConfirmation(confirmation);
+    setRegimenDailyTime('');
   };
 
   const handleAddReminder = () => {
     setReminderError(null);
-    if (!newReminderTime) return;
-
-    const normalizedLabel = newReminderLabel.trim() || 'Daily Dose';
-    const duplicateExists = reminders.some(
-      (r) =>
-        r.time.trim() === newReminderTime.trim() &&
-        r.label.trim().toLowerCase() === normalizedLabel.toLowerCase()
-    );
-    if (duplicateExists) {
-      setReminderError('Reminder already exists for this time');
-      return;
-    }
-
     const id = `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const usedIds = new Set<number>(
       reminders
         .map((r) => r.notificationId)
         .filter((nid): nid is number => typeof nid === 'number' && nid > 0)
     );
-    const time = newReminderTime.trim();
+
+    if (newReminderMode === 'interval') {
+      const parsedHours = Number.parseInt(newIntervalHours.trim() || '0', 10);
+      const parsedMins = Number.parseInt(newIntervalMinutes.trim() || '0', 10);
+      if (
+        !Number.isFinite(parsedHours) ||
+        !Number.isFinite(parsedMins) ||
+        parsedHours < 0 ||
+        parsedMins < 0
+      ) {
+        setReminderError('Enter valid non-negative hours and minutes.');
+        return;
+      }
+      const totalMinutes = parsedHours * 60 + parsedMins;
+      if (totalMinutes < 1 || totalMinutes > 10080) {
+        setReminderError('Enter an interval between 1 minute and 7 days (168 hours).');
+        return;
+      }
+
+      let anchorTimestampMs = Date.now();
+      if (newIntervalStartMode === 'custom_today') {
+        const parsedStart = parseHHMM(newIntervalStartTime);
+        if (!parsedStart) {
+          setReminderError('Pick a start time for today, or switch to Start Now.');
+          return;
+        }
+        const customMs = parseDoseTimestampMs(newIntervalStartTime, todayISO);
+        if (customMs === null) {
+          setReminderError('Enter a valid start time.');
+          return;
+        }
+        anchorTimestampMs = customMs;
+      }
+
+      const intervalLabel = formatIntervalDurationLabel(totalMinutes);
+      const normalizedLabel = newReminderLabel.trim() || `${intervalLabel} Timer`;
+      const duplicateExists = reminders.some(
+        (r) =>
+          resolveReminderScheduleMode(r) === 'interval' &&
+          r.intervalMinutes === totalMinutes &&
+          r.label.trim().toLowerCase() === normalizedLabel.toLowerCase()
+      );
+      if (duplicateExists) {
+        setReminderError('An interval timer with this duration and label already exists.');
+        return;
+      }
+
+      const firstDueTime = formatDoseTime24h(
+        new Date(anchorTimestampMs + totalMinutes * 60_000).toISOString()
+      );
+      const item: MedicationReminder = {
+        id,
+        time: firstDueTime || '09:00',
+        label: normalizedLabel,
+        enabled: true,
+        scheduleMode: 'interval',
+        intervalMinutes: totalMinutes,
+        anchorTimestampMs,
+        notificationId: computeReminderNotificationId(
+          {
+            id,
+            time: firstDueTime || '09:00',
+            label: normalizedLabel,
+            scheduleMode: 'interval',
+            intervalMinutes: totalMinutes,
+          },
+          usedIds
+        ),
+      };
+      onChangeReminders([...reminders, item]);
+      setNewReminderLabel('');
+      setNewIntervalStartTime('');
+      return;
+    }
+
+    const parsedClock = parseHHMM(newReminderTime);
+    if (!parsedClock) {
+      setReminderError('Choose a valid clock time.');
+      return;
+    }
+
+    let repeatIntervalDays: number | undefined;
+    let repeatAnchorDate: string | undefined;
+    if (newReminderRepeatRule === 'interval_days') {
+      const parsedDays = Number.parseInt(newReminderIntervalDays.trim(), 10);
+      if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+        setReminderError('Enter a day interval between 1 and 365.');
+        return;
+      }
+      repeatIntervalDays = parsedDays;
+      repeatAnchorDate = /^\d{4}-\d{2}-\d{2}$/.test(newReminderAnchorDate)
+        ? newReminderAnchorDate
+        : todayISO;
+    }
+
+    const normalizedLabel = newReminderLabel.trim() || 'Daily Dose';
+    const time = `${String(parsedClock.hours).padStart(2, '0')}:${String(
+      parsedClock.minutes
+    ).padStart(2, '0')}`;
+    const duplicateExists = reminders.some(
+      (r) =>
+        resolveReminderScheduleMode(r) === 'fixed_time' &&
+        resolveReminderRepeatRule(r) === newReminderRepeatRule &&
+        r.time.trim() === time &&
+        r.label.trim().toLowerCase() === normalizedLabel.toLowerCase()
+    );
+    if (duplicateExists) {
+      setReminderError('Reminder already exists for this time and schedule.');
+      return;
+    }
+
     const item: MedicationReminder = {
       id,
       time,
       label: normalizedLabel,
       enabled: true,
+      scheduleMode: 'fixed_time',
+      repeatRule: newReminderRepeatRule,
+      repeatIntervalDays,
+      repeatAnchorDate,
       notificationId: computeReminderNotificationId(
-        { id, time, label: normalizedLabel },
+        { id, time, label: normalizedLabel, scheduleMode: 'fixed_time' },
         usedIds
       ),
     };
@@ -1308,6 +1518,44 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setReminderError(null);
     onChangeReminders(
       reminders.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r))
+    );
+  };
+
+  const handleRestartIntervalTimer = (id: string) => {
+    setReminderError(null);
+    const now = Date.now();
+    onChangeReminders(
+      reminders.map((r) => (r.id === id ? restartIntervalReminder(r, now) : r))
+    );
+  };
+
+  const handleRestartMatchingTimerFromBanner = (
+    timer: NonNullable<DoseLogConfirmation['matchingTimer']>,
+    target: 'quick' | 'regimen'
+  ) => {
+    handleRestartIntervalTimer(timer.id);
+    const nextNotice: DoseLogConfirmation = {
+      message: `Restarted "${timer.label}" (${timer.scheduleLabel}) from now.`,
+    };
+    if (target === 'regimen') {
+      setRegimenNotice(nextNotice);
+    } else {
+      setQuickLogConfirmation(nextNotice);
+    }
+  };
+
+  const handleSnoozeReminder = (id: string, snoozeMinutes = 15) => {
+    setReminderError(null);
+    const now = Date.now();
+    onChangeReminders(
+      reminders.map((r) => (r.id === id ? snoozeReminder(r, snoozeMinutes, now) : r))
+    );
+  };
+
+  const handleClearReminderSnooze = (id: string) => {
+    setReminderError(null);
+    onChangeReminders(
+      reminders.map((r) => (r.id === id ? clearReminderSnooze(r) : r))
     );
   };
 
@@ -1335,14 +1583,37 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   ).length;
   const activeRemindersCount = reminders.filter((r) => r.enabled).length;
   const sortedReminders = useMemo(
-    () =>
-      [...reminders].sort((a, b) => {
-        const timeCmp = a.time.localeCompare(b.time);
-        return timeCmp !== 0 ? timeCmp : a.label.localeCompare(b.label);
-      }),
-    [reminders]
+    () => sortRemindersByNextDue(reminders, nowMs),
+    [reminders, nowMs]
   );
-  const nowMs = Date.now() + tick * 0;
+
+  const intervalPreviewStatus = useMemo(() => {
+    if (newReminderMode !== 'interval') return null;
+    const h = Number.parseInt(newIntervalHours.trim() || '0', 10);
+    const m = Number.parseInt(newIntervalMinutes.trim() || '0', 10);
+    if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || m < 0) return null;
+    const totalMins = h * 60 + m;
+    if (totalMins < 1 || totalMins > 10080) return null;
+    let anchor = nowMs;
+    if (newIntervalStartMode === 'custom_today') {
+      const parsedMs = parseDoseTimestampMs(newIntervalStartTime, todayISO);
+      if (parsedMs === null) return null;
+      anchor = parsedMs;
+    }
+    const dueMs = anchor + totalMins * 60_000;
+    return {
+      intervalLabel: formatIntervalDurationLabel(totalMins),
+      dueClock: formatDueClockLabel(dueMs, nowMs),
+    };
+  }, [
+    newIntervalHours,
+    newIntervalMinutes,
+    newIntervalStartMode,
+    newIntervalStartTime,
+    newReminderMode,
+    nowMs,
+    todayISO,
+  ]);
   const selectedDropdownCandidate = allExistingCandidates.find(
     (c) => c.key === quickDropdownKey
   );
@@ -1389,22 +1660,19 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         ? regimenKeys
         : allExistingCandidates.slice(0, 1).map((c) => c.key);
 
-    const now = new Date();
-    const defaultTime = `${String(now.getHours()).padStart(2, '0')}:${String(
-      now.getMinutes()
-    ).padStart(2, '0')}`;
-
     setBulkSelectedKeys(initialKeys);
+    setBulkQuantities({});
     setBulkCustomName('');
     setBulkCustomAmount('');
     setBulkCustomUnit('mg');
+    setBulkCustomQuantity('');
     setBulkCustomCategory('prescription');
     setBulkDateMode('range');
     setBulkStartDate(selectedDate);
     setBulkEndDate(selectedDate);
     setBulkPickedDates([selectedDate]);
     setBulkDateInput(selectedDate);
-    setBulkDoseTime(defaultTime);
+    setBulkDoseTime('');
     setBulkRelief('too_soon');
     setBulkSkipDuplicates(true);
     setBulkError(null);
@@ -1456,6 +1724,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         dosageMg: c.dosageMg,
         dosageAmount: c.dosageAmount,
         dosageUnit: c.dosageUnit,
+        quantity: parseOptionalQuantityInput(bulkQuantities[c.key] ?? ''),
         regimenType: c.regimenType,
         category: c.category,
         route: c.route,
@@ -1475,6 +1744,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         dosageMg: customDosage,
         dosageAmount: bulkCustomAmount.trim(),
         dosageUnit: bulkCustomUnit,
+        quantity: parseOptionalQuantityInput(bulkCustomQuantity),
         regimenType: isAsNeeded ? 'prn' : 'daily',
         category: bulkCustomCategory,
         route: resolveTreatmentRoute({
@@ -1503,22 +1773,25 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
       setShowBulkLogModal(false);
       if (result.addedDosesCount === 0 && result.skippedDosesCount > 0) {
-        setQuickLogConfirmation(
-          `All selected treatments were already logged across ${resolvedBulkDates.length} ${
+        setQuickLogConfirmation({
+          message: `All selected treatments were already logged across ${resolvedBulkDates.length} ${
             resolvedBulkDates.length === 1 ? 'day' : 'days'
-          }. Existing entries were preserved.`
-        );
+          }. Existing entries were preserved.`,
+        });
       } else if (result.addedDosesCount > 0) {
         const skippedNote =
           result.skippedDosesCount > 0
             ? ` (${result.skippedDosesCount} already logged skipped)`
             : '';
         setQuickLogConfirmation(
-          `Bulk logged ${result.addedDosesCount} ${
-            result.addedDosesCount === 1 ? 'dose' : 'doses'
-          } across ${result.updatedDaysCount} ${
-            result.updatedDaysCount === 1 ? 'day' : 'days'
-          }${skippedNote}.`
+          buildDoseLogConfirmation(
+            `Bulk logged ${result.addedDosesCount} ${
+              result.addedDosesCount === 1 ? 'dose' : 'doses'
+            } across ${result.updatedDaysCount} ${
+              result.updatedDaysCount === 1 ? 'day' : 'days'
+            }${skippedNote}.`,
+            selectedTemplates.map((t) => t.name)
+          )
         );
       }
     } finally {
@@ -1561,7 +1834,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                 )}
               </div>
               <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                Tap any med to stamp current time automatically for {selectedDate}
+                Enter time and/or quantity if desired, then tap to log for {selectedDate}
               </p>
             </div>
           </div>
@@ -1608,27 +1881,62 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           </div>
         )}
 
-        {/* Confirmation Badge on 1-Tap Log */}
+        {/* Confirmation Badge on Dose Log + Optional Interval Timer Restart Offer */}
         {quickLogConfirmation && (
           <div
             role="status"
             aria-live="polite"
-            className="rounded-xl px-3 py-2.5 flex items-center gap-2 border text-xs font-semibold"
+            className="rounded-xl px-3 py-2.5 flex flex-col gap-2 border text-xs"
             style={{
               backgroundColor: 'var(--accent-soft-bg)',
               borderColor: 'var(--accent-primary)',
               color: 'var(--accent-text)',
             }}
           >
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>{quickLogConfirmation}</span>
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0 font-semibold">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-snug">{quickLogConfirmation.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickLogConfirmation(null)}
+                aria-label="Dismiss confirmation"
+                className="min-h-[36px] min-w-[36px] -my-1.5 -mr-1.5 rounded-lg flex items-center justify-center text-[var(--accent-text)] opacity-75 hover:opacity-100 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {quickLogConfirmation.matchingTimer && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--accent-border)]">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  Matching active timer: {quickLogConfirmation.matchingTimer.label} (
+                  {quickLogConfirmation.matchingTimer.scheduleLabel}
+                  {quickLogConfirmation.matchingTimer.isOverdue ? ' · overdue' : ''})
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleRestartMatchingTimerFromBanner(
+                      quickLogConfirmation.matchingTimer!,
+                      'quick'
+                    )
+                  }
+                  className="min-h-[44px] px-3 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 active:scale-[0.98] transition-transform"
+                  style={{ backgroundColor: 'var(--accent-primary)' }}
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span>Restart &ldquo;{quickLogConfirmation.matchingTimer.label}&rdquo; Now</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 
-        {/* 1-Tap Medication & Treatment Pills (Regimen + Past 14 Days) */}
+        {/* 1-Tap Medication & Treatment Cards (Regimen + Past 14 Days) */}
         {quickLogCandidates.length === 0 ? (
           <div className="rounded-xl p-3 bg-[var(--bg-subtle)] text-xs text-[var(--text-muted)]">
-            Add a medication, vitamin, or treatment below to unlock 1-tap dose buttons here.
+            Add a medication, vitamin, or treatment below to unlock quick-log dose buttons here.
           </div>
         ) : (
           <div className="flex flex-wrap gap-2">
@@ -1646,67 +1954,138 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       cand.intervalHours
                     )
                   : '';
+              const rawQtyStr = quickLogQuantities[cand.key] ?? '';
+              const rawTimeStr = quickLogTimes[cand.key] ?? '';
+              const activeQty = parseOptionalQuantityInput(rawQtyStr);
+              const dosePreview = formatDoseSummaryWithQuantity({
+                dosageAmount: cand.dosageAmount,
+                dosageUnit: cand.dosageUnit,
+                dosageMg: cand.dosageMg,
+                quantity: activeQty,
+              });
               const itemLabel = `${cand.name}${cand.dosageMg ? ` (${cand.dosageMg})` : ''}`;
               return (
                 <div
                   key={cand.key}
-                  className="min-h-[46px] rounded-xl border flex items-stretch overflow-hidden"
+                  className="w-full sm:w-auto sm:flex-1 sm:min-w-[270px] rounded-xl border flex flex-col overflow-hidden"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--accent-border)',
                   }}
                 >
-                  <button
-                    type="button"
-                    onClick={() => handleQuickLogCandidate(cand)}
-                    className="min-h-[46px] pl-3 pr-2.5 py-2 text-left transition-transform active:scale-[0.98] flex items-center gap-2 min-w-0"
-                  >
-                    <span
-                      className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-white"
-                      style={{ backgroundColor: 'var(--accent-primary)' }}
+                  <div className="flex items-stretch">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleQuickLogCandidate(cand, rawQtyStr, rawTimeStr);
+                        setQuickLogQuantities((prev) => ({
+                          ...prev,
+                          [cand.key]: '',
+                        }));
+                        setQuickLogTimes((prev) => ({
+                          ...prev,
+                          [cand.key]: '',
+                        }));
+                      }}
+                      className="flex-1 min-h-[46px] pl-3 pr-2.5 py-2 text-left transition-transform active:scale-[0.98] flex items-center gap-2 min-w-0"
                     >
-                      <Plus className="w-3.5 h-3.5" />
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-xs font-semibold text-[var(--text-primary)]">
-                          {cand.name}
-                        </span>
-                        <span
-                          className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
-                          style={{
-                            backgroundColor: 'var(--accent-soft-bg)',
-                            color: 'var(--accent-text)',
-                          }}
-                        >
-                          {badgeLabel}
-                        </span>
+                      <span
+                        className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 text-white"
+                        style={{ backgroundColor: 'var(--accent-primary)' }}
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                            {cand.name}
+                          </span>
+                          <span
+                            className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
+                            style={{
+                              backgroundColor: 'var(--accent-soft-bg)',
+                              color: 'var(--accent-text)',
+                            }}
+                          >
+                            {badgeLabel}
+                          </span>
+                        </div>
+                        {(dosePreview || sinceText || cadenceSummary) && (
+                          <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+                            {dosePreview || 'Standard'}
+                            {cadenceSummary ? ` · ${cadenceSummary}` : ''}
+                            {sinceText ? ` · ${sinceText}` : ''}
+                          </p>
+                        )}
                       </div>
-                      {(cand.dosageMg || sinceText || cadenceSummary) && (
-                        <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                          {cand.dosageMg || 'Standard'}
-                          {cadenceSummary ? ` · ${cadenceSummary}` : ''}
-                          {sinceText ? ` · ${sinceText}` : ''}
-                        </p>
-                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDismissQuickLogCandidate(cand);
+                      }}
+                      aria-label={`Remove ${itemLabel} from Quick-Log`}
+                      title={
+                        cand.isFromRegimen
+                          ? 'Unpin from Saved Regimen & remove from Quick-Log'
+                          : 'Hide from Quick-Log (keeps past logs)'
+                      }
+                      className="min-h-[46px] min-w-[44px] px-2 flex items-center justify-center border-l border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="px-2.5 py-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <label
+                        htmlFor={`quick-time-${cand.key}`}
+                        className="text-[10px] font-semibold text-[var(--text-muted)] shrink-0"
+                      >
+                        Time
+                      </label>
+                      <input
+                        id={`quick-time-${cand.key}`}
+                        type="time"
+                        aria-label={`Time for ${cand.name}`}
+                        value={rawTimeStr}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          setQuickLogTimes((prev) => ({
+                            ...prev,
+                            [cand.key]: e.target.value,
+                          }))
+                        }
+                        className="min-h-[36px] px-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
+                      />
                     </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleDismissQuickLogCandidate(cand);
-                    }}
-                    aria-label={`Remove ${itemLabel} from Quick-Log`}
-                    title={
-                      cand.isFromRegimen
-                        ? 'Unpin from Saved Regimen & remove from Quick-Log'
-                        : 'Hide from Quick-Log (keeps past logs)'
-                    }
-                    className="min-h-[46px] min-w-[44px] px-2 flex items-center justify-center border-l border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
+                    <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                      <label
+                        htmlFor={`quick-qty-${cand.key}`}
+                        className="text-[10px] font-semibold text-[var(--text-muted)] select-none"
+                      >
+                        Qty
+                      </label>
+                      <input
+                        id={`quick-qty-${cand.key}`}
+                        type="number"
+                        min="0.25"
+                        step="any"
+                        inputMode="decimal"
+                        placeholder="—"
+                        aria-label={`Quantity for ${cand.name}`}
+                        value={rawQtyStr}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          setQuickLogQuantities((prev) => ({
+                            ...prev,
+                            [cand.key]: e.target.value,
+                          }))
+                        }
+                        className="w-14 min-h-[36px] px-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums text-[var(--text-primary)]"
+                      />
+                    </div>
+                  </div>
                 </div>
               );
             })}
@@ -1715,12 +2094,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
         {/* Compact Dropdown Selector for Existing Medications */}
         {allExistingCandidates.length > 0 && (
-          <div className="flex items-center gap-2 pt-1">
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <select
               aria-label="Select existing treatment to quick-log"
               value={quickDropdownKey}
               onChange={(e) => setQuickDropdownKey(e.target.value)}
-              className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
+              className="flex-1 min-w-[160px] min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
             >
               {allExistingCandidates.map((c) => {
                 const badge = getCandidateBadgeLabel(c);
@@ -1733,18 +2112,62 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                 );
               })}
             </select>
-            <button
-              type="button"
-              disabled={!selectedDropdownCandidate}
-              onClick={() =>
-                selectedDropdownCandidate &&
-                handleQuickLogCandidate(selectedDropdownCandidate)
-              }
-              className="min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold shrink-0 whitespace-nowrap disabled:opacity-45 active:scale-[0.98] transition-transform"
-              style={{ backgroundColor: 'var(--accent-primary)' }}
-            >
-              Log Now
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0 ml-auto">
+              <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+                <label
+                  htmlFor="quick-dropdown-time"
+                  className="text-[11px] font-semibold text-[var(--text-muted)]"
+                >
+                  Time
+                </label>
+                <input
+                  id="quick-dropdown-time"
+                  type="time"
+                  aria-label="Time to quick-log"
+                  value={quickDropdownTime}
+                  onChange={(e) => setQuickDropdownTime(e.target.value)}
+                  className="min-h-[36px] px-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
+                />
+              </div>
+              <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+                <label
+                  htmlFor="quick-dropdown-qty"
+                  className="text-[11px] font-semibold text-[var(--text-muted)]"
+                >
+                  Qty
+                </label>
+                <input
+                  id="quick-dropdown-qty"
+                  type="number"
+                  min="0.25"
+                  step="any"
+                  inputMode="decimal"
+                  placeholder="—"
+                  aria-label="Quantity to quick-log"
+                  value={quickDropdownQuantity}
+                  onChange={(e) => setQuickDropdownQuantity(e.target.value)}
+                  className="w-12 min-h-[36px] px-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums text-[var(--text-primary)]"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={!selectedDropdownCandidate}
+                onClick={() => {
+                  if (!selectedDropdownCandidate) return;
+                  handleQuickLogCandidate(
+                    selectedDropdownCandidate,
+                    quickDropdownQuantity,
+                    quickDropdownTime
+                  );
+                  setQuickDropdownQuantity('');
+                  setQuickDropdownTime('');
+                }}
+                className="min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold shrink-0 whitespace-nowrap disabled:opacity-45 active:scale-[0.98] transition-transform"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                Log Dose
+              </button>
+            </div>
           </div>
         )}
 
@@ -1754,11 +2177,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               type="button"
               onClick={() => {
                 onChangeHiddenQuickLogKeys([]);
-                setQuickLogConfirmation(
-                  `Restored ${hiddenHistoryCount} hidden quick-log ${
+                setQuickLogConfirmation({
+                  message: `Restored ${hiddenHistoryCount} hidden quick-log ${
                     hiddenHistoryCount === 1 ? 'treatment' : 'treatments'
-                  }.`
-                );
+                  }.`,
+                });
               }}
               className="min-h-[44px] px-2.5 rounded-xl text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5"
             >
@@ -1803,6 +2226,51 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             </button>
 
             {loggedDosesExpanded &&
+              (() => {
+                const dailyTotals = computeDailyMedicationTotals(normalizedSelectedDateMeds);
+                const showDailyTotals = dailyTotals.some(
+                  (row) => row.doseCount > 1 || row.totalQuantity !== null
+                );
+                if (!showDailyTotals) return null;
+                return (
+                  <div
+                    className="rounded-xl p-3 border space-y-1.5"
+                    style={{
+                      backgroundColor: 'var(--accent-soft-bg)',
+                      borderColor: 'var(--accent-border)',
+                    }}
+                  >
+                    <p className="text-[11px] font-semibold text-[var(--accent-text)]">
+                      Daily Totals ({selectedDate})
+                    </p>
+                    <div className="space-y-1">
+                      {dailyTotals.map((row) => (
+                        <div
+                          key={row.key}
+                          className="flex items-center justify-between gap-2 text-xs tabular-nums"
+                        >
+                          <span className="font-medium text-[var(--text-primary)] truncate">
+                            {row.name}
+                          </span>
+                          <span className="font-semibold text-[var(--accent-text)] shrink-0">
+                            {row.totalDoseLabel ? `${row.totalDoseLabel} · ` : ''}
+                            {row.totalQuantity !== null
+                              ? `Qty ${formatQuantityNumber(row.totalQuantity)} · `
+                              : ''}
+                            {row.doseCount} {row.doseCount === 1 ? 'dose' : 'doses'}
+                            {row.quantifiedDoseCount > 0 &&
+                            row.quantifiedDoseCount < row.doseCount
+                              ? ` (${row.quantifiedDoseCount} with Qty)`
+                              : ''}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+            {loggedDosesExpanded &&
               normalizedSelectedDateMeds.map((m) => {
               const isBreakthrough = m.isBreakthrough === true || m.regimenType === 'prn';
               const currentRegimen: MedicationRegimenType = isBreakthrough ? 'prn' : 'daily';
@@ -1810,6 +2278,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               const parsed = parseDosageAmountAndUnit(m.dosageMg);
               const currentAmount = m.dosageAmount ?? parsed.dosageAmount;
               const currentUnit = m.dosageUnit ?? parsed.dosageUnit;
+              const currentQuantity = normalizeMedicationQuantity(m.quantity);
               const route = resolveTreatmentRoute({
                 route: m.route,
                 category,
@@ -1830,6 +2299,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                 route,
                 regimenType: currentRegimen,
                 isBreakthrough,
+              });
+              const formattedDose = formatDoseSummaryWithQuantity({
+                dosageAmount: currentAmount,
+                dosageUnit: currentUnit,
+                dosageMg: m.dosageMg,
+                quantity: currentQuantity,
               });
               const isEditingDose = editingDoseId === m.id;
 
@@ -1870,19 +2345,26 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       </div>
                       <button
                         type="button"
-                        onClick={() =>
-                          setEditingDoseId((prev) => (prev === m.id ? null : m.id))
-                        }
+                        onClick={() => {
+                          if (editingDoseId === m.id) {
+                            setEditingDoseId(null);
+                          } else {
+                            setEditingDoseId(m.id);
+                            setEditingDoseQtyDraft(
+                              currentQuantity !== undefined ? String(currentQuantity) : ''
+                            );
+                          }
+                        }}
                         className="text-left text-xs text-[var(--text-muted)] tabular-nums mt-0.5 hover:text-[var(--accent-text)] transition-colors"
                       >
                         <span className="underline decoration-dotted underline-offset-2">
-                          {m.dosageMg ? m.dosageMg : 'Adjust dose'}
+                          {formattedDose ? formattedDose : 'Edit dose & qty'}
                         </span>
                         {time12h
                           ? doseDateISO && doseDateISO !== selectedDate
                             ? ` · Taken ${doseDateISO} at ${time12h}`
                             : ` · Taken at ${time12h}`
-                          : ' · Date & time not set'}
+                          : ' · Time not set'}
                         {sinceLogged ? ` (${sinceLogged})` : ''}
                       </button>
                     </div>
@@ -1896,6 +2378,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                               route,
                               dosageAmount: currentAmount,
                               dosageUnit: currentUnit,
+                              quantity: currentQuantity,
                               cadence,
                               intervalHours: m.intervalHours,
                               intervalDays: m.intervalDays,
@@ -1924,72 +2407,164 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     </div>
                   </div>
 
-                  {/* Inline Dose Amount & Unit Editor when tapped */}
+                  {/* Inline Dose Amount, Unit & Quantity Editor when tapped */}
                   {isEditingDose && (
-                    <div className="p-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] flex items-center gap-2">
-                      <input
-                        type="text"
-                        aria-label={`Adjust dose amount for ${m.name}`}
-                        value={currentAmount}
-                        onChange={(e) =>
-                          handleUpdateDoseAmountAndUnit(m.id, e.target.value, currentUnit)
-                        }
-                        placeholder="Amount"
-                        className="flex-1 min-w-0 min-h-[38px] px-2.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
-                      />
-                      <select
-                        aria-label={`Adjust dose unit for ${m.name}`}
-                        value={currentUnit}
-                        onChange={(e) =>
-                          handleUpdateDoseAmountAndUnit(
-                            m.id,
-                            currentAmount,
-                            e.target.value as DosageUnit
-                          )
-                        }
-                        className="min-h-[38px] px-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
-                      >
-                        {DOSAGE_UNITS.map((u) => (
-                          <option key={u} value={u}>
-                            {u}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => setEditingDoseId(null)}
-                        className="min-h-[38px] px-3 rounded-lg text-white text-xs font-semibold shrink-0"
-                        style={{ backgroundColor: 'var(--accent-primary)' }}
-                      >
-                        Done
-                      </button>
+                    <div className="p-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--accent-border)] space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          aria-label={`Adjust dose amount for ${m.name}`}
+                          value={currentAmount}
+                          onChange={(e) =>
+                            handleUpdateDoseAmountAndUnit(
+                              m.id,
+                              e.target.value,
+                              currentUnit,
+                              currentQuantity
+                            )
+                          }
+                          placeholder="Dose"
+                          className="flex-1 min-w-[80px] min-h-[38px] px-2.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                        />
+                        <select
+                          aria-label={`Adjust dose unit for ${m.name}`}
+                          value={currentUnit}
+                          onChange={(e) =>
+                            handleUpdateDoseAmountAndUnit(
+                              m.id,
+                              currentAmount,
+                              e.target.value as DosageUnit,
+                              currentQuantity
+                            )
+                          }
+                          className="min-h-[38px] px-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
+                        >
+                          {DOSAGE_UNITS.map((u) => (
+                            <option key={u} value={u}>
+                              {u}
+                            </option>
+                          ))}
+                        </select>
+                        <div className="flex items-center gap-1.5">
+                          <label
+                            htmlFor={`edit-dose-qty-${m.id}`}
+                            className="text-[11px] font-semibold text-[var(--text-muted)]"
+                          >
+                            Qty
+                          </label>
+                          <input
+                            id={`edit-dose-qty-${m.id}`}
+                            type="number"
+                            min="0.25"
+                            step="any"
+                            inputMode="decimal"
+                            placeholder="—"
+                            aria-label={`Adjust quantity for ${m.name}`}
+                            value={editingDoseQtyDraft}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              setEditingDoseQtyDraft(raw);
+                              if (raw.trim() === '') {
+                                handleUpdateDoseAmountAndUnit(
+                                  m.id,
+                                  currentAmount,
+                                  currentUnit,
+                                  undefined
+                                );
+                                return;
+                              }
+                              const parsedQty = parseOptionalQuantityInput(raw);
+                              if (parsedQty !== undefined) {
+                                handleUpdateDoseAmountAndUnit(
+                                  m.id,
+                                  currentAmount,
+                                  currentUnit,
+                                  parsedQty
+                                );
+                              }
+                            }}
+                            onBlur={() => {
+                              const trimmed = editingDoseQtyDraft.trim();
+                              if (trimmed === '') {
+                                handleUpdateDoseAmountAndUnit(
+                                  m.id,
+                                  currentAmount,
+                                  currentUnit,
+                                  undefined
+                                );
+                                return;
+                              }
+                              const parsedQty = parseOptionalQuantityInput(trimmed);
+                              if (parsedQty !== undefined) {
+                                setEditingDoseQtyDraft(String(parsedQty));
+                                handleUpdateDoseAmountAndUnit(
+                                  m.id,
+                                  currentAmount,
+                                  currentUnit,
+                                  parsedQty
+                                );
+                              } else {
+                                setEditingDoseQtyDraft(
+                                  currentQuantity !== undefined ? String(currentQuantity) : ''
+                                );
+                              }
+                            }}
+                            className="w-16 min-h-[38px] px-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums text-[var(--text-primary)]"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const parsedQty = parseOptionalQuantityInput(editingDoseQtyDraft);
+                            handleUpdateDoseAmountAndUnit(
+                              m.id,
+                              currentAmount,
+                              currentUnit,
+                              parsedQty
+                            );
+                            setEditingDoseId(null);
+                          }}
+                          className="min-h-[38px] px-3 rounded-lg text-white text-xs font-semibold shrink-0 ml-auto"
+                          style={{ backgroundColor: 'var(--accent-primary)' }}
+                        >
+                          Done
+                        </button>
+                      </div>
+                      {formattedDose && (
+                        <p className="text-[11px] text-[var(--accent-text)] font-medium tabular-nums">
+                          Effective dose: {formattedDose}
+                        </p>
+                      )}
                     </div>
                   )}
 
-                  {/* Quick-Offset Time Pills + Custom Time Input */}
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {[
-                      { label: 'Now', mins: 0 },
-                      { label: '-15m', mins: 15 },
-                      { label: '-30m', mins: 30 },
-                      { label: '-1h', mins: 60 },
-                    ].map((preset) => (
-                      <button
-                        key={preset.label}
-                        type="button"
-                        onClick={() => handleApplyDoseOffset(m.id, preset.mins)}
-                        className="min-h-[36px] px-2.5 rounded-lg text-[11px] font-semibold border bg-[var(--bg-card)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-text)] tabular-nums"
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
-                    <input
-                      type="datetime-local"
-                      aria-label={`Custom dose date and time for ${m.name}`}
-                      value={dateTimeLocal}
-                      onChange={(e) => handleCustomDoseDateTimeChange(m.id, e.target.value)}
-                      className="min-h-[36px] max-w-full px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[11px] font-medium text-[var(--text-primary)] tabular-nums ml-auto"
-                    />
+                  {/* Explicit Dose Date & Time Input (Optional) */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      htmlFor={`dose-dt-${m.id}`}
+                      className="text-[11px] font-medium text-[var(--text-secondary)] shrink-0"
+                    >
+                      Dose Date &amp; Time
+                    </label>
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[200px] justify-end">
+                      <input
+                        id={`dose-dt-${m.id}`}
+                        type="datetime-local"
+                        aria-label={`Dose date and time for ${m.name}`}
+                        value={dateTimeLocal}
+                        onChange={(e) => handleCustomDoseDateTimeChange(m.id, e.target.value)}
+                        className="min-h-[40px] flex-1 max-w-full px-2.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)] tabular-nums"
+                      />
+                      {m.timestamp && (
+                        <button
+                          type="button"
+                          onClick={() => handleCustomDoseDateTimeChange(m.id, '')}
+                          className="min-h-[40px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Clear Plain-Language Breakthrough / As-Needed Dose Toggle */}
@@ -2119,29 +2694,90 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
         {regimenExpanded && (
           <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3">
-            <button
-              type="button"
-              onClick={handleLogAllDailyRegimen}
-              disabled={dailySavedCount === 0}
-              className="w-full min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-45 active:scale-[0.99] transition-transform"
-              style={{ backgroundColor: 'var(--accent-primary)' }}
-            >
-              <Check className="w-4 h-4 shrink-0" />
-              Log All Daily Treatments ({dailySavedCount})
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+                <label
+                  htmlFor="regimen-daily-time"
+                  className="text-[11px] font-semibold text-[var(--text-muted)] shrink-0"
+                >
+                  Time
+                </label>
+                <input
+                  id="regimen-daily-time"
+                  type="time"
+                  aria-label="Optional dose time for Log All Daily Treatments"
+                  value={regimenDailyTime}
+                  onChange={(e) => setRegimenDailyTime(e.target.value)}
+                  className="min-h-[36px] px-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
+                />
+                {regimenDailyTime && (
+                  <button
+                    type="button"
+                    onClick={() => setRegimenDailyTime('')}
+                    aria-label="Clear Log All Daily time"
+                    className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleLogAllDailyRegimen}
+                disabled={dailySavedCount === 0}
+                className="flex-1 min-w-[180px] min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-45 active:scale-[0.99] transition-transform"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                <Check className="w-4 h-4 shrink-0" />
+                Log All Daily Treatments ({dailySavedCount})
+              </button>
+            </div>
 
             {regimenNotice && (
-              <p
+              <div
                 role="status"
                 aria-live="polite"
-                className="text-xs font-medium text-[var(--accent-text)] rounded-xl px-3 py-2 border"
+                className="text-xs font-medium text-[var(--accent-text)] rounded-xl px-3 py-2.5 border space-y-2"
                 style={{
                   backgroundColor: 'var(--accent-soft-bg)',
                   borderColor: 'var(--accent-border)',
                 }}
               >
-                {regimenNotice}
-              </p>
+                <div className="flex items-start justify-between gap-2">
+                  <p className="leading-snug">{regimenNotice.message}</p>
+                  <button
+                    type="button"
+                    onClick={() => setRegimenNotice(null)}
+                    aria-label="Dismiss regimen notice"
+                    className="min-h-[36px] min-w-[36px] -my-1.5 -mr-1.5 rounded-lg flex items-center justify-center text-[var(--accent-text)] opacity-75 hover:opacity-100 shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                {regimenNotice.matchingTimer && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--accent-border)]">
+                    <span className="text-[11px] text-[var(--text-secondary)]">
+                      Matching active timer: {regimenNotice.matchingTimer.label} (
+                      {regimenNotice.matchingTimer.scheduleLabel}
+                      {regimenNotice.matchingTimer.isOverdue ? ' · overdue' : ''})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleRestartMatchingTimerFromBanner(
+                          regimenNotice.matchingTimer!,
+                          'regimen'
+                        )
+                      }
+                      className="min-h-[44px] px-3 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 active:scale-[0.98] transition-transform"
+                      style={{ backgroundColor: 'var(--accent-primary)' }}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                      <span>Restart &ldquo;{regimenNotice.matchingTimer.label}&rdquo; Now</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             )}
 
             {savedRegimen.length === 0 ? (
@@ -2180,13 +2816,31 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     item.intervalHours
                   );
                   const isEditingRegimen = editingRegimenId === item.id;
+                  const savedQty = normalizeMedicationQuantity(item.quantity);
+                  const rawRegimenLogQty = regimenLogQuantities[item.id] ?? '';
+                  const rawRegimenLogTime = regimenLogTimes[item.id] ?? '';
+                  const activeRegimenLogQty =
+                    rawRegimenLogQty.trim() !== ''
+                      ? parseOptionalQuantityInput(rawRegimenLogQty)
+                      : savedQty;
+                  const regimenDisplayDose = formatDoseSummaryWithQuantity({
+                    dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
+                    dosageUnit: unit,
+                    dosageMg: item.dosageMg,
+                    quantity: activeRegimenLogQty,
+                  });
+                  const editPreview = formatDoseSummaryWithQuantity({
+                    dosageAmount: regimenEditAmount,
+                    dosageUnit: regimenEditUnit,
+                    quantity: parseOptionalQuantityInput(regimenEditQuantity),
+                  });
                   return (
                     <div
                       key={item.id}
                       className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--accent-border)] overflow-hidden"
                     >
-                      <div className="min-h-[48px] pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2">
-                        <div className="min-w-0 flex-1">
+                      <div className="p-2.5 pl-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-[140px] flex-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
                               {item.name}
@@ -2202,30 +2856,89 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             </span>
                           </div>
                           <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
-                            {item.dosageMg || 'Standard'} · {cadenceLabel}
+                            {regimenDisplayDose || 'Standard'} · {cadenceLabel}
                           </p>
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1 shrink-0 ml-auto">
+                          <div className="flex items-center gap-1 min-h-[44px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+                            <label
+                              htmlFor={`regimen-log-time-${item.id}`}
+                              className="text-[10px] font-semibold text-[var(--text-muted)]"
+                            >
+                              Time
+                            </label>
+                            <input
+                              id={`regimen-log-time-${item.id}`}
+                              type="time"
+                              aria-label={`Time to log for ${item.name}`}
+                              value={rawRegimenLogTime}
+                              onChange={(e) =>
+                                setRegimenLogTimes((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              className="min-h-[34px] px-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
+                            />
+                          </div>
+                          <div className="flex items-center gap-1 min-h-[44px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+                            <label
+                              htmlFor={`regimen-log-qty-${item.id}`}
+                              className="text-[10px] font-semibold text-[var(--text-muted)]"
+                            >
+                              Qty
+                            </label>
+                            <input
+                              id={`regimen-log-qty-${item.id}`}
+                              type="number"
+                              min="0.25"
+                              step="any"
+                              inputMode="decimal"
+                              placeholder={savedQty !== undefined ? String(savedQty) : '—'}
+                              aria-label={`Quantity to log for ${item.name}`}
+                              value={rawRegimenLogQty}
+                              onChange={(e) =>
+                                setRegimenLogQuantities((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              className="w-12 min-h-[34px] px-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums text-[var(--text-primary)]"
+                            />
+                          </div>
                           <button
                             type="button"
-                            onClick={() =>
-                              handleQuickLogCandidate({
-                                key: item.id,
-                                name: item.name,
-                                dosageMg: item.dosageMg,
-                                dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
-                                dosageUnit: unit,
-                                regimenType: item.regimenType,
-                                category,
-                                route,
-                                cadence,
-                                intervalHours: item.intervalHours,
-                                intervalDays: item.intervalDays,
-                                cycleDays: item.cycleDays,
-                                isFromRegimen: true,
-                                hasHistoricalLogs: false,
-                              })
-                            }
+                            onClick={() => {
+                              handleQuickLogCandidate(
+                                {
+                                  key: item.id,
+                                  name: item.name,
+                                  dosageMg: item.dosageMg,
+                                  dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
+                                  dosageUnit: unit,
+                                  defaultQuantity: savedQty,
+                                  regimenType: item.regimenType,
+                                  category,
+                                  route,
+                                  cadence,
+                                  intervalHours: item.intervalHours,
+                                  intervalDays: item.intervalDays,
+                                  cycleDays: item.cycleDays,
+                                  isFromRegimen: true,
+                                  hasHistoricalLogs: false,
+                                },
+                                activeRegimenLogQty,
+                                rawRegimenLogTime
+                              );
+                              setRegimenLogQuantities((prev) => ({
+                                ...prev,
+                                [item.id]: '',
+                              }));
+                              setRegimenLogTimes((prev) => ({
+                                ...prev,
+                                [item.id]: '',
+                              }));
+                            }}
                             className="min-h-[44px] px-3 rounded-lg text-xs font-semibold text-white shrink-0"
                             style={{ backgroundColor: 'var(--accent-primary)' }}
                           >
@@ -2296,22 +3009,22 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                               htmlFor={`edit-regimen-amount-${item.id}`}
                               className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1"
                             >
-                              Dosage Amount &amp; Unit
+                              Dosage Amount, Unit &amp; Saved Quantity (optional)
                             </label>
-                            <div className="flex items-center gap-2">
+                            <div className="grid grid-cols-12 gap-2">
                               <input
                                 id={`edit-regimen-amount-${item.id}`}
                                 type="text"
                                 value={regimenEditAmount}
                                 onChange={(e) => setRegimenEditAmount(e.target.value)}
-                                placeholder="e.g., 400, 50, 1"
-                                className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums text-[var(--text-primary)]"
+                                placeholder="e.g., 100"
+                                className="col-span-5 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums text-[var(--text-primary)]"
                               />
                               <select
                                 aria-label={`Edit dosage unit for ${item.name}`}
                                 value={regimenEditUnit}
                                 onChange={(e) => setRegimenEditUnit(e.target.value as DosageUnit)}
-                                className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] shrink-0"
+                                className="col-span-4 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)]"
                               >
                                 {DOSAGE_UNITS.map((u) => (
                                   <option key={u} value={u}>
@@ -2319,7 +3032,35 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                   </option>
                                 ))}
                               </select>
+                              <div className="col-span-3 flex items-center gap-1 px-2 min-h-[44px] rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+                                <label
+                                  htmlFor={`edit-regimen-qty-${item.id}`}
+                                  className="text-[10px] font-semibold text-[var(--text-muted)] shrink-0"
+                                >
+                                  Qty
+                                </label>
+                                <input
+                                  id={`edit-regimen-qty-${item.id}`}
+                                  type="number"
+                                  min="0.25"
+                                  step="any"
+                                  inputMode="decimal"
+                                  placeholder="—"
+                                  aria-label={`Edit saved quantity for ${item.name}`}
+                                  value={regimenEditQuantity}
+                                  onChange={(e) => {
+                                    setRegimenEditQuantity(e.target.value);
+                                    if (regimenEditError) setRegimenEditError(null);
+                                  }}
+                                  className="w-full min-w-0 bg-transparent text-xs font-semibold text-center tabular-nums text-[var(--text-primary)] focus:outline-none"
+                                />
+                              </div>
                             </div>
+                            {editPreview && (
+                              <p className="text-[11px] text-[var(--text-muted)] mt-1 tabular-nums">
+                                Saved dose format: {editPreview}
+                              </p>
+                            )}
                           </div>
 
                           <div>
@@ -2713,32 +3454,118 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               )}
             </div>
 
-            {/* Dose + Unit */}
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-                Dose &amp; Unit
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={dosageAmount}
-                  onChange={(e) => setDosageAmount(e.target.value)}
-                  placeholder="e.g., 400, 50, 2000, 1"
-                  className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums"
-                />
-                <select
-                  aria-label="Dose unit"
-                  value={dosageUnit}
-                  onChange={(e) => setDosageUnit(e.target.value as DosageUnit)}
-                  className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] shrink-0"
-                >
-                  {DOSAGE_UNITS.map((unit) => (
-                    <option key={unit} value={unit}>
-                      {unit}
-                    </option>
-                  ))}
-                </select>
+            {/* Dose, Unit, Quantity & Optional Dose Time */}
+            <div className="space-y-3">
+              <div className="grid grid-cols-12 gap-2">
+                <div className="col-span-5">
+                  <label
+                    htmlFor="add-med-dose-amount"
+                    className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                  >
+                    Dose
+                  </label>
+                  <input
+                    id="add-med-dose-amount"
+                    type="text"
+                    value={dosageAmount}
+                    onChange={(e) => setDosageAmount(e.target.value)}
+                    placeholder="e.g., 100"
+                    className="w-full min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums"
+                  />
+                </div>
+                <div className="col-span-4">
+                  <label
+                    htmlFor="add-med-dose-unit"
+                    className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                  >
+                    Unit
+                  </label>
+                  <select
+                    id="add-med-dose-unit"
+                    aria-label="Dose unit"
+                    value={dosageUnit}
+                    onChange={(e) => setDosageUnit(e.target.value as DosageUnit)}
+                    className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)]"
+                  >
+                    {DOSAGE_UNITS.map((unit) => (
+                      <option key={unit} value={unit}>
+                        {unit}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="col-span-3">
+                  <label
+                    htmlFor="add-med-dose-qty"
+                    className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                  >
+                    Qty
+                  </label>
+                  <input
+                    id="add-med-dose-qty"
+                    type="number"
+                    min="0.25"
+                    step="any"
+                    inputMode="decimal"
+                    value={dosageQuantity}
+                    onChange={(e) => setDosageQuantity(e.target.value)}
+                    placeholder="—"
+                    className="w-full min-w-0 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm font-semibold text-center tabular-nums text-[var(--text-primary)]"
+                  />
+                </div>
               </div>
+
+              <div>
+                <label
+                  htmlFor="add-med-dose-time"
+                  className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                >
+                  Dose Time (optional)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="add-med-dose-time"
+                    type="time"
+                    aria-label="Dose time (optional)"
+                    value={dosageTime}
+                    onChange={(e) => setDosageTime(e.target.value)}
+                    className="flex-1 min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums text-[var(--text-primary)]"
+                  />
+                  {dosageTime && (
+                    <button
+                      type="button"
+                      onClick={() => setDosageTime('')}
+                      className="min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {(() => {
+                const preview = computeEffectiveDoseTotal({
+                  dosageAmount,
+                  dosageUnit,
+                  quantity: currentDoseQuantity,
+                });
+                if (!preview.unitDoseText && preview.quantity === undefined) return null;
+                return (
+                  <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                    Total per log:{' '}
+                    <span className="font-semibold text-[var(--accent-text)]">
+                      {preview.totalDoseText ??
+                        (preview.unitDoseText ||
+                          (preview.quantity !== undefined
+                            ? `Qty ${formatQuantityNumber(preview.quantity)}`
+                            : ''))}
+                    </span>
+                    {preview.quantity !== undefined && preview.unitDoseText
+                      ? ` (Qty ${formatQuantityNumber(preview.quantity)} × ${preview.unitDoseText})`
+                      : ''}
+                  </p>
+                );
+              })()}
             </div>
 
             {/* Category Pill Selector */}
@@ -3017,6 +3844,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       route: treatmentRoute,
                       dosageAmount: dosageAmount.trim(),
                       dosageUnit,
+                      quantity: currentDoseQuantity,
                       cadence: treatmentCadence,
                       intervalHours:
                         treatmentCadence === 'hourly' ? parsedIntervalHours : undefined,
@@ -3084,12 +3912,18 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       border: '1px solid var(--accent-border)',
                     }}
                   >
-                    {reminders.length > 0 ? `${activeRemindersCount} active` : '0 scheduled'}
+                    {reminders.length > 0
+                      ? nextReminderSummary
+                        ? nextReminderSummary.isOverdue
+                          ? `Overdue +${nextReminderSummary.overdueDuration ?? '00:00:00'}`
+                          : `${activeRemindersCount} active · ${nextReminderSummary.countdown}`
+                        : `${activeRemindersCount} active`
+                      : '0 scheduled'}
                   </span>
                 )}
               </div>
               <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                Lock-screen notifications never expose medication or health terms
+                Clock schedules &amp; interval timers — lock-screen text stays strictly discreet
               </p>
             </div>
           </div>
@@ -3102,44 +3936,73 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
         {remindersExpanded && (
           <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-4">
-            {/* Live Next Reminder Countdown */}
-            {nextCountdown ? (
+            {/* Live Next Reminder / Overdue Countdown Banner */}
+            {nextReminderSummary ? (
               <div
-                className="rounded-xl p-3 flex items-center justify-between gap-3"
-                style={{
-                  backgroundColor: 'var(--accent-soft-bg)',
-                  border: '1px solid var(--accent-border)',
-                }}
+                className="rounded-xl p-3 flex items-center justify-between gap-3 border"
+                style={
+                  nextReminderSummary.isOverdue
+                    ? {
+                        backgroundColor: 'rgba(217, 119, 6, 0.12)',
+                        borderColor: 'rgba(217, 119, 6, 0.4)',
+                      }
+                    : {
+                        backgroundColor: 'var(--accent-soft-bg)',
+                        borderColor: 'var(--accent-border)',
+                      }
+                }
               >
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <Clock className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                  {nextReminderSummary.isOverdue ? (
+                    <BellRing className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  ) : resolveReminderScheduleMode(nextReminderSummary.reminder) === 'interval' ? (
+                    <Timer className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                  ) : (
+                    <Clock className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                  )}
                   <div className="min-w-0">
-                    <p className="text-xs font-semibold text-[var(--accent-text)] truncate">
-                      Next: {nextCountdown.label} ({nextCountdown.nextTime})
+                    <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                      {nextReminderSummary.isOverdue ? 'Due now: ' : 'Next: '}
+                      {nextReminderSummary.label}
                     </p>
-                    <p className="text-[11px] text-[var(--text-secondary)]">
-                      Discreet alert scheduled locally
+                    <p className="text-[11px] text-[var(--text-secondary)] truncate tabular-nums">
+                      {nextReminderSummary.scheduleLabel} · {nextReminderSummary.nextDueClock}
+                      {nextReminderSummary.overdueCount > 1
+                        ? ` · +${nextReminderSummary.overdueCount - 1} more due`
+                        : ''}
                     </p>
                   </div>
                 </div>
-                <span className="text-sm font-bold tabular-nums text-[var(--accent-text)] shrink-0">
-                  {nextCountdown.countdown}
+                <span
+                  className={`text-sm font-bold tabular-nums shrink-0 ${
+                    nextReminderSummary.isOverdue
+                      ? 'text-amber-700 dark:text-amber-300'
+                      : 'text-[var(--accent-text)]'
+                  }`}
+                >
+                  {nextReminderSummary.isOverdue
+                    ? `+${nextReminderSummary.overdueDuration ?? '00:00:00'}`
+                    : nextReminderSummary.countdown}
                 </span>
               </div>
             ) : (
               <div className="rounded-xl p-3 bg-[var(--bg-subtle)] text-xs text-[var(--text-muted)]">
                 {reminders.length === 0
-                  ? 'No reminders scheduled'
-                  : 'All scheduled reminders are currently paused.'}
+                  ? 'No reminders or interval timers scheduled yet.'
+                  : 'All scheduled reminders and timers are currently paused.'}
               </div>
             )}
 
             {/* Customizable Discreet Lock-Screen Text */}
             <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+              <label
+                htmlFor="discreet-lock-text-input"
+                className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
+              >
                 Discreet Lock-Screen Text
               </label>
               <input
+                id="discreet-lock-text-input"
                 type="text"
                 value={discreetNotificationText}
                 onChange={(e) => onChangeDiscreetText(e.target.value)}
@@ -3149,7 +4012,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 mt-2">
                 <span className="text-[11px] text-[var(--text-muted)] flex items-center gap-1 min-w-0">
                   <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                  Shown on lock screen instead of drug names
+                  Shown on lock screen instead of medication names or dosages
                 </span>
                 <button
                   type="button"
@@ -3164,11 +4027,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               )}
             </div>
 
-            {/* Add New Daily Reminder */}
-            <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2.5">
+            {/* Schedule Creator (Clock Time OR Interval Timer) */}
+            <div className="pt-3 border-t border-[var(--border-hairline)] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs font-semibold text-[var(--text-secondary)]">
-                  Schedule Daily Time
+                  Schedule Reminder or Interval Timer
                 </p>
                 <div className="flex items-center gap-2">
                   <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
@@ -3178,55 +4041,349 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     <button
                       type="button"
                       onClick={handleClearAllReminders}
-                      className="min-h-[36px] px-2.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--accent-border)] text-[11px] font-medium text-red-600 dark:text-red-400 whitespace-nowrap"
+                      className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-subtle)] border border-[var(--accent-border)] text-[11px] font-medium text-red-600 dark:text-red-400 whitespace-nowrap"
                     >
-                      Clear All Reminders
+                      Clear All
                     </button>
                   )}
                 </div>
               </div>
 
-              {/* Cleanly stacked Time Picker, Private Label, and full-width Add Time */}
-              <div className="flex flex-col gap-2">
-                <div>
-                  <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                    Reminder Time
-                  </label>
-                  <input
-                    type="time"
-                    value={newReminderTime}
-                    onChange={(e) => {
-                      setNewReminderTime(e.target.value);
-                      setReminderError(null);
-                    }}
-                    aria-label="Reminder time"
-                    className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                    Private In-App Label
-                  </label>
-                  <input
-                    type="text"
-                    value={newReminderLabel}
-                    onChange={(e) => {
-                      setNewReminderLabel(e.target.value);
-                      setReminderError(null);
-                    }}
-                    placeholder="Private in-app label (e.g., Morning Dose)"
-                    className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm"
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={handleAddReminder}
-                  className="w-full min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold active:scale-[0.99] transition-transform"
-                  style={{ backgroundColor: 'var(--accent-primary)' }}
-                >
-                  Add Time
-                </button>
+              {/* Schedule Mode Selector */}
+              <div className="grid grid-cols-2 gap-2" role="group" aria-label="Schedule mode">
+                {(
+                  [
+                    { id: 'fixed_time' as const, label: 'Clock Time', icon: Clock },
+                    { id: 'interval' as const, label: 'Interval Timer', icon: Timer },
+                  ]
+                ).map((modeOpt) => {
+                  const active = newReminderMode === modeOpt.id;
+                  const Icon = modeOpt.icon;
+                  return (
+                    <button
+                      key={modeOpt.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => {
+                        setNewReminderMode(modeOpt.id);
+                        setReminderError(null);
+                      }}
+                      className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: 'var(--accent-primary)',
+                              borderColor: 'var(--accent-primary)',
+                              color: '#FFFFFF',
+                            }
+                          : {
+                              backgroundColor: 'var(--bg-canvas)',
+                              borderColor: 'var(--border-hairline)',
+                              color: 'var(--text-secondary)',
+                            }
+                      }
+                    >
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      <span>{modeOpt.label}</span>
+                    </button>
+                  );
+                })}
               </div>
+
+              {newReminderMode === 'fixed_time' ? (
+                <div className="space-y-2.5">
+                  <div>
+                    <label
+                      htmlFor="new-reminder-clock-time"
+                      className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                    >
+                      Clock Time
+                    </label>
+                    <input
+                      id="new-reminder-clock-time"
+                      type="time"
+                      value={newReminderTime}
+                      onChange={(e) => {
+                        setNewReminderTime(e.target.value);
+                        setReminderError(null);
+                      }}
+                      aria-label="Reminder time"
+                      className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm tabular-nums"
+                    />
+                  </div>
+
+                  <div>
+                    <p className="text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                      Repeat Cadence
+                    </p>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      {(
+                        [
+                          { id: 'daily' as const, label: 'Daily' },
+                          { id: 'weekdays' as const, label: 'Weekdays' },
+                          { id: 'weekends' as const, label: 'Weekends' },
+                          { id: 'interval_days' as const, label: 'Every X Days' },
+                        ]
+                      ).map((ruleOpt) => {
+                        const active = newReminderRepeatRule === ruleOpt.id;
+                        return (
+                          <button
+                            key={ruleOpt.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              setNewReminderRepeatRule(ruleOpt.id);
+                              setReminderError(null);
+                            }}
+                            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors"
+                            style={
+                              active
+                                ? {
+                                    backgroundColor: 'var(--accent-soft-bg)',
+                                    borderColor: 'var(--accent-primary)',
+                                    color: 'var(--accent-text)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--bg-canvas)',
+                                    borderColor: 'var(--border-hairline)',
+                                    color: 'var(--text-secondary)',
+                                  }
+                            }
+                          >
+                            {ruleOpt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {newReminderRepeatRule === 'interval_days' && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label
+                          htmlFor="new-reminder-interval-days"
+                          className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                        >
+                          Every N Days
+                        </label>
+                        <input
+                          id="new-reminder-interval-days"
+                          type="number"
+                          min={1}
+                          max={365}
+                          value={newReminderIntervalDays}
+                          onChange={(e) => {
+                            setNewReminderIntervalDays(e.target.value);
+                            setReminderError(null);
+                          }}
+                          className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="new-reminder-anchor-date"
+                          className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                        >
+                          Starting Date
+                        </label>
+                        <input
+                          id="new-reminder-anchor-date"
+                          type="date"
+                          value={newReminderAnchorDate}
+                          onChange={(e) => {
+                            setNewReminderAnchorDate(e.target.value);
+                            setReminderError(null);
+                          }}
+                          className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div>
+                    <p className="text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                      Quick Interval Presets
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[4, 6, 8, 12, 24].map((hrs) => {
+                        const active =
+                          newIntervalHours === String(hrs) &&
+                          (newIntervalMinutes === '0' || newIntervalMinutes === '');
+                        return (
+                          <button
+                            key={hrs}
+                            type="button"
+                            onClick={() => {
+                              setNewIntervalHours(String(hrs));
+                              setNewIntervalMinutes('0');
+                              setReminderError(null);
+                            }}
+                            className="min-h-[44px] px-3 rounded-lg border text-xs font-semibold tabular-nums transition-colors"
+                            style={
+                              active
+                                ? {
+                                    backgroundColor: 'var(--accent-soft-bg)',
+                                    borderColor: 'var(--accent-primary)',
+                                    color: 'var(--accent-text)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--bg-canvas)',
+                                    borderColor: 'var(--border-hairline)',
+                                    color: 'var(--text-secondary)',
+                                  }
+                            }
+                          >
+                            Every {hrs}h
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label
+                        htmlFor="new-interval-hours"
+                        className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                      >
+                        Hours
+                      </label>
+                      <input
+                        id="new-interval-hours"
+                        type="number"
+                        min={0}
+                        max={168}
+                        inputMode="numeric"
+                        value={newIntervalHours}
+                        onChange={(e) => {
+                          setNewIntervalHours(e.target.value);
+                          setReminderError(null);
+                        }}
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="new-interval-minutes"
+                        className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                      >
+                        Minutes
+                      </label>
+                      <input
+                        id="new-interval-minutes"
+                        type="number"
+                        min={0}
+                        max={59}
+                        inputMode="numeric"
+                        value={newIntervalMinutes}
+                        onChange={(e) => {
+                          setNewIntervalMinutes(e.target.value);
+                          setReminderError(null);
+                        }}
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-medium text-[var(--text-muted)]">
+                      Start Timer From
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: 'now' as const, label: 'Start Now' },
+                          { id: 'custom_today' as const, label: 'Custom Time Today' },
+                        ]
+                      ).map((startOpt) => {
+                        const active = newIntervalStartMode === startOpt.id;
+                        return (
+                          <button
+                            key={startOpt.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              setNewIntervalStartMode(startOpt.id);
+                              setReminderError(null);
+                            }}
+                            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors"
+                            style={
+                              active
+                                ? {
+                                    backgroundColor: 'var(--accent-soft-bg)',
+                                    borderColor: 'var(--accent-primary)',
+                                    color: 'var(--accent-text)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--bg-canvas)',
+                                    borderColor: 'var(--border-hairline)',
+                                    color: 'var(--text-secondary)',
+                                  }
+                            }
+                          >
+                            {startOpt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {newIntervalStartMode === 'custom_today' && (
+                      <input
+                        type="time"
+                        aria-label="Interval timer start time today"
+                        value={newIntervalStartTime}
+                        onChange={(e) => {
+                          setNewIntervalStartTime(e.target.value);
+                          setReminderError(null);
+                        }}
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-sm tabular-nums"
+                      />
+                    )}
+                    {intervalPreviewStatus && (
+                      <p className="text-[11px] text-[var(--accent-text)] font-medium tabular-nums">
+                        {intervalPreviewStatus.intervalLabel} · Next due:{' '}
+                        {intervalPreviewStatus.dueClock}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="new-reminder-private-label"
+                  className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                >
+                  Private In-App Label (never shown on lock screen)
+                </label>
+                <input
+                  id="new-reminder-private-label"
+                  type="text"
+                  value={newReminderLabel}
+                  onChange={(e) => {
+                    setNewReminderLabel(e.target.value);
+                    setReminderError(null);
+                  }}
+                  placeholder={
+                    newReminderMode === 'interval'
+                      ? 'e.g., Next Gabapentin / Pain Med Timer'
+                      : 'e.g., Morning Dose'
+                  }
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={handleAddReminder}
+                className="w-full min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold active:scale-[0.99] transition-transform"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                {newReminderMode === 'interval'
+                  ? 'Start Interval Timer'
+                  : 'Add Clock Reminder'}
+              </button>
 
               {reminderError && (
                 <p className="text-xs font-medium text-red-600 dark:text-red-400" role="alert">
@@ -3236,58 +4393,164 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
               {sortedReminders.length > 0 && (
                 <div
-                  className={`space-y-2 pt-2 ${
-                    sortedReminders.length > 6 ? 'max-h-72 overflow-y-auto pr-1' : ''
+                  className={`space-y-2.5 pt-2 ${
+                    sortedReminders.length > 6 ? 'max-h-[420px] overflow-y-auto pr-1' : ''
                   }`}
                 >
-                  {sortedReminders.map((rem) => (
-                    <div
-                      key={rem.id}
-                      className="min-h-[52px] px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleReminder(rem.id)}
-                          aria-label={`Toggle ${rem.label}`}
-                          className="min-h-[44px] min-w-[44px] -ml-1 flex items-center justify-center shrink-0"
-                        >
-                          <span
-                            className="w-6 h-6 rounded-lg flex items-center justify-center border"
-                            style={
-                              rem.enabled
-                                ? {
-                                    backgroundColor: 'var(--accent-primary)',
-                                    borderColor: 'var(--accent-primary)',
-                                    color: '#FFFFFF',
-                                  }
-                                : {
-                                    backgroundColor: 'var(--bg-subtle)',
-                                    borderColor: 'var(--border-hairline)',
-                                  }
+                  {sortedReminders.map((rem) => {
+                    const mode = resolveReminderScheduleMode(rem);
+                    const status = getReminderCountdownStatus(rem, nowMs);
+                    const scheduleLabel = formatReminderRepeatRuleLabel(rem);
+                    return (
+                      <div
+                        key={rem.id}
+                        className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                            <div
+                              className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
+                              style={{
+                                backgroundColor: rem.enabled
+                                  ? 'var(--accent-soft-bg)'
+                                  : 'var(--bg-subtle)',
+                                color: rem.enabled
+                                  ? 'var(--accent-text)'
+                                  : 'var(--text-muted)',
+                              }}
+                            >
+                              {mode === 'interval' ? (
+                                <Timer className="w-4 h-4" />
+                              ) : (
+                                <Clock className="w-4 h-4" />
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-sm font-semibold tabular-nums text-[var(--text-primary)]">
+                                  {mode === 'interval' ? scheduleLabel : rem.time}
+                                </span>
+                                <span
+                                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                                  style={{
+                                    backgroundColor: 'var(--accent-soft-bg)',
+                                    color: 'var(--accent-text)',
+                                  }}
+                                >
+                                  {mode === 'interval' ? 'Timer' : scheduleLabel}
+                                </span>
+                                {status.isSnoozed && rem.enabled && (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                                    style={{
+                                      backgroundColor: 'rgba(2, 132, 199, 0.14)',
+                                      color: '#0369A1',
+                                    }}
+                                  >
+                                    Snoozed
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs font-medium text-[var(--text-secondary)] truncate">
+                                {rem.label}
+                              </p>
+                              <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+                                {!rem.enabled
+                                  ? 'Paused'
+                                  : status.isOverdue
+                                    ? `Due since ${status.dueClockLabel ?? 'now'}`
+                                    : `${status.elapsedText ? `Elapsed ${status.elapsedText} · ` : ''}Next: ${
+                                        status.dueClockLabel ?? rem.time
+                                      }`}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="shrink-0 text-right">
+                            {!rem.enabled ? (
+                              <span className="px-2 py-1 rounded-lg bg-[var(--bg-subtle)] text-[11px] font-semibold text-[var(--text-muted)]">
+                                Paused
+                              </span>
+                            ) : status.isOverdue ? (
+                              <span
+                                className="px-2 py-1 rounded-lg text-[11px] font-bold tabular-nums"
+                                style={{
+                                  backgroundColor: 'rgba(217, 119, 6, 0.15)',
+                                  color: '#B45309',
+                                }}
+                              >
+                                +{status.overdueText ?? '00:00:00'}
+                              </span>
+                            ) : (
+                              <span className="text-xs font-bold tabular-nums text-[var(--accent-text)]">
+                                {status.hmsText ?? '00:00:00'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
+                          {mode === 'interval' && (
+                            <button
+                              type="button"
+                              onClick={() => handleRestartIntervalTimer(rem.id)}
+                              className="min-h-[44px] px-3 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft-bg)] text-[11px] font-semibold text-[var(--accent-text)] flex items-center gap-1"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                              <span>Restart Now</span>
+                            </button>
+                          )}
+                          {rem.enabled && (
+                            <button
+                              type="button"
+                              onClick={() => handleSnoozeReminder(rem.id, 15)}
+                              className="min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-text)] flex items-center gap-1"
+                            >
+                              <Clock className="w-3.5 h-3.5 shrink-0" />
+                              <span>+15m Snooze</span>
+                            </button>
+                          )}
+                          {status.isSnoozed && (
+                            <button
+                              type="button"
+                              onClick={() => handleClearReminderSnooze(rem.id)}
+                              className="min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-medium text-[var(--text-muted)]"
+                            >
+                              Clear Snooze
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleToggleReminder(rem.id)}
+                            aria-label={
+                              rem.enabled ? `Pause ${rem.label}` : `Resume ${rem.label}`
                             }
+                            className="min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] flex items-center gap-1 ml-auto"
                           >
-                            {rem.enabled && <Check className="w-3.5 h-3.5" />}
-                          </span>
-                        </button>
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold tabular-nums text-[var(--text-primary)]">
-                            {rem.time}
-                          </p>
-                          <p className="text-xs text-[var(--text-muted)] truncate">{rem.label}</p>
+                            {rem.enabled ? (
+                              <>
+                                <Pause className="w-3.5 h-3.5 shrink-0" />
+                                <span>Pause</span>
+                              </>
+                            ) : (
+                              <>
+                                <Play className="w-3.5 h-3.5 shrink-0" />
+                                <span>Resume</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveReminder(rem.id)}
+                            aria-label={`Delete reminder ${rem.label}`}
+                            className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveReminder(rem.id)}
-                        aria-label={`Delete reminder ${rem.label}`}
-                        className="min-h-[44px] min-w-[44px] flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -3382,14 +4645,18 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     {allExistingCandidates.map((cand) => {
                       const checked = bulkSelectedKeys.includes(cand.key);
                       const badge = getCandidateBadgeLabel(cand);
+                      const rawBulkQty = bulkQuantities[cand.key] ?? '';
+                      const bulkQty = parseOptionalQuantityInput(rawBulkQty);
+                      const bulkDosePreview = formatDoseSummaryWithQuantity({
+                        dosageAmount: cand.dosageAmount,
+                        dosageUnit: cand.dosageUnit,
+                        dosageMg: cand.dosageMg,
+                        quantity: bulkQty,
+                      });
                       return (
-                        <button
+                        <div
                           key={cand.key}
-                          type="button"
-                          role="checkbox"
-                          aria-checked={checked}
-                          onClick={() => toggleBulkCandidateKey(cand.key)}
-                          className="w-full min-h-[46px] px-3 py-2 rounded-xl border flex items-center gap-3 text-left transition-colors"
+                          className="w-full min-h-[46px] rounded-xl border flex items-stretch overflow-hidden transition-colors"
                           style={
                             checked
                               ? {
@@ -3402,48 +4669,86 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                 }
                           }
                         >
-                          <span
-                            className="w-5 h-5 rounded-md flex items-center justify-center border shrink-0"
-                            style={
-                              checked
-                                ? {
-                                    backgroundColor: 'var(--accent-primary)',
-                                    borderColor: 'var(--accent-primary)',
-                                    color: '#FFFFFF',
-                                  }
-                                : {
-                                    backgroundColor: 'var(--bg-subtle)',
-                                    borderColor: 'var(--border-hairline)',
-                                  }
-                            }
+                          <button
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            onClick={() => toggleBulkCandidateKey(cand.key)}
+                            className="flex-1 min-w-0 min-h-[46px] px-3 py-2 flex items-center gap-3 text-left"
                           >
-                            {checked && <Check className="w-3.5 h-3.5" />}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                                {cand.name}
-                              </span>
-                              <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
-                                {badge}
-                              </span>
-                              {cand.isFromRegimen && (
-                                <span
-                                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
-                                  style={{
-                                    backgroundColor: 'var(--bg-card)',
-                                    color: 'var(--accent-text)',
-                                  }}
-                                >
-                                  Regimen
+                            <span
+                              className="w-5 h-5 rounded-md flex items-center justify-center border shrink-0"
+                              style={
+                                checked
+                                  ? {
+                                      backgroundColor: 'var(--accent-primary)',
+                                      borderColor: 'var(--accent-primary)',
+                                      color: '#FFFFFF',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--bg-subtle)',
+                                      borderColor: 'var(--border-hairline)',
+                                    }
+                              }
+                            >
+                              {checked && <Check className="w-3.5 h-3.5" />}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                                  {cand.name}
                                 </span>
-                              )}
+                                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-[var(--bg-card)] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
+                                  {badge}
+                                </span>
+                                {cand.isFromRegimen && (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                                    style={{
+                                      backgroundColor: 'var(--bg-card)',
+                                      color: 'var(--accent-text)',
+                                    }}
+                                  >
+                                    Regimen
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+                                {bulkDosePreview || 'Standard'}
+                              </p>
                             </div>
-                            <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                              {cand.dosageMg || 'Standard'}
-                            </p>
+                          </button>
+                          <div className="flex items-center gap-1.5 px-2.5 border-l border-[var(--border-hairline)] bg-[var(--bg-card)] shrink-0">
+                            <label
+                              htmlFor={`bulk-qty-${cand.key}`}
+                              className="text-[10px] font-semibold text-[var(--text-muted)]"
+                            >
+                              Qty
+                            </label>
+                            <input
+                              id={`bulk-qty-${cand.key}`}
+                              type="number"
+                              min="0.25"
+                              step="any"
+                              inputMode="decimal"
+                              placeholder="—"
+                              aria-label={`Bulk quantity for ${cand.name}`}
+                              value={rawBulkQty}
+                              onChange={(e) => {
+                                setBulkQuantities((prev) => ({
+                                  ...prev,
+                                  [cand.key]: e.target.value,
+                                }));
+                                if (!checked) {
+                                  setBulkSelectedKeys((prev) =>
+                                    prev.includes(cand.key) ? prev : [...prev, cand.key]
+                                  );
+                                }
+                              }}
+                              className="w-12 min-h-[36px] px-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums text-[var(--text-primary)]"
+                            />
                           </div>
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -3468,15 +4773,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       setBulkCustomName(e.target.value);
                       setBulkError(null);
                     }}
-                    placeholder="Treatment name (e.g., Ibuprofen, Magnesium, Vitamin D3)"
+                    placeholder="Treatment name (e.g., Gabapentin, Ibuprofen, Magnesium)"
                     className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)]"
                   />
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <input
                       type="text"
+                      aria-label="Custom bulk dose amount"
                       value={bulkCustomAmount}
                       onChange={(e) => setBulkCustomAmount(e.target.value)}
-                      placeholder="Dose (e.g., 400)"
+                      placeholder="Dose (e.g., 100)"
                       className="min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs tabular-nums"
                     />
                     <select
@@ -3491,6 +4797,26 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                         </option>
                       ))}
                     </select>
+                    <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+                      <label
+                        htmlFor="bulk-custom-qty"
+                        className="text-[11px] font-semibold text-[var(--text-muted)] shrink-0"
+                      >
+                        Qty
+                      </label>
+                      <input
+                        id="bulk-custom-qty"
+                        type="number"
+                        min="0.25"
+                        step="any"
+                        inputMode="decimal"
+                        placeholder="—"
+                        aria-label="Custom bulk treatment quantity"
+                        value={bulkCustomQuantity}
+                        onChange={(e) => setBulkCustomQuantity(e.target.value)}
+                        className="w-full min-w-0 bg-transparent text-xs font-semibold text-center tabular-nums text-[var(--text-primary)] focus:outline-none"
+                      />
+                    </div>
                     <select
                       aria-label="Custom bulk treatment category"
                       value={bulkCustomCategory}
@@ -3505,6 +4831,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       <option value="as_needed">As Needed</option>
                     </select>
                   </div>
+                  {(bulkCustomAmount.trim() || bulkCustomQuantity.trim()) && (
+                    <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                      Per log:{' '}
+                      {formatDoseSummaryWithQuantity({
+                        dosageAmount: bulkCustomAmount,
+                        dosageUnit: bulkCustomUnit,
+                        quantity: parseOptionalQuantityInput(bulkCustomQuantity),
+                      })}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -3700,13 +5036,25 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     >
                       Dose Time (optional)
                     </label>
-                    <input
-                      id="bulk-dose-time"
-                      type="time"
-                      value={bulkDoseTime}
-                      onChange={(e) => setBulkDoseTime(e.target.value)}
-                      className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
-                    />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="bulk-dose-time"
+                        type="time"
+                        value={bulkDoseTime}
+                        onChange={(e) => setBulkDoseTime(e.target.value)}
+                        className="flex-1 min-w-0 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                      />
+                      {bulkDoseTime && (
+                        <button
+                          type="button"
+                          onClick={() => setBulkDoseTime('')}
+                          aria-label="Clear bulk dose time"
+                          className="min-h-[44px] px-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-muted)]"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div>
                     <label

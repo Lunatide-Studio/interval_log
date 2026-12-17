@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  GitBranch,
   Heart,
   KeyRound,
   Lock,
@@ -1437,7 +1438,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               About &amp; App Info
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-              Interval Log · v1.4.1 · 100% Offline Encrypted Vault
+              Interval Log · v1.4.2 · 100% Offline Encrypted Vault
             </p>
           </div>
 
@@ -1536,6 +1537,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
             </div>
+
+            <a
+              href="https://github.com/Lunatide-Studio/interval_log"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] flex items-center justify-between gap-2.5 text-left hover:opacity-90 transition-opacity"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <GitBranch className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                    GitHub Repository &amp; Releases
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)] truncate">
+                    Check for updates &amp; release notes · External link only
+                  </p>
+                </div>
+              </div>
+              <ExternalLink className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+            </a>
 
             <a
               href="https://ko-fi.com/lunatidestudio"

@@ -46,7 +46,6 @@ import {
 } from './services/cryptoService';
 import {
   DEFAULT_DISCREET_NOTIFICATION_TEXT,
-  computeReminderNotificationId,
   notificationService,
 } from './services/notificationService';
 import {
@@ -58,8 +57,11 @@ import {
   buildBulkUpdatedLogs,
   calculateDailyBleedMl,
   createEmptyDailyLog,
+  deduplicateReminders,
   formatLocalDateISO,
   hasAnyLoggedData,
+  isReminderDueForTrigger,
+  resolveReminderScheduleMode,
 } from './services/clinicalAnalytics';
 import { PinLockScreen, OnboardingSetupOptions } from './components/PinLockScreen';
 import { DailyLogView } from './components/DailyLogView';
@@ -86,31 +88,7 @@ const NAV_ITEMS: {
 
 const AUTO_LOCK_MS = 2 * 60 * 1000; // 2 minutes
 
-export function deduplicateReminders(
-  list: MedicationReminder[]
-): MedicationReminder[] {
-  const seen = new Set<string>();
-  const usedNotificationIds = new Set<number>();
-  const cleaned: MedicationReminder[] = [];
-  for (const r of list) {
-    const time = (r.time || '').trim();
-    const label = (r.label || 'Daily Dose').trim();
-    if (!time) continue;
-    const key = `${time}::${label.toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const id = r.id || `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const notificationId = computeReminderNotificationId(
-      { id, time, label, notificationId: r.notificationId },
-      usedNotificationIds
-    );
-    cleaned.push({ ...r, id, time, label, notificationId });
-  }
-  return cleaned.sort((a, b) => {
-    const timeCmp = a.time.localeCompare(b.time);
-    return timeCmp !== 0 ? timeCmp : a.label.localeCompare(b.label);
-  });
-}
+export { deduplicateReminders };
 
 function createInitialVault(
   aliasIdentifier = '',
@@ -165,7 +143,7 @@ export default function App() {
   const themePrefRef = useRef<ThemePreference>(DEFAULT_THEME_PREFERENCE);
   const persistSeqRef = useRef<number>(0);
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const lastFiredMinuteRef = useRef<string>('');
+  const inMemoryFiredIdsRef = useRef<Map<string, number>>(new Map());
   const inactivityTimerRef = useRef<number | null>(null);
 
   vaultDataRef.current = vaultData;
@@ -340,35 +318,78 @@ export default function App() {
     );
   }, [vaultData?.reminders, vaultData?.discreetNotificationText]);
 
-  // In-app discreet reminder check every 15 seconds
+  // In-app discreet reminder & timer check (every 15s + on foreground/unlock/focus)
   useEffect(() => {
     if (isLocked || !vaultData) return;
     const checkReminders = () => {
-      const now = new Date();
-      const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(
-        now.getMinutes()
-      ).padStart(2, '0')}`;
-      const minuteStamp = `${formatLocalDateISO(now)}-${hhmm}`;
-      if (lastFiredMinuteRef.current === minuteStamp) return;
+      const currentVault = vaultDataRef.current;
+      if (!currentVault) return;
+      const nowMs = Date.now();
+      const dueIds = new Set<string>();
+      const activeIds = new Set(currentVault.reminders.map((rem) => rem.id));
 
-      const due = vaultData.reminders.some((r) => r.enabled && r.time === hhmm);
-      if (due) {
-        lastFiredMinuteRef.current = minuteStamp;
+      for (const cachedId of inMemoryFiredIdsRef.current.keys()) {
+        if (!activeIds.has(cachedId)) {
+          inMemoryFiredIdsRef.current.delete(cachedId);
+        }
+      }
+
+      for (const r of currentVault.reminders) {
+        let prevMem = inMemoryFiredIdsRef.current.get(r.id);
+        if (
+          prevMem !== undefined &&
+          resolveReminderScheduleMode(r) === 'interval' &&
+          typeof r.anchorTimestampMs === 'number' &&
+          prevMem < r.anchorTimestampMs
+        ) {
+          inMemoryFiredIdsRef.current.delete(r.id);
+          prevMem = undefined;
+        }
+        const effectiveReminder: MedicationReminder =
+          prevMem !== undefined && prevMem > (r.lastTriggeredMs ?? -Infinity)
+            ? { ...r, lastTriggeredMs: prevMem }
+            : r;
+        const { due, triggerTimeMs } = isReminderDueForTrigger(effectiveReminder, nowMs);
+        if (due) {
+          dueIds.add(r.id);
+          inMemoryFiredIdsRef.current.set(r.id, triggerTimeMs);
+        }
+      }
+
+      if (dueIds.size > 0) {
         const text =
-          vaultData.discreetNotificationText.trim() ||
+          currentVault.discreetNotificationText.trim() ||
           DEFAULT_DISCREET_NOTIFICATION_TEXT;
         setActiveReminderBanner(text);
         notificationService.triggerDiscreetBrowserAlert(text);
+
+        void updateVault((prev) => ({
+          ...prev,
+          reminders: prev.reminders.map((r) =>
+            dueIds.has(r.id)
+              ? {
+                  ...r,
+                  lastTriggeredMs: nowMs,
+                  snoozedUntilMs: undefined,
+                }
+              : r
+          ),
+          updatedAt: new Date().toISOString(),
+        }));
       }
     };
     checkReminders();
     setGreeting(getTimeOfDayGreeting(new Date()));
+    window.addEventListener('focus', checkReminders);
     const id = window.setInterval(() => {
       checkReminders();
       setGreeting(getTimeOfDayGreeting(new Date()));
     }, 15000);
-    return () => window.clearInterval(id);
-  }, [isLocked, vaultData]);
+    return () => {
+      window.removeEventListener('focus', checkReminders);
+      window.clearInterval(id);
+    };
+  }, [isLocked, vaultData, updateVault]);
 
   // PIN handlers
   const handleCreatePin = async (
@@ -518,6 +539,7 @@ export default function App() {
       decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array }
     ): Promise<void> => {
       persistSeqRef.current += 1;
+      inMemoryFiredIdsRef.current.clear();
       await storageService.saveEncryptedVault(envelope);
       const rawReminders = Array.isArray(decrypted.data.reminders)
         ? decrypted.data.reminders

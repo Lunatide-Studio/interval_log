@@ -184,6 +184,7 @@ export interface LoggedMedication {
   route?: TreatmentRoute;
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
+  quantity?: number;
   cadence?: TreatmentCadence;
   intervalHours?: number;
   intervalDays?: number;
@@ -202,6 +203,7 @@ export interface MedicationDoseLog {
   route?: TreatmentRoute;
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
+  quantity?: number;
   cadence?: TreatmentCadence;
   intervalHours?: number;
   intervalDays?: number;
@@ -217,6 +219,7 @@ export interface SavedRegimenItem {
   route?: TreatmentRoute;
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
+  quantity?: number;
   cadence?: TreatmentCadence;
   intervalHours?: number;
   intervalDays?: number;
@@ -254,12 +257,56 @@ export interface DailyLog {
   updatedAt: string;
 }
 
+export type ReminderScheduleMode = 'fixed_time' | 'interval';
+
+export type ReminderRepeatRule =
+  | 'daily'
+  | 'weekdays'
+  | 'weekends'
+  | 'interval_days';
+
 export interface MedicationReminder {
   id: string;
-  time: string; // HH:MM 24h
+  time: string; // HH:MM 24h (primary clock time for fixed_time; reference clock time for interval timers)
   label: string;
   enabled: boolean;
   notificationId?: number;
+  scheduleMode?: ReminderScheduleMode;
+  repeatRule?: ReminderRepeatRule;
+  repeatIntervalDays?: number;
+  repeatAnchorDate?: string; // YYYY-MM-DD local anchor for 'interval_days'
+  intervalMinutes?: number; // Interval timer duration in minutes (e.g., 240 = 4h)
+  anchorTimestampMs?: number; // Epoch ms when interval timer started / last restarted
+  lastTriggeredMs?: number; // Epoch ms of last fired alert (prevents duplicate alerts)
+  snoozedUntilMs?: number; // Optional epoch ms when snoozed
+}
+
+export interface ReminderCountdownStatus {
+  mode: ReminderScheduleMode;
+  enabled: boolean;
+  dueMs: number | null;
+  remainingMs: number | null;
+  elapsedMs: number | null;
+  isOverdue: boolean;
+  isDueNow: boolean;
+  isSnoozed: boolean;
+  hmsText: string | null;
+  overdueText: string | null;
+  elapsedText: string | null;
+  dueClockLabel: string | null;
+}
+
+export interface NextReminderSummary {
+  reminder: MedicationReminder;
+  label: string;
+  scheduleLabel: string;
+  dueMs: number;
+  countdown: string;
+  overdueDuration: string | null;
+  isOverdue: boolean;
+  isSnoozed: boolean;
+  nextDueClock: string;
+  overdueCount: number;
 }
 
 export interface MedicationCatalogItem {
@@ -450,6 +497,7 @@ export interface TimestampedDoseRecord {
   dosageMg: string;
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
+  quantity?: number;
   category: TreatmentCategory;
   route: TreatmentRoute;
   cadence?: TreatmentCadence;
