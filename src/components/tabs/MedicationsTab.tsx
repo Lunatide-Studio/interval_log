@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bell,
-  BellRing,
   Bookmark,
   BookmarkCheck,
   CalendarRange,
@@ -34,7 +33,6 @@ import {
   MedicationRegimenType,
   MedicationReminder,
   ReminderRepeatRule,
-  ReminderScheduleMode,
   SavedRegimenItem,
   SymptomReliefOption,
   TreatmentCadence,
@@ -56,6 +54,7 @@ import {
   TREATMENT_ROUTE_LABELS,
   TREATMENT_ROUTE_SHORT_LABELS,
   addDaysISO,
+  DoseTimerMatchTarget,
   buildOptionalDoseTimestamp,
   buildTimestampForDate,
   clearReminderSnooze,
@@ -122,6 +121,8 @@ function buildQuickLogCandidateKey(
 
 interface QuickLogCandidate {
   key: string;
+  regimenId?: string;
+  medicationKey?: string;
   name: string;
   dosageMg: string;
   dosageAmount: string;
@@ -148,6 +149,157 @@ interface DoseLogConfirmation {
     scheduleLabel: string;
     isOverdue: boolean;
   };
+}
+
+type UnifiedReminderCadence =
+  | 'daily'
+  | 'weekdays'
+  | 'weekends'
+  | 'interval_days'
+  | 'interval_hours';
+
+const REGIMEN_REMINDER_LABEL_STOP_WORDS = new Set([
+  'timer',
+  'dose',
+  'doses',
+  'med',
+  'meds',
+  'medication',
+  'medications',
+  'treatment',
+  'next',
+  'every',
+  'hour',
+  'hours',
+  'hr',
+  'hrs',
+  'min',
+  'mins',
+  'minute',
+  'minutes',
+  'day',
+  'days',
+  'daily',
+  'weekly',
+  'weekdays',
+  'weekends',
+  'reminder',
+  'reminders',
+  'schedule',
+  'checkin',
+  'tablet',
+  'tablets',
+  'capsule',
+  'capsules',
+  'pill',
+  'pills',
+  'liquid',
+  'patch',
+  'patches',
+  'drops',
+  'morning',
+  'afternoon',
+  'evening',
+  'night',
+  'bedtime',
+  'am',
+  'pm',
+]);
+
+function normalizeMedicationTextForMatch(raw: string): {
+  full: string;
+  base: string;
+  tokens: string[];
+} {
+  const clean = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  const full = clean(raw);
+  const base = clean(raw.replace(/\([^)]*\)/g, ' ')) || full;
+  const tokenSet = new Set<string>();
+  for (const part of `${full} ${base}`.split(/\s+/)) {
+    if (
+      part.length >= 3 &&
+      !REGIMEN_REMINDER_LABEL_STOP_WORDS.has(part) &&
+      !/^\d+$/.test(part)
+    ) {
+      tokenSet.add(part);
+    }
+  }
+  return { full, base, tokens: Array.from(tokenSet) };
+}
+
+function scoreReminderToRegimenItem(
+  rem: MedicationReminder,
+  item: SavedRegimenItem,
+  regimenCandidateKey: string,
+  composedDosage: string
+): number {
+  const remRegimenId = rem.regimenId?.trim();
+  if (remRegimenId) {
+    return remRegimenId === item.id ? 400 : 0;
+  }
+
+  const remMedKey = rem.medicationKey?.trim();
+  if (remMedKey) {
+    return remMedKey === regimenCandidateKey ? 320 : 0;
+  }
+
+  const itemNorm = normalizeMedicationTextForMatch(item.name);
+  if (!itemNorm.full && itemNorm.tokens.length === 0) return 0;
+
+  const compactDosage = composedDosage.trim().toLowerCase().replace(/\s+/g, '');
+  const remLabelCompact = rem.label.trim().toLowerCase().replace(/\s+/g, '');
+  const dosageBonus =
+    compactDosage.length >= 2 && remLabelCompact.includes(compactDosage) ? 25 : 0;
+
+  const remMedName = rem.medicationName?.trim();
+  if (remMedName) {
+    const medNorm = normalizeMedicationTextForMatch(remMedName);
+    if (medNorm.full && itemNorm.full && medNorm.full === itemNorm.full) {
+      return 240 + dosageBonus;
+    }
+    if (medNorm.base && itemNorm.base && medNorm.base === itemNorm.base) {
+      return 200 + dosageBonus;
+    }
+    return 0;
+  }
+
+  // Legacy fallback: match against reminder label using normalized name + optional dosage
+  const labelNorm = normalizeMedicationTextForMatch(rem.label);
+  if (!labelNorm.full && labelNorm.tokens.length === 0) return 0;
+
+  if (
+    itemNorm.full.length >= 3 &&
+    (labelNorm.full === itemNorm.full || labelNorm.full.includes(itemNorm.full))
+  ) {
+    return 140 + dosageBonus;
+  }
+  if (
+    itemNorm.base.length >= 3 &&
+    (labelNorm.base === itemNorm.base || labelNorm.base.includes(itemNorm.base))
+  ) {
+    return 120 + dosageBonus;
+  }
+  if (
+    itemNorm.tokens.length > 0 &&
+    itemNorm.tokens.every((t) => labelNorm.tokens.includes(t))
+  ) {
+    return 80 + itemNorm.tokens.length * 10 + dosageBonus;
+  }
+  const parenAliases = Array.from(item.name.matchAll(/\(([^)]+)\)/g))
+    .map((m) => normalizeMedicationTextForMatch(m[1]).full)
+    .filter((alias) => alias.length >= 3);
+  if (
+    parenAliases.some(
+      (alias) => labelNorm.full === alias || labelNorm.full.includes(alias)
+    )
+  ) {
+    return 90 + dosageBonus;
+  }
+  return 0;
 }
 
 function formatDoseDateTimeLocal(timestamp?: string, fallbackDate?: string): string {
@@ -346,25 +498,25 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
   // Uniform accordion expansion state matching PainPelvicTab
   const [loggedDosesExpanded, setLoggedDosesExpanded] = useState<boolean>(true);
-  const [regimenExpanded, setRegimenExpanded] = useState<boolean>(false);
+  const [regimenExpanded, setRegimenExpanded] = useState<boolean>(reminders.length > 0);
   const [logMedExpanded, setLogMedExpanded] = useState<boolean>(false);
-  const [remindersExpanded, setRemindersExpanded] = useState<boolean>(reminders.length > 0);
+  const [discreetLockExpanded, setDiscreetLockExpanded] = useState<boolean>(false);
 
-  // Reminder states
-  const [newReminderMode, setNewReminderMode] = useState<ReminderScheduleMode>('fixed_time');
-  const [newReminderTime, setNewReminderTime] = useState('09:00');
-  const [newReminderRepeatRule, setNewReminderRepeatRule] =
-    useState<ReminderRepeatRule>('daily');
-  const [newReminderIntervalDays, setNewReminderIntervalDays] = useState('2');
-  const [newReminderAnchorDate, setNewReminderAnchorDate] = useState(todayISO);
-  const [newIntervalHours, setNewIntervalHours] = useState('6');
-  const [newIntervalMinutes, setNewIntervalMinutes] = useState('0');
-  const [newIntervalStartMode, setNewIntervalStartMode] = useState<'now' | 'custom_today'>('now');
-  const [newIntervalStartTime, setNewIntervalStartTime] = useState('');
-  const [newReminderLabel, setNewReminderLabel] = useState('');
-  const [reminderError, setReminderError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const [notifStatus, setNotifStatus] = useState<string | null>(null);
+
+  // Inline + Add Schedule states per Saved Active Regimen card
+  const [inlineScheduleRegimenId, setInlineScheduleRegimenId] = useState<string | null>(null);
+  const [inlineCadence, setInlineCadence] = useState<UnifiedReminderCadence>('daily');
+  const [inlineTime, setInlineTime] = useState('09:00');
+  const [inlineIntervalDays, setInlineIntervalDays] = useState('2');
+  const [inlineAnchorDate, setInlineAnchorDate] = useState(todayISO);
+  const [inlineIntervalHours, setInlineIntervalHours] = useState('6');
+  const [inlineIntervalMinutes, setInlineIntervalMinutes] = useState('0');
+  const [inlineStartMode, setInlineStartMode] = useState<'now' | 'custom_today'>('now');
+  const [inlineStartTime, setInlineStartTime] = useState('');
+  const [inlineLabel, setInlineLabel] = useState('');
+  const [inlineScheduleError, setInlineScheduleError] = useState<string | null>(null);
 
   // Bulk Log Doses modal states
   const [showBulkLogModal, setShowBulkLogModal] = useState(false);
@@ -414,12 +566,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
   const buildDoseLogConfirmation = (
     message: string,
-    loggedMedicationNames?: string | string[]
+    loggedMedicationTargets?:
+      | string
+      | string[]
+      | DoseTimerMatchTarget
+      | DoseTimerMatchTarget[]
   ): DoseLogConfirmation => {
-    if (!loggedMedicationNames) return { message };
+    if (!loggedMedicationTargets) return { message };
     const matched = findMatchingActiveIntervalTimer(
       reminders,
-      loggedMedicationNames,
+      loggedMedicationTargets,
       nowMs
     );
     if (!matched) return { message };
@@ -544,6 +700,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       const defaultQuantity = normalizeMedicationQuantity(item.quantity);
       const candidate: QuickLogCandidate = {
         key,
+        regimenId: item.id,
+        medicationKey: key,
         name,
         dosageMg: dosage,
         dosageAmount: amount,
@@ -599,6 +757,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
         const candidateObj: QuickLogCandidate = {
           key,
+          medicationKey: key,
           name,
           dosageMg: dosage,
           dosageAmount: amount,
@@ -658,6 +817,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       recordTimestamp(key, name, dosage, selectedDate, m.timestamp);
       const candidateObj: QuickLogCandidate = {
         key,
+        medicationKey: key,
         name,
         dosageMg: dosage,
         dosageAmount: amount,
@@ -747,6 +907,77 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     () => computeNextReminderSummary(reminders, nowMs),
     [reminders, nowMs]
   );
+
+  const savedRegimenLookup = useMemo(
+    () =>
+      savedRegimen
+        .map((item) => {
+          const name = item.name.trim();
+          if (!name) return null;
+          const parsed = parseDosageAmountAndUnit(item.dosageMg);
+          const unit = item.dosageUnit ?? parsed.dosageUnit;
+          const dosage = composeDosageString(
+            item.dosageAmount,
+            item.dosageUnit,
+            item.dosageMg
+          );
+          const category = resolveTreatmentCategory({
+            category: item.category,
+            regimenType: item.regimenType,
+            route: item.route,
+          });
+          const route = resolveTreatmentRoute({
+            route: item.route,
+            category,
+            dosageUnit: unit,
+            name,
+          });
+          return {
+            regimenId: item.id,
+            medicationKey: buildQuickLogCandidateKey(name, dosage, category, route),
+            nameLower: name.toLowerCase(),
+          };
+        })
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null),
+    [savedRegimen]
+  );
+
+  const handleToggleInlineRegimenSchedule = (item: SavedRegimenItem) => {
+    setInlineScheduleError(null);
+    if (inlineScheduleRegimenId === item.id) {
+      setInlineScheduleRegimenId(null);
+      return;
+    }
+    setInlineScheduleRegimenId(item.id);
+    setInlineLabel('');
+    setInlineStartTime('');
+    setInlineStartMode('now');
+    setInlineAnchorDate(todayISO);
+    const cadence: UnifiedReminderCadence | null =
+      item.cadence === 'hourly' || (item.intervalHours && item.intervalHours > 0)
+        ? 'interval_hours'
+        : (item.cadence === 'interval' && item.intervalDays && item.intervalDays > 1) ||
+            item.cadence === 'weekly'
+          ? 'interval_days'
+          : 'daily';
+    setInlineCadence(cadence);
+    if (cadence === 'interval_hours') {
+      setInlineIntervalHours(
+        item.intervalHours && item.intervalHours > 0
+          ? String(Math.min(168, Math.max(1, Math.round(item.intervalHours))))
+          : '6'
+      );
+      setInlineIntervalMinutes('0');
+    } else if (cadence === 'interval_days') {
+      const days =
+        item.cadence === 'weekly'
+          ? 7
+          : item.intervalDays && item.intervalDays > 1
+            ? Math.min(365, Math.max(1, Math.round(item.intervalDays)))
+            : 2;
+      setInlineIntervalDays(String(days));
+    }
+  };
 
   const filteredCatalog = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -889,7 +1120,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         `Logged ${candidate.name}${formattedDose ? ` (${formattedDose})` : ''}${
           formattedTime ? ` at ${formattedTime}` : ''
         } for ${selectedDate}`,
-        candidate.name
+        {
+          regimenId: candidate.regimenId,
+          medicationKey:
+            candidate.medicationKey ?? (candidate.isFromRegimen ? undefined : candidate.key),
+          name: candidate.name,
+          dosageMg: candidate.dosageMg,
+        }
       )
     );
   };
@@ -993,12 +1230,22 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     }
     const formattedDose = formatDoseSummaryWithQuantity(entry);
     const formattedTime = formatDoseTime12h(timestamp);
+    const matchedRegimenOpt = savedRegimenLookup.find(
+      (opt) =>
+        opt.medicationKey === addedKey ||
+        opt.nameLower === nameToUse.toLowerCase()
+    );
     setQuickLogConfirmation(
       buildDoseLogConfirmation(
         `Logged ${nameToUse}${formattedDose ? ` (${formattedDose})` : ''}${
           formattedTime ? ` at ${formattedTime}` : ''
         } for ${selectedDate}`,
-        nameToUse
+        {
+          regimenId: matchedRegimenOpt?.regimenId,
+          medicationKey: addedKey,
+          name: nameToUse,
+          dosageMg: currentComposedDosage,
+        }
       )
     );
     setQuery('');
@@ -1285,6 +1532,26 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       )
     );
 
+    const updatedMedKey = buildQuickLogCandidateKey(
+      trimmedName,
+      composedDosage,
+      regimenEditCategory,
+      regimenEditRoute
+    );
+    if (reminders.some((r) => r.regimenId === itemId)) {
+      onChangeReminders(
+        reminders.map((r) =>
+          r.regimenId === itemId
+            ? {
+                ...r,
+                medicationName: trimmedName,
+                medicationKey: updatedMedKey,
+              }
+            : r
+        )
+      );
+    }
+
     const summary = formatDoseSummaryWithQuantity({
       dosageAmount: trimmedAmount,
       dosageUnit: regimenEditUnit,
@@ -1311,6 +1578,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
     const timestamp = buildOptionalDoseTimestamp(selectedDate, regimenDailyTime);
     const toAdd: LoggedMedication[] = [];
+    const loggedMatchTargets: DoseTimerMatchTarget[] = [];
     for (const item of dailyItems) {
       const alreadyLogged = normalizedSelectedDateMeds.some(
         (m) =>
@@ -1349,6 +1617,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           cycleDays: item.cycleDays,
           timestamp,
         });
+        loggedMatchTargets.push({
+          regimenId: item.id,
+          medicationKey: buildQuickLogCandidateKey(item.name.trim(), item.dosageMg, category, route),
+          name: item.name,
+          dosageMg: item.dosageMg,
+        });
       }
     }
 
@@ -1365,164 +1639,255 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       `Logged ${toAdd.length} daily treatment${toAdd.length > 1 ? 's' : ''}${
         formattedTime ? ` at ${formattedTime}` : ''
       } for ${selectedDate}.`,
-      toAdd.map((m) => m.name)
+      loggedMatchTargets
     );
     setRegimenNotice(confirmation);
     setQuickLogConfirmation(confirmation);
     setRegimenDailyTime('');
   };
 
-  const handleAddReminder = () => {
-    setReminderError(null);
+  const buildValidatedReminder = (draft: {
+    cadence: UnifiedReminderCadence;
+    clockTime: string;
+    intervalDaysStr: string;
+    anchorDate: string;
+    intervalHoursStr: string;
+    intervalMinutesStr: string;
+    startMode: 'now' | 'custom_today';
+    startTime: string;
+    label: string;
+    regimenId?: string;
+    medicationName?: string;
+    medicationKey?: string;
+  }): { ok: true; reminder: MedicationReminder } | { ok: false; error: string } => {
     const id = `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const usedIds = new Set<number>(
       reminders
         .map((r) => r.notificationId)
         .filter((nid): nid is number => typeof nid === 'number' && nid > 0)
     );
+    const linkedRegimenId = draft.regimenId?.trim() || undefined;
+    const linkedMedicationName = draft.medicationName?.trim() || undefined;
+    const linkedMedicationKey = draft.medicationKey?.trim() || undefined;
+    const newLinkKey = (
+      linkedRegimenId ||
+      linkedMedicationKey ||
+      linkedMedicationName ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
 
-    if (newReminderMode === 'interval') {
-      const parsedHours = Number.parseInt(newIntervalHours.trim() || '0', 10);
-      const parsedMins = Number.parseInt(newIntervalMinutes.trim() || '0', 10);
+    if (draft.cadence === 'interval_hours') {
+      const parsedHours = Number.parseInt(draft.intervalHoursStr.trim() || '0', 10);
+      const parsedMins = Number.parseInt(draft.intervalMinutesStr.trim() || '0', 10);
       if (
         !Number.isFinite(parsedHours) ||
         !Number.isFinite(parsedMins) ||
         parsedHours < 0 ||
         parsedMins < 0
       ) {
-        setReminderError('Enter valid non-negative hours and minutes.');
-        return;
+        return { ok: false, error: 'Enter valid non-negative hours and minutes.' };
       }
       const totalMinutes = parsedHours * 60 + parsedMins;
       if (totalMinutes < 1 || totalMinutes > 10080) {
-        setReminderError('Enter an interval between 1 minute and 7 days (168 hours).');
-        return;
+        return {
+          ok: false,
+          error: 'Enter an interval between 1 minute and 7 days (168 hours).',
+        };
       }
 
       let anchorTimestampMs = Date.now();
-      if (newIntervalStartMode === 'custom_today') {
-        const parsedStart = parseHHMM(newIntervalStartTime);
+      if (draft.startMode === 'custom_today') {
+        const parsedStart = parseHHMM(draft.startTime);
         if (!parsedStart) {
-          setReminderError('Pick a start time for today, or switch to Start Now.');
-          return;
+          return {
+            ok: false,
+            error: 'Pick a start time for today, or switch to Start Now.',
+          };
         }
-        const customMs = parseDoseTimestampMs(newIntervalStartTime, todayISO);
+        const customMs = parseDoseTimestampMs(draft.startTime, todayISO);
         if (customMs === null) {
-          setReminderError('Enter a valid start time.');
-          return;
+          return { ok: false, error: 'Enter a valid start time.' };
         }
         anchorTimestampMs = customMs;
       }
 
       const intervalLabel = formatIntervalDurationLabel(totalMinutes);
-      const normalizedLabel = newReminderLabel.trim() || `${intervalLabel} Timer`;
-      const duplicateExists = reminders.some(
-        (r) =>
+      const normalizedLabel =
+        draft.label.trim() ||
+        (linkedMedicationName
+          ? `${linkedMedicationName} (${intervalLabel})`
+          : `${intervalLabel} Timer`);
+      const duplicateExists = reminders.some((r) => {
+        const existingLinkKey = (
+          r.regimenId ||
+          r.medicationKey ||
+          r.medicationName ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
+        return (
           resolveReminderScheduleMode(r) === 'interval' &&
           r.intervalMinutes === totalMinutes &&
-          r.label.trim().toLowerCase() === normalizedLabel.toLowerCase()
-      );
+          r.label.trim().toLowerCase() === normalizedLabel.toLowerCase() &&
+          existingLinkKey === newLinkKey
+        );
+      });
       if (duplicateExists) {
-        setReminderError('An interval timer with this duration and label already exists.');
-        return;
+        return {
+          ok: false,
+          error: 'An interval timer with this duration and label already exists.',
+        };
       }
 
       const firstDueTime = formatDoseTime24h(
         new Date(anchorTimestampMs + totalMinutes * 60_000).toISOString()
       );
-      const item: MedicationReminder = {
-        id,
-        time: firstDueTime || '09:00',
-        label: normalizedLabel,
-        enabled: true,
-        scheduleMode: 'interval',
-        intervalMinutes: totalMinutes,
-        anchorTimestampMs,
-        notificationId: computeReminderNotificationId(
-          {
-            id,
-            time: firstDueTime || '09:00',
-            label: normalizedLabel,
-            scheduleMode: 'interval',
-            intervalMinutes: totalMinutes,
-          },
-          usedIds
-        ),
+      return {
+        ok: true,
+        reminder: {
+          id,
+          time: firstDueTime || '09:00',
+          label: normalizedLabel,
+          enabled: true,
+          scheduleMode: 'interval',
+          intervalMinutes: totalMinutes,
+          anchorTimestampMs,
+          regimenId: linkedRegimenId,
+          medicationName: linkedMedicationName,
+          medicationKey: linkedMedicationKey,
+          notificationId: computeReminderNotificationId(
+            {
+              id,
+              time: firstDueTime || '09:00',
+              label: normalizedLabel,
+              scheduleMode: 'interval',
+              intervalMinutes: totalMinutes,
+            },
+            usedIds
+          ),
+        },
       };
-      onChangeReminders([...reminders, item]);
-      setNewReminderLabel('');
-      setNewIntervalStartTime('');
-      return;
     }
 
-    const parsedClock = parseHHMM(newReminderTime);
+    const parsedClock = parseHHMM(draft.clockTime);
     if (!parsedClock) {
-      setReminderError('Choose a valid clock time.');
-      return;
+      return { ok: false, error: 'Choose a valid clock time.' };
     }
 
     let repeatIntervalDays: number | undefined;
     let repeatAnchorDate: string | undefined;
-    if (newReminderRepeatRule === 'interval_days') {
-      const parsedDays = Number.parseInt(newReminderIntervalDays.trim(), 10);
+    if (draft.cadence === 'interval_days') {
+      const parsedDays = Number.parseInt(draft.intervalDaysStr.trim(), 10);
       if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 365) {
-        setReminderError('Enter a day interval between 1 and 365.');
-        return;
+        return { ok: false, error: 'Enter a day interval between 1 and 365.' };
       }
       repeatIntervalDays = parsedDays;
-      repeatAnchorDate = /^\d{4}-\d{2}-\d{2}$/.test(newReminderAnchorDate)
-        ? newReminderAnchorDate
+      repeatAnchorDate = /^\d{4}-\d{2}-\d{2}$/.test(draft.anchorDate)
+        ? draft.anchorDate
         : todayISO;
     }
 
-    const normalizedLabel = newReminderLabel.trim() || 'Daily Dose';
+    const resolvedRepeatRule: ReminderRepeatRule =
+      draft.cadence === 'interval_days' && repeatIntervalDays === 1
+        ? 'daily'
+        : draft.cadence;
+    if (resolvedRepeatRule === 'daily') {
+      repeatIntervalDays = undefined;
+      repeatAnchorDate = undefined;
+    }
+
+    const normalizedLabel =
+      draft.label.trim() || linkedMedicationName || 'Daily Dose';
     const time = `${String(parsedClock.hours).padStart(2, '0')}:${String(
       parsedClock.minutes
     ).padStart(2, '0')}`;
-    const duplicateExists = reminders.some(
-      (r) =>
+    const duplicateExists = reminders.some((r) => {
+      const existingLinkKey = (
+        r.regimenId ||
+        r.medicationKey ||
+        r.medicationName ||
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      return (
         resolveReminderScheduleMode(r) === 'fixed_time' &&
-        resolveReminderRepeatRule(r) === newReminderRepeatRule &&
+        resolveReminderRepeatRule(r) === resolvedRepeatRule &&
+        (resolvedRepeatRule !== 'interval_days' ||
+          Math.max(1, Math.round(r.repeatIntervalDays ?? 2)) === repeatIntervalDays) &&
         r.time.trim() === time &&
-        r.label.trim().toLowerCase() === normalizedLabel.toLowerCase()
-    );
+        r.label.trim().toLowerCase() === normalizedLabel.toLowerCase() &&
+        existingLinkKey === newLinkKey
+      );
+    });
     if (duplicateExists) {
-      setReminderError('Reminder already exists for this time and schedule.');
-      return;
+      return {
+        ok: false,
+        error: 'Reminder already exists for this time and schedule.',
+      };
     }
 
-    const item: MedicationReminder = {
-      id,
-      time,
-      label: normalizedLabel,
-      enabled: true,
-      scheduleMode: 'fixed_time',
-      repeatRule: newReminderRepeatRule,
-      repeatIntervalDays,
-      repeatAnchorDate,
-      notificationId: computeReminderNotificationId(
-        { id, time, label: normalizedLabel, scheduleMode: 'fixed_time' },
-        usedIds
-      ),
+    return {
+      ok: true,
+      reminder: {
+        id,
+        time,
+        label: normalizedLabel,
+        enabled: true,
+        scheduleMode: 'fixed_time',
+        repeatRule: resolvedRepeatRule,
+        repeatIntervalDays,
+        repeatAnchorDate,
+        regimenId: linkedRegimenId,
+        medicationName: linkedMedicationName,
+        medicationKey: linkedMedicationKey,
+        notificationId: computeReminderNotificationId(
+          { id, time, label: normalizedLabel, scheduleMode: 'fixed_time' },
+          usedIds
+        ),
+      },
     };
-    onChangeReminders([...reminders, item]);
-    setNewReminderLabel('');
   };
 
-  const handleClearAllReminders = () => {
-    setReminderError(null);
-    onChangeReminders([]);
+  const handleAddInlineRegimenSchedule = (
+    item: SavedRegimenItem,
+    regimenCandidateKey: string
+  ) => {
+    setInlineScheduleError(null);
+    const result = buildValidatedReminder({
+      cadence: inlineCadence,
+      clockTime: inlineTime,
+      intervalDaysStr: inlineIntervalDays,
+      anchorDate: inlineAnchorDate,
+      intervalHoursStr: inlineIntervalHours,
+      intervalMinutesStr: inlineIntervalMinutes,
+      startMode: inlineStartMode,
+      startTime: inlineStartTime,
+      label: inlineLabel,
+      regimenId: item.id,
+      medicationName: item.name.trim(),
+      medicationKey: regimenCandidateKey,
+    });
+    if (!result.ok) {
+      setInlineScheduleError(result.error);
+      return;
+    }
+    onChangeReminders([...reminders, result.reminder]);
+    setInlineScheduleRegimenId(null);
+    setInlineLabel('');
+    setInlineStartTime('');
   };
 
   const handleToggleReminder = (id: string) => {
-    setReminderError(null);
     onChangeReminders(
       reminders.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r))
     );
   };
 
   const handleRestartIntervalTimer = (id: string) => {
-    setReminderError(null);
     const now = Date.now();
     onChangeReminders(
       reminders.map((r) => (r.id === id ? restartIntervalReminder(r, now) : r))
@@ -1545,7 +1910,6 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   };
 
   const handleSnoozeReminder = (id: string, snoozeMinutes = 15) => {
-    setReminderError(null);
     const now = Date.now();
     onChangeReminders(
       reminders.map((r) => (r.id === id ? snoozeReminder(r, snoozeMinutes, now) : r))
@@ -1553,14 +1917,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   };
 
   const handleClearReminderSnooze = (id: string) => {
-    setReminderError(null);
     onChangeReminders(
       reminders.map((r) => (r.id === id ? clearReminderSnooze(r) : r))
     );
   };
 
   const handleRemoveReminder = (id: string) => {
-    setReminderError(null);
     onChangeReminders(reminders.filter((r) => r.id !== id));
   };
 
@@ -1581,22 +1943,83 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const dailySavedCount = savedRegimen.filter((r) =>
     r.cadence ? r.cadence === 'daily' : r.regimenType === 'daily'
   ).length;
-  const activeRemindersCount = reminders.filter((r) => r.enabled).length;
   const sortedReminders = useMemo(
     () => sortRemindersByNextDue(reminders, nowMs),
     [reminders, nowMs]
   );
 
-  const intervalPreviewStatus = useMemo(() => {
-    if (newReminderMode !== 'interval') return null;
-    const h = Number.parseInt(newIntervalHours.trim() || '0', 10);
-    const m = Number.parseInt(newIntervalMinutes.trim() || '0', 10);
+  // Group sorted reminders by regimenId with normalized name/dosage fallback for legacy entries
+  const regimenLinkedRemindersMap = useMemo(() => {
+    const grouped = new Map<string, MedicationReminder[]>();
+    if (savedRegimen.length === 0) return grouped;
+
+    const regimenMeta = savedRegimen.map((item) => {
+      const parsed = parseDosageAmountAndUnit(item.dosageMg);
+      const unit = item.dosageUnit ?? parsed.dosageUnit;
+      const category = resolveTreatmentCategory({
+        category: item.category,
+        regimenType: item.regimenType,
+        route: item.route,
+      });
+      const route = resolveTreatmentRoute({
+        route: item.route,
+        category,
+        dosageUnit: unit,
+        name: item.name,
+      });
+      const composedDosage = composeDosageString(
+        item.dosageAmount,
+        item.dosageUnit,
+        item.dosageMg
+      );
+      const candidateKey = buildQuickLogCandidateKey(
+        item.name.trim(),
+        composedDosage,
+        category,
+        route
+      );
+      grouped.set(item.id, []);
+      return { item, candidateKey, composedDosage };
+    });
+
+    for (const rem of sortedReminders) {
+      let bestId: string | null = null;
+      let bestScore = 0;
+      for (const meta of regimenMeta) {
+        const s = scoreReminderToRegimenItem(
+          rem,
+          meta.item,
+          meta.candidateKey,
+          meta.composedDosage
+        );
+        if (s > bestScore) {
+          bestScore = s;
+          bestId = meta.item.id;
+        }
+      }
+      if (bestId) {
+        grouped.get(bestId)!.push(rem);
+      }
+    }
+    return grouped;
+  }, [savedRegimen, sortedReminders]);
+
+  const computeIntervalPreview = (
+    cadence: UnifiedReminderCadence,
+    hoursStr: string,
+    minsStr: string,
+    startMode: 'now' | 'custom_today',
+    startTime: string
+  ) => {
+    if (cadence !== 'interval_hours') return null;
+    const h = Number.parseInt(hoursStr.trim() || '0', 10);
+    const m = Number.parseInt(minsStr.trim() || '0', 10);
     if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || m < 0) return null;
     const totalMins = h * 60 + m;
     if (totalMins < 1 || totalMins > 10080) return null;
     let anchor = nowMs;
-    if (newIntervalStartMode === 'custom_today') {
-      const parsedMs = parseDoseTimestampMs(newIntervalStartTime, todayISO);
+    if (startMode === 'custom_today') {
+      const parsedMs = parseDoseTimestampMs(startTime, todayISO);
       if (parsedMs === null) return null;
       anchor = parsedMs;
     }
@@ -1605,15 +2028,28 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       intervalLabel: formatIntervalDurationLabel(totalMins),
       dueClock: formatDueClockLabel(dueMs, nowMs),
     };
-  }, [
-    newIntervalHours,
-    newIntervalMinutes,
-    newIntervalStartMode,
-    newIntervalStartTime,
-    newReminderMode,
-    nowMs,
-    todayISO,
-  ]);
+  };
+
+  const inlineIntervalPreviewStatus = useMemo(
+    () =>
+      computeIntervalPreview(
+        inlineCadence,
+        inlineIntervalHours,
+        inlineIntervalMinutes,
+        inlineStartMode,
+        inlineStartTime
+      ),
+    [
+      inlineCadence,
+      inlineIntervalHours,
+      inlineIntervalMinutes,
+      inlineStartMode,
+      inlineStartTime,
+      nowMs,
+      todayISO,
+    ]
+  );
+
   const selectedDropdownCandidate = allExistingCandidates.find(
     (c) => c.key === quickDropdownKey
   );
@@ -1790,7 +2226,17 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             } across ${result.updatedDaysCount} ${
               result.updatedDaysCount === 1 ? 'day' : 'days'
             }${skippedNote}.`,
-            selectedTemplates.map((t) => t.name)
+            selectedTemplates.map((t): DoseTimerMatchTarget => {
+              const matchedRegimenOpt = savedRegimenLookup.find(
+                (opt) => opt.medicationKey === t.key
+              );
+              return {
+                regimenId: matchedRegimenOpt?.regimenId,
+                medicationKey: t.key,
+                name: t.name,
+                dosageMg: t.dosageMg,
+              };
+            })
           )
         );
       }
@@ -2679,6 +3125,28 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                 >
                   {savedRegimen.length} pinned
                 </span>
+                {visibility.reminders && nextReminderSummary && (
+                  <span
+                    className="px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums"
+                    style={
+                      nextReminderSummary.isOverdue
+                        ? {
+                            backgroundColor: 'rgba(217, 119, 6, 0.14)',
+                            color: '#B45309',
+                            border: '1px solid rgba(217, 119, 6, 0.35)',
+                          }
+                        : {
+                            backgroundColor: 'var(--accent-soft-bg)',
+                            color: 'var(--accent-text)',
+                            border: '1px solid var(--accent-border)',
+                          }
+                    }
+                  >
+                    {nextReminderSummary.isOverdue
+                      ? `Overdue +${nextReminderSummary.overdueDuration ?? '00:00:00'}`
+                      : `Next ${nextReminderSummary.countdown}`}
+                  </span>
+                )}
               </div>
               <p className="text-xs text-[var(--text-muted)] mt-0.5">
                 Prescriptions, supplements, infusions &amp; patches saved for one-tap logging
@@ -2834,6 +3302,20 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     dosageUnit: regimenEditUnit,
                     quantity: parseOptionalQuantityInput(regimenEditQuantity),
                   });
+                  const regimenDosageComposed = composeDosageString(
+                    item.dosageAmount,
+                    item.dosageUnit,
+                    item.dosageMg
+                  );
+                  const regimenCandidateKey = buildQuickLogCandidateKey(
+                    item.name.trim(),
+                    regimenDosageComposed,
+                    category,
+                    route
+                  );
+                  const linkedReminders = regimenLinkedRemindersMap.get(item.id) ?? [];
+                  const linkedRemindersCount = linkedReminders.length;
+                  const isAddingInlineSchedule = inlineScheduleRegimenId === item.id;
                   return (
                     <div
                       key={item.id}
@@ -2854,6 +3336,25 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             >
                               {badge}
                             </span>
+                            {visibility.reminders && linkedRemindersCount > 0 && (
+                              <span
+                                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums inline-flex items-center gap-1"
+                                style={{
+                                  backgroundColor: 'var(--bg-subtle)',
+                                  color: 'var(--text-secondary)',
+                                  border: '1px solid var(--border-hairline)',
+                                }}
+                                title={`${linkedRemindersCount} scheduled ${
+                                  linkedRemindersCount === 1 ? 'reminder' : 'reminders'
+                                } linked`}
+                              >
+                                <Bell className="w-2.5 h-2.5 shrink-0 text-[var(--accent-text)]" />
+                                <span>
+                                  {linkedRemindersCount}{' '}
+                                  {linkedRemindersCount === 1 ? 'schedule' : 'schedules'}
+                                </span>
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
                             {regimenDisplayDose || 'Standard'} · {cadenceLabel}
@@ -2912,6 +3413,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                               handleQuickLogCandidate(
                                 {
                                   key: item.id,
+                                  regimenId: item.id,
+                                  medicationKey: regimenCandidateKey,
                                   name: item.name,
                                   dosageMg: item.dosageMg,
                                   dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
@@ -2944,6 +3447,36 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                           >
                             Log
                           </button>
+                          {visibility.reminders && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleInlineRegimenSchedule(item)}
+                              aria-label={`Add schedule for ${item.name}`}
+                              aria-expanded={isAddingInlineSchedule}
+                              title={
+                                isAddingInlineSchedule
+                                  ? 'Close schedule form'
+                                  : `Add schedule for ${item.name}`
+                              }
+                              className="min-h-[44px] min-w-[44px] px-2.5 rounded-lg border flex items-center justify-center gap-1 text-xs font-semibold shrink-0 transition-colors"
+                              style={
+                                isAddingInlineSchedule
+                                  ? {
+                                      backgroundColor: 'var(--accent-soft-bg)',
+                                      borderColor: 'var(--accent-primary)',
+                                      color: 'var(--accent-text)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--bg-card)',
+                                      borderColor: 'var(--border-hairline)',
+                                      color: 'var(--text-secondary)',
+                                    }
+                              }
+                            >
+                              <Plus className="w-3.5 h-3.5 shrink-0" />
+                              <span className="hidden sm:inline">Add Schedule</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => startEditingRegimenItem(item)}
@@ -2972,6 +3505,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             type="button"
                             onClick={() => {
                               if (isEditingRegimen) cancelEditingRegimenItem();
+                              if (isAddingInlineSchedule) setInlineScheduleRegimenId(null);
                               onChangeSavedRegimen(savedRegimen.filter((r) => r.id !== item.id));
                             }}
                             aria-label={`Unpin ${item.name} from regimen`}
@@ -2981,6 +3515,519 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                           </button>
                         </div>
                       </div>
+
+                      {visibility.reminders && (linkedRemindersCount > 0 || isAddingInlineSchedule) && (
+                        <div className="px-3 pb-3 pt-2 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] space-y-2">
+                          {linkedRemindersCount > 0 && (
+                            <div className="space-y-1.5">
+                              {linkedReminders.map((rem) => {
+                                const mode = resolveReminderScheduleMode(rem);
+                                const status = getReminderCountdownStatus(rem, nowMs);
+                                const scheduleLabel = formatReminderRepeatRuleLabel(rem);
+                                const showCustomLabel =
+                                  rem.label.trim().toLowerCase() !== item.name.trim().toLowerCase() &&
+                                  rem.label.trim().toLowerCase() !==
+                                    `${item.name.trim()} (${scheduleLabel})`.toLowerCase();
+                                return (
+                                  <div
+                                    key={rem.id}
+                                    className="rounded-xl p-2.5 border space-y-2"
+                                    style={
+                                      status.isOverdue && rem.enabled
+                                        ? {
+                                            backgroundColor: 'rgba(217, 119, 6, 0.08)',
+                                            borderColor: 'rgba(217, 119, 6, 0.35)',
+                                          }
+                                        : {
+                                            backgroundColor: 'var(--bg-canvas)',
+                                            borderColor: 'var(--border-hairline)',
+                                          }
+                                    }
+                                  >
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="flex items-start gap-2 min-w-0 flex-1">
+                                        <span
+                                          className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
+                                          style={{
+                                            backgroundColor: rem.enabled
+                                              ? 'var(--accent-soft-bg)'
+                                              : 'var(--bg-subtle)',
+                                            color: rem.enabled
+                                              ? 'var(--accent-text)'
+                                              : 'var(--text-muted)',
+                                          }}
+                                        >
+                                          {mode === 'interval' ? (
+                                            <Timer className="w-3.5 h-3.5" />
+                                          ) : (
+                                            <Clock className="w-3.5 h-3.5" />
+                                          )}
+                                        </span>
+                                        <div className="min-w-0 flex-1">
+                                          <div className="flex items-center gap-1.5 flex-wrap">
+                                            <span className="text-xs font-semibold tabular-nums text-[var(--text-primary)]">
+                                              {mode === 'interval'
+                                                ? scheduleLabel
+                                                : `${rem.time} · ${scheduleLabel}`}
+                                            </span>
+                                            {status.isSnoozed && rem.enabled && (
+                                              <span
+                                                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                                                style={{
+                                                  backgroundColor: 'rgba(2, 132, 199, 0.14)',
+                                                  color: '#0369A1',
+                                                }}
+                                              >
+                                                Snoozed
+                                              </span>
+                                            )}
+                                            {showCustomLabel && (
+                                              <span className="text-[11px] text-[var(--text-secondary)] truncate">
+                                                · {rem.label}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
+                                            {!rem.enabled
+                                              ? 'Paused'
+                                              : status.isOverdue
+                                                ? `Due since ${status.dueClockLabel ?? 'now'}`
+                                                : `${
+                                                    status.elapsedText
+                                                      ? `Elapsed ${status.elapsedText} · `
+                                                      : ''
+                                                  }Next: ${status.dueClockLabel ?? rem.time}`}
+                                          </p>
+                                        </div>
+                                      </div>
+
+                                      <div className="shrink-0 text-right">
+                                        {!rem.enabled ? (
+                                          <span className="px-2 py-0.5 rounded-lg bg-[var(--bg-subtle)] text-[10px] font-semibold text-[var(--text-muted)]">
+                                            Paused
+                                          </span>
+                                        ) : status.isOverdue ? (
+                                          <span
+                                            className="px-2 py-0.5 rounded-lg text-[11px] font-bold tabular-nums"
+                                            style={{
+                                              backgroundColor: 'rgba(217, 119, 6, 0.16)',
+                                              color: '#B45309',
+                                            }}
+                                          >
+                                            +{status.overdueText ?? '00:00:00'}
+                                          </span>
+                                        ) : (
+                                          <span className="text-xs font-bold tabular-nums text-[var(--accent-text)]">
+                                            {status.hmsText ?? '00:00:00'}
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
+                                      {mode === 'interval' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRestartIntervalTimer(rem.id)}
+                                          className="min-h-[44px] px-2.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft-bg)] text-[11px] font-semibold text-[var(--accent-text)] inline-flex items-center gap-1"
+                                        >
+                                          <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                                          <span>Restart Now</span>
+                                        </button>
+                                      )}
+                                      {rem.enabled && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleSnoozeReminder(rem.id, 15)}
+                                          className="min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-text)] inline-flex items-center gap-1"
+                                        >
+                                          <Clock className="w-3.5 h-3.5 shrink-0" />
+                                          <span>+15m Snooze</span>
+                                        </button>
+                                      )}
+                                      {status.isSnoozed && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleClearReminderSnooze(rem.id)}
+                                          className="min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-medium text-[var(--text-muted)]"
+                                        >
+                                          Clear Snooze
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleReminder(rem.id)}
+                                        aria-label={
+                                          rem.enabled
+                                            ? `Pause schedule ${rem.label} for ${item.name}`
+                                            : `Resume schedule ${rem.label} for ${item.name}`
+                                        }
+                                        className="min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1 ml-auto"
+                                      >
+                                        {rem.enabled ? (
+                                          <>
+                                            <Pause className="w-3.5 h-3.5 shrink-0" />
+                                            <span>Pause</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Play className="w-3.5 h-3.5 shrink-0" />
+                                            <span>Resume</span>
+                                          </>
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRemoveReminder(rem.id)}
+                                        aria-label={`Remove schedule ${rem.label} for ${item.name}`}
+                                        className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {isAddingInlineSchedule && (
+                            <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--accent-border)] space-y-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                                  New Schedule for {item.name}
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setInlineScheduleRegimenId(null);
+                                    setInlineScheduleError(null);
+                                  }}
+                                  aria-label={`Close schedule form for ${item.name}`}
+                                  className="min-h-[44px] min-w-[44px] -my-2 -mr-2 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
+                              </div>
+
+                              {/* Single Unified Repeat / Cadence Bucket */}
+                              <div>
+                                <p className="text-[11px] font-medium text-[var(--text-muted)] mb-1.5">
+                                  Repeat / Cadence
+                                </p>
+                                <div
+                                  className="flex flex-wrap gap-1.5"
+                                  role="group"
+                                  aria-label={`Repeat or cadence for ${item.name}`}
+                                >
+                                  {(
+                                    [
+                                      { id: 'daily' as const, label: 'Daily' },
+                                      { id: 'weekdays' as const, label: 'Weekdays' },
+                                      { id: 'weekends' as const, label: 'Weekends' },
+                                      { id: 'interval_days' as const, label: 'Every X Days' },
+                                      { id: 'interval_hours' as const, label: 'Every X Hours' },
+                                    ]
+                                  ).map((cadOpt) => {
+                                    const active = inlineCadence === cadOpt.id;
+                                    return (
+                                      <button
+                                        key={cadOpt.id}
+                                        type="button"
+                                        aria-pressed={active}
+                                        onClick={() => {
+                                          setInlineCadence(cadOpt.id);
+                                          setInlineScheduleError(null);
+                                        }}
+                                        className="min-h-[44px] px-2.5 rounded-xl border text-xs font-semibold transition-colors"
+                                        style={
+                                          active
+                                            ? {
+                                                backgroundColor: 'var(--accent-primary)',
+                                                borderColor: 'var(--accent-primary)',
+                                                color: '#FFFFFF',
+                                              }
+                                            : {
+                                                backgroundColor: 'var(--bg-card)',
+                                                borderColor: 'var(--border-hairline)',
+                                                color: 'var(--text-secondary)',
+                                              }
+                                        }
+                                      >
+                                        {cadOpt.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {inlineCadence !== 'interval_hours' ? (
+                                <div className="space-y-2">
+                                  <div>
+                                    <label
+                                      htmlFor={`inline-schedule-time-${item.id}`}
+                                      className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                    >
+                                      Time
+                                    </label>
+                                    <input
+                                      id={`inline-schedule-time-${item.id}`}
+                                      type="time"
+                                      value={inlineTime}
+                                      onChange={(e) => {
+                                        setInlineTime(e.target.value);
+                                        setInlineScheduleError(null);
+                                      }}
+                                      className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm tabular-nums"
+                                    />
+                                  </div>
+                                  {inlineCadence === 'interval_days' && (
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <div>
+                                        <label
+                                          htmlFor={`inline-schedule-days-${item.id}`}
+                                          className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                        >
+                                          Every N Days
+                                        </label>
+                                        <input
+                                          id={`inline-schedule-days-${item.id}`}
+                                          type="number"
+                                          min={1}
+                                          max={365}
+                                          value={inlineIntervalDays}
+                                          onChange={(e) => {
+                                            setInlineIntervalDays(e.target.value);
+                                            setInlineScheduleError(null);
+                                          }}
+                                          className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label
+                                          htmlFor={`inline-schedule-anchor-${item.id}`}
+                                          className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                        >
+                                          Starting Date
+                                        </label>
+                                        <input
+                                          id={`inline-schedule-anchor-${item.id}`}
+                                          type="date"
+                                          value={inlineAnchorDate}
+                                          onChange={(e) => {
+                                            setInlineAnchorDate(e.target.value);
+                                            setInlineScheduleError(null);
+                                          }}
+                                          className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="space-y-2">
+                                  <div>
+                                    <p className="text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                                      Quick Interval Presets
+                                    </p>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {[4, 6, 8, 12].map((hrs) => {
+                                        const active =
+                                          inlineIntervalHours === String(hrs) &&
+                                          (inlineIntervalMinutes === '0' ||
+                                            inlineIntervalMinutes === '');
+                                        return (
+                                          <button
+                                            key={hrs}
+                                            type="button"
+                                            onClick={() => {
+                                              setInlineIntervalHours(String(hrs));
+                                              setInlineIntervalMinutes('0');
+                                              setInlineScheduleError(null);
+                                            }}
+                                            className="min-h-[44px] px-3 rounded-lg border text-xs font-semibold tabular-nums transition-colors"
+                                            style={
+                                              active
+                                                ? {
+                                                    backgroundColor: 'var(--accent-soft-bg)',
+                                                    borderColor: 'var(--accent-primary)',
+                                                    color: 'var(--accent-text)',
+                                                  }
+                                                : {
+                                                    backgroundColor: 'var(--bg-card)',
+                                                    borderColor: 'var(--border-hairline)',
+                                                    color: 'var(--text-secondary)',
+                                                  }
+                                            }
+                                          >
+                                            {hrs}h
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-2">
+                                    <div>
+                                      <label
+                                        htmlFor={`inline-interval-hours-${item.id}`}
+                                        className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                      >
+                                        Hours
+                                      </label>
+                                      <input
+                                        id={`inline-interval-hours-${item.id}`}
+                                        type="number"
+                                        min={0}
+                                        max={168}
+                                        inputMode="numeric"
+                                        value={inlineIntervalHours}
+                                        onChange={(e) => {
+                                          setInlineIntervalHours(e.target.value);
+                                          setInlineScheduleError(null);
+                                        }}
+                                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label
+                                        htmlFor={`inline-interval-mins-${item.id}`}
+                                        className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                      >
+                                        Minutes
+                                      </label>
+                                      <input
+                                        id={`inline-interval-mins-${item.id}`}
+                                        type="number"
+                                        min={0}
+                                        max={59}
+                                        inputMode="numeric"
+                                        value={inlineIntervalMinutes}
+                                        onChange={(e) => {
+                                          setInlineIntervalMinutes(e.target.value);
+                                          setInlineScheduleError(null);
+                                        }}
+                                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
+                                      />
+                                    </div>
+                                  </div>
+                                  <div className="space-y-1.5">
+                                    <p className="text-[11px] font-medium text-[var(--text-muted)]">
+                                      Start Timer From
+                                    </p>
+                                    <div className="grid grid-cols-2 gap-2">
+                                      {(
+                                        [
+                                          { id: 'now' as const, label: 'Start Now' },
+                                          { id: 'custom_today' as const, label: 'Custom Time Today' },
+                                        ]
+                                      ).map((startOpt) => {
+                                        const active = inlineStartMode === startOpt.id;
+                                        return (
+                                          <button
+                                            key={startOpt.id}
+                                            type="button"
+                                            aria-pressed={active}
+                                            onClick={() => {
+                                              setInlineStartMode(startOpt.id);
+                                              setInlineScheduleError(null);
+                                            }}
+                                            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors"
+                                            style={
+                                              active
+                                                ? {
+                                                    backgroundColor: 'var(--accent-soft-bg)',
+                                                    borderColor: 'var(--accent-primary)',
+                                                    color: 'var(--accent-text)',
+                                                  }
+                                                : {
+                                                    backgroundColor: 'var(--bg-card)',
+                                                    borderColor: 'var(--border-hairline)',
+                                                    color: 'var(--text-secondary)',
+                                                  }
+                                            }
+                                          >
+                                            {startOpt.label}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                    {inlineStartMode === 'custom_today' && (
+                                      <input
+                                        type="time"
+                                        aria-label={`Interval timer start time today for ${item.name}`}
+                                        value={inlineStartTime}
+                                        onChange={(e) => {
+                                          setInlineStartTime(e.target.value);
+                                          setInlineScheduleError(null);
+                                        }}
+                                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-sm tabular-nums"
+                                      />
+                                    )}
+                                    {inlineIntervalPreviewStatus && (
+                                      <p className="text-[11px] text-[var(--accent-text)] font-medium tabular-nums">
+                                        {inlineIntervalPreviewStatus.intervalLabel} · Next due:{' '}
+                                        {inlineIntervalPreviewStatus.dueClock}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+
+                              <div>
+                                <label
+                                  htmlFor={`inline-schedule-label-${item.id}`}
+                                  className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                >
+                                  Private In-App Label (never shown on lock screen)
+                                </label>
+                                <input
+                                  id={`inline-schedule-label-${item.id}`}
+                                  type="text"
+                                  value={inlineLabel}
+                                  onChange={(e) => {
+                                    setInlineLabel(e.target.value);
+                                    setInlineScheduleError(null);
+                                  }}
+                                  placeholder={`e.g., ${item.name} (optional custom label)`}
+                                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-xs"
+                                />
+                              </div>
+
+                              {inlineScheduleError && (
+                                <p
+                                  role="alert"
+                                  className="text-xs font-medium text-red-600 dark:text-red-400"
+                                >
+                                  {inlineScheduleError}
+                                </p>
+                              )}
+
+                              <div className="flex items-center gap-2 pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setInlineScheduleRegimenId(null);
+                                    setInlineScheduleError(null);
+                                  }}
+                                  className="flex-1 min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-xs font-semibold text-[var(--text-secondary)]"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleAddInlineRegimenSchedule(item, regimenCandidateKey)
+                                  }
+                                  className="flex-1 min-h-[44px] px-3 rounded-xl text-white text-xs font-semibold"
+                                  style={{ backgroundColor: 'var(--accent-primary)' }}
+                                >
+                                  Save Schedule
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {isEditingRegimen && (
                         <div className="px-3 pb-3 pt-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] space-y-3">
@@ -3294,6 +4341,67 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {/* Compact collapsed control for global discreet lock-screen notification text */}
+            {visibility.reminders && (
+              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setDiscreetLockExpanded((prev) => !prev)}
+                  aria-expanded={discreetLockExpanded}
+                  className="w-full min-h-[44px] px-3 py-2 flex items-center justify-between gap-2 text-left"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-[var(--accent-text)]" />
+                    <span className="text-xs font-semibold text-[var(--text-primary)] shrink-0">
+                      Discreet Lock-Screen Text
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)] truncate">
+                      {discreetNotificationText.trim() || DEFAULT_DISCREET_NOTIFICATION_TEXT}
+                    </span>
+                  </div>
+                  {discreetLockExpanded ? (
+                    <ChevronUp className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                  )}
+                </button>
+                {discreetLockExpanded && (
+                  <div className="px-3 pb-3 pt-2 border-t border-[var(--border-hairline)] space-y-2 bg-[var(--bg-card)]">
+                    <label
+                      htmlFor="discreet-lock-text-input"
+                      className="sr-only"
+                    >
+                      Discreet Lock-Screen Text
+                    </label>
+                    <input
+                      id="discreet-lock-text-input"
+                      type="text"
+                      value={discreetNotificationText}
+                      onChange={(e) => onChangeDiscreetText(e.target.value)}
+                      placeholder={DEFAULT_DISCREET_NOTIFICATION_TEXT}
+                      className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-[var(--text-muted)] flex items-center gap-1 min-w-0">
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                        Shown on lock screen instead of medication names or dosages
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleTestDiscreetAlert()}
+                        className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)] whitespace-nowrap"
+                      >
+                        Test Alert
+                      </button>
+                    </div>
+                    {notifStatus && (
+                      <p className="text-xs text-[var(--accent-text)]">{notifStatus}</p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -3877,687 +4985,6 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           </div>
         )}
       </section>
-
-      {/* 3. Discreet Medication Reminders Accordion */}
-      {visibility.reminders && (
-        <section className="card-surface rounded-2xl overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setRemindersExpanded((prev) => !prev)}
-          aria-expanded={remindersExpanded}
-          className="w-full min-h-[56px] px-4 py-3.5 flex items-center justify-between gap-3 text-left"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
-              style={{
-                backgroundColor: 'var(--accent-soft-bg)',
-                color: 'var(--accent-text)',
-                border: '1px solid var(--accent-border)',
-              }}
-            >
-              <Bell className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Discreet Reminders
-                </h3>
-                {!remindersExpanded && (
-                  <span
-                    className="px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums"
-                    style={{
-                      backgroundColor: 'var(--accent-soft-bg)',
-                      color: 'var(--accent-text)',
-                      border: '1px solid var(--accent-border)',
-                    }}
-                  >
-                    {reminders.length > 0
-                      ? nextReminderSummary
-                        ? nextReminderSummary.isOverdue
-                          ? `Overdue +${nextReminderSummary.overdueDuration ?? '00:00:00'}`
-                          : `${activeRemindersCount} active · ${nextReminderSummary.countdown}`
-                        : `${activeRemindersCount} active`
-                      : '0 scheduled'}
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                Clock schedules &amp; interval timers — lock-screen text stays strictly discreet
-              </p>
-            </div>
-          </div>
-          {remindersExpanded ? (
-            <ChevronUp className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
-          ) : (
-            <ChevronDown className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
-          )}
-        </button>
-
-        {remindersExpanded && (
-          <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-4">
-            {/* Live Next Reminder / Overdue Countdown Banner */}
-            {nextReminderSummary ? (
-              <div
-                className="rounded-xl p-3 flex items-center justify-between gap-3 border"
-                style={
-                  nextReminderSummary.isOverdue
-                    ? {
-                        backgroundColor: 'rgba(217, 119, 6, 0.12)',
-                        borderColor: 'rgba(217, 119, 6, 0.4)',
-                      }
-                    : {
-                        backgroundColor: 'var(--accent-soft-bg)',
-                        borderColor: 'var(--accent-border)',
-                      }
-                }
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  {nextReminderSummary.isOverdue ? (
-                    <BellRing className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                  ) : resolveReminderScheduleMode(nextReminderSummary.reminder) === 'interval' ? (
-                    <Timer className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
-                  ) : (
-                    <Clock className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
-                  )}
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                      {nextReminderSummary.isOverdue ? 'Due now: ' : 'Next: '}
-                      {nextReminderSummary.label}
-                    </p>
-                    <p className="text-[11px] text-[var(--text-secondary)] truncate tabular-nums">
-                      {nextReminderSummary.scheduleLabel} · {nextReminderSummary.nextDueClock}
-                      {nextReminderSummary.overdueCount > 1
-                        ? ` · +${nextReminderSummary.overdueCount - 1} more due`
-                        : ''}
-                    </p>
-                  </div>
-                </div>
-                <span
-                  className={`text-sm font-bold tabular-nums shrink-0 ${
-                    nextReminderSummary.isOverdue
-                      ? 'text-amber-700 dark:text-amber-300'
-                      : 'text-[var(--accent-text)]'
-                  }`}
-                >
-                  {nextReminderSummary.isOverdue
-                    ? `+${nextReminderSummary.overdueDuration ?? '00:00:00'}`
-                    : nextReminderSummary.countdown}
-                </span>
-              </div>
-            ) : (
-              <div className="rounded-xl p-3 bg-[var(--bg-subtle)] text-xs text-[var(--text-muted)]">
-                {reminders.length === 0
-                  ? 'No reminders or interval timers scheduled yet.'
-                  : 'All scheduled reminders and timers are currently paused.'}
-              </div>
-            )}
-
-            {/* Customizable Discreet Lock-Screen Text */}
-            <div>
-              <label
-                htmlFor="discreet-lock-text-input"
-                className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
-              >
-                Discreet Lock-Screen Text
-              </label>
-              <input
-                id="discreet-lock-text-input"
-                type="text"
-                value={discreetNotificationText}
-                onChange={(e) => onChangeDiscreetText(e.target.value)}
-                placeholder={DEFAULT_DISCREET_NOTIFICATION_TEXT}
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm"
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2 mt-2">
-                <span className="text-[11px] text-[var(--text-muted)] flex items-center gap-1 min-w-0">
-                  <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                  Shown on lock screen instead of medication names or dosages
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleTestDiscreetAlert()}
-                  className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)] whitespace-nowrap"
-                >
-                  Test Alert
-                </button>
-              </div>
-              {notifStatus && (
-                <p className="text-xs text-[var(--accent-text)] mt-1.5">{notifStatus}</p>
-              )}
-            </div>
-
-            {/* Schedule Creator (Clock Time OR Interval Timer) */}
-            <div className="pt-3 border-t border-[var(--border-hairline)] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-[var(--text-secondary)]">
-                  Schedule Reminder or Interval Timer
-                </p>
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                    {reminders.length} scheduled
-                  </span>
-                  {reminders.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleClearAllReminders}
-                      className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-subtle)] border border-[var(--accent-border)] text-[11px] font-medium text-red-600 dark:text-red-400 whitespace-nowrap"
-                    >
-                      Clear All
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Schedule Mode Selector */}
-              <div className="grid grid-cols-2 gap-2" role="group" aria-label="Schedule mode">
-                {(
-                  [
-                    { id: 'fixed_time' as const, label: 'Clock Time', icon: Clock },
-                    { id: 'interval' as const, label: 'Interval Timer', icon: Timer },
-                  ]
-                ).map((modeOpt) => {
-                  const active = newReminderMode === modeOpt.id;
-                  const Icon = modeOpt.icon;
-                  return (
-                    <button
-                      key={modeOpt.id}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => {
-                        setNewReminderMode(modeOpt.id);
-                        setReminderError(null);
-                      }}
-                      className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
-                      style={
-                        active
-                          ? {
-                              backgroundColor: 'var(--accent-primary)',
-                              borderColor: 'var(--accent-primary)',
-                              color: '#FFFFFF',
-                            }
-                          : {
-                              backgroundColor: 'var(--bg-canvas)',
-                              borderColor: 'var(--border-hairline)',
-                              color: 'var(--text-secondary)',
-                            }
-                      }
-                    >
-                      <Icon className="w-3.5 h-3.5 shrink-0" />
-                      <span>{modeOpt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {newReminderMode === 'fixed_time' ? (
-                <div className="space-y-2.5">
-                  <div>
-                    <label
-                      htmlFor="new-reminder-clock-time"
-                      className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
-                    >
-                      Clock Time
-                    </label>
-                    <input
-                      id="new-reminder-clock-time"
-                      type="time"
-                      value={newReminderTime}
-                      onChange={(e) => {
-                        setNewReminderTime(e.target.value);
-                        setReminderError(null);
-                      }}
-                      aria-label="Reminder time"
-                      className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm tabular-nums"
-                    />
-                  </div>
-
-                  <div>
-                    <p className="text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                      Repeat Cadence
-                    </p>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                      {(
-                        [
-                          { id: 'daily' as const, label: 'Daily' },
-                          { id: 'weekdays' as const, label: 'Weekdays' },
-                          { id: 'weekends' as const, label: 'Weekends' },
-                          { id: 'interval_days' as const, label: 'Every X Days' },
-                        ]
-                      ).map((ruleOpt) => {
-                        const active = newReminderRepeatRule === ruleOpt.id;
-                        return (
-                          <button
-                            key={ruleOpt.id}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => {
-                              setNewReminderRepeatRule(ruleOpt.id);
-                              setReminderError(null);
-                            }}
-                            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors"
-                            style={
-                              active
-                                ? {
-                                    backgroundColor: 'var(--accent-soft-bg)',
-                                    borderColor: 'var(--accent-primary)',
-                                    color: 'var(--accent-text)',
-                                  }
-                                : {
-                                    backgroundColor: 'var(--bg-canvas)',
-                                    borderColor: 'var(--border-hairline)',
-                                    color: 'var(--text-secondary)',
-                                  }
-                            }
-                          >
-                            {ruleOpt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {newReminderRepeatRule === 'interval_days' && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label
-                          htmlFor="new-reminder-interval-days"
-                          className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
-                        >
-                          Every N Days
-                        </label>
-                        <input
-                          id="new-reminder-interval-days"
-                          type="number"
-                          min={1}
-                          max={365}
-                          value={newReminderIntervalDays}
-                          onChange={(e) => {
-                            setNewReminderIntervalDays(e.target.value);
-                            setReminderError(null);
-                          }}
-                          className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs tabular-nums"
-                        />
-                      </div>
-                      <div>
-                        <label
-                          htmlFor="new-reminder-anchor-date"
-                          className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
-                        >
-                          Starting Date
-                        </label>
-                        <input
-                          id="new-reminder-anchor-date"
-                          type="date"
-                          value={newReminderAnchorDate}
-                          onChange={(e) => {
-                            setNewReminderAnchorDate(e.target.value);
-                            setReminderError(null);
-                          }}
-                          className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs tabular-nums"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <div>
-                    <p className="text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                      Quick Interval Presets
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {[4, 6, 8, 12, 24].map((hrs) => {
-                        const active =
-                          newIntervalHours === String(hrs) &&
-                          (newIntervalMinutes === '0' || newIntervalMinutes === '');
-                        return (
-                          <button
-                            key={hrs}
-                            type="button"
-                            onClick={() => {
-                              setNewIntervalHours(String(hrs));
-                              setNewIntervalMinutes('0');
-                              setReminderError(null);
-                            }}
-                            className="min-h-[44px] px-3 rounded-lg border text-xs font-semibold tabular-nums transition-colors"
-                            style={
-                              active
-                                ? {
-                                    backgroundColor: 'var(--accent-soft-bg)',
-                                    borderColor: 'var(--accent-primary)',
-                                    color: 'var(--accent-text)',
-                                  }
-                                : {
-                                    backgroundColor: 'var(--bg-canvas)',
-                                    borderColor: 'var(--border-hairline)',
-                                    color: 'var(--text-secondary)',
-                                  }
-                            }
-                          >
-                            Every {hrs}h
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label
-                        htmlFor="new-interval-hours"
-                        className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
-                      >
-                        Hours
-                      </label>
-                      <input
-                        id="new-interval-hours"
-                        type="number"
-                        min={0}
-                        max={168}
-                        inputMode="numeric"
-                        value={newIntervalHours}
-                        onChange={(e) => {
-                          setNewIntervalHours(e.target.value);
-                          setReminderError(null);
-                        }}
-                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
-                      />
-                    </div>
-                    <div>
-                      <label
-                        htmlFor="new-interval-minutes"
-                        className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
-                      >
-                        Minutes
-                      </label>
-                      <input
-                        id="new-interval-minutes"
-                        type="number"
-                        min={0}
-                        max={59}
-                        inputMode="numeric"
-                        value={newIntervalMinutes}
-                        onChange={(e) => {
-                          setNewIntervalMinutes(e.target.value);
-                          setReminderError(null);
-                        }}
-                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <p className="text-[11px] font-medium text-[var(--text-muted)]">
-                      Start Timer From
-                    </p>
-                    <div className="grid grid-cols-2 gap-2">
-                      {(
-                        [
-                          { id: 'now' as const, label: 'Start Now' },
-                          { id: 'custom_today' as const, label: 'Custom Time Today' },
-                        ]
-                      ).map((startOpt) => {
-                        const active = newIntervalStartMode === startOpt.id;
-                        return (
-                          <button
-                            key={startOpt.id}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => {
-                              setNewIntervalStartMode(startOpt.id);
-                              setReminderError(null);
-                            }}
-                            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors"
-                            style={
-                              active
-                                ? {
-                                    backgroundColor: 'var(--accent-soft-bg)',
-                                    borderColor: 'var(--accent-primary)',
-                                    color: 'var(--accent-text)',
-                                  }
-                                : {
-                                    backgroundColor: 'var(--bg-canvas)',
-                                    borderColor: 'var(--border-hairline)',
-                                    color: 'var(--text-secondary)',
-                                  }
-                            }
-                          >
-                            {startOpt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {newIntervalStartMode === 'custom_today' && (
-                      <input
-                        type="time"
-                        aria-label="Interval timer start time today"
-                        value={newIntervalStartTime}
-                        onChange={(e) => {
-                          setNewIntervalStartTime(e.target.value);
-                          setReminderError(null);
-                        }}
-                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-sm tabular-nums"
-                      />
-                    )}
-                    {intervalPreviewStatus && (
-                      <p className="text-[11px] text-[var(--accent-text)] font-medium tabular-nums">
-                        {intervalPreviewStatus.intervalLabel} · Next due:{' '}
-                        {intervalPreviewStatus.dueClock}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <label
-                  htmlFor="new-reminder-private-label"
-                  className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
-                >
-                  Private In-App Label (never shown on lock screen)
-                </label>
-                <input
-                  id="new-reminder-private-label"
-                  type="text"
-                  value={newReminderLabel}
-                  onChange={(e) => {
-                    setNewReminderLabel(e.target.value);
-                    setReminderError(null);
-                  }}
-                  placeholder={
-                    newReminderMode === 'interval'
-                      ? 'e.g., Next Gabapentin / Pain Med Timer'
-                      : 'e.g., Morning Dose'
-                  }
-                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm"
-                />
-              </div>
-
-              <button
-                type="button"
-                onClick={handleAddReminder}
-                className="w-full min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold active:scale-[0.99] transition-transform"
-                style={{ backgroundColor: 'var(--accent-primary)' }}
-              >
-                {newReminderMode === 'interval'
-                  ? 'Start Interval Timer'
-                  : 'Add Clock Reminder'}
-              </button>
-
-              {reminderError && (
-                <p className="text-xs font-medium text-red-600 dark:text-red-400" role="alert">
-                  {reminderError}
-                </p>
-              )}
-
-              {sortedReminders.length > 0 && (
-                <div
-                  className={`space-y-2.5 pt-2 ${
-                    sortedReminders.length > 6 ? 'max-h-[420px] overflow-y-auto pr-1' : ''
-                  }`}
-                >
-                  {sortedReminders.map((rem) => {
-                    const mode = resolveReminderScheduleMode(rem);
-                    const status = getReminderCountdownStatus(rem, nowMs);
-                    const scheduleLabel = formatReminderRepeatRuleLabel(rem);
-                    return (
-                      <div
-                        key={rem.id}
-                        className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                            <div
-                              className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
-                              style={{
-                                backgroundColor: rem.enabled
-                                  ? 'var(--accent-soft-bg)'
-                                  : 'var(--bg-subtle)',
-                                color: rem.enabled
-                                  ? 'var(--accent-text)'
-                                  : 'var(--text-muted)',
-                              }}
-                            >
-                              {mode === 'interval' ? (
-                                <Timer className="w-4 h-4" />
-                              ) : (
-                                <Clock className="w-4 h-4" />
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="text-sm font-semibold tabular-nums text-[var(--text-primary)]">
-                                  {mode === 'interval' ? scheduleLabel : rem.time}
-                                </span>
-                                <span
-                                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
-                                  style={{
-                                    backgroundColor: 'var(--accent-soft-bg)',
-                                    color: 'var(--accent-text)',
-                                  }}
-                                >
-                                  {mode === 'interval' ? 'Timer' : scheduleLabel}
-                                </span>
-                                {status.isSnoozed && rem.enabled && (
-                                  <span
-                                    className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
-                                    style={{
-                                      backgroundColor: 'rgba(2, 132, 199, 0.14)',
-                                      color: '#0369A1',
-                                    }}
-                                  >
-                                    Snoozed
-                                  </span>
-                                )}
-                              </div>
-                              <p className="text-xs font-medium text-[var(--text-secondary)] truncate">
-                                {rem.label}
-                              </p>
-                              <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
-                                {!rem.enabled
-                                  ? 'Paused'
-                                  : status.isOverdue
-                                    ? `Due since ${status.dueClockLabel ?? 'now'}`
-                                    : `${status.elapsedText ? `Elapsed ${status.elapsedText} · ` : ''}Next: ${
-                                        status.dueClockLabel ?? rem.time
-                                      }`}
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="shrink-0 text-right">
-                            {!rem.enabled ? (
-                              <span className="px-2 py-1 rounded-lg bg-[var(--bg-subtle)] text-[11px] font-semibold text-[var(--text-muted)]">
-                                Paused
-                              </span>
-                            ) : status.isOverdue ? (
-                              <span
-                                className="px-2 py-1 rounded-lg text-[11px] font-bold tabular-nums"
-                                style={{
-                                  backgroundColor: 'rgba(217, 119, 6, 0.15)',
-                                  color: '#B45309',
-                                }}
-                              >
-                                +{status.overdueText ?? '00:00:00'}
-                              </span>
-                            ) : (
-                              <span className="text-xs font-bold tabular-nums text-[var(--accent-text)]">
-                                {status.hmsText ?? '00:00:00'}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
-                          {mode === 'interval' && (
-                            <button
-                              type="button"
-                              onClick={() => handleRestartIntervalTimer(rem.id)}
-                              className="min-h-[44px] px-3 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft-bg)] text-[11px] font-semibold text-[var(--accent-text)] flex items-center gap-1"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                              <span>Restart Now</span>
-                            </button>
-                          )}
-                          {rem.enabled && (
-                            <button
-                              type="button"
-                              onClick={() => handleSnoozeReminder(rem.id, 15)}
-                              className="min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-text)] flex items-center gap-1"
-                            >
-                              <Clock className="w-3.5 h-3.5 shrink-0" />
-                              <span>+15m Snooze</span>
-                            </button>
-                          )}
-                          {status.isSnoozed && (
-                            <button
-                              type="button"
-                              onClick={() => handleClearReminderSnooze(rem.id)}
-                              className="min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-medium text-[var(--text-muted)]"
-                            >
-                              Clear Snooze
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleToggleReminder(rem.id)}
-                            aria-label={
-                              rem.enabled ? `Pause ${rem.label}` : `Resume ${rem.label}`
-                            }
-                            className="min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] flex items-center gap-1 ml-auto"
-                          >
-                            {rem.enabled ? (
-                              <>
-                                <Pause className="w-3.5 h-3.5 shrink-0" />
-                                <span>Pause</span>
-                              </>
-                            ) : (
-                              <>
-                                <Play className="w-3.5 h-3.5 shrink-0" />
-                                <span>Resume</span>
-                              </>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveReminder(rem.id)}
-                            aria-label={`Delete reminder ${rem.label}`}
-                            className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-        </section>
-      )}
 
       {/* Bulk Log Doses Modal */}
       {showBulkLogModal && (

@@ -511,7 +511,8 @@ export function formatCadenceSummary(
     return intervalHours && intervalHours > 0 ? `Every ${intervalHours}h` : 'Every X hours';
   }
   if (cadence === 'interval') {
-    return intervalDays && intervalDays > 0 ? `Every ${intervalDays}d` : 'Every X days';
+    if (!intervalDays || intervalDays <= 0) return 'Every X days';
+    return intervalDays === 1 ? 'Daily' : `Every ${intervalDays}d`;
   }
   if (cadence === 'cyclic') {
     return cycleDays?.trim() ? `Cycle days ${cycleDays.trim()}` : 'Cycle days';
@@ -1115,11 +1116,24 @@ export function normalizeAndDeduplicateReminders(
     }
 
     const enabled = typeof r.enabled === 'boolean' ? r.enabled : true;
+    const regimenId =
+      typeof r.regimenId === 'string' && r.regimenId.trim()
+        ? r.regimenId.trim()
+        : undefined;
+    const medicationName =
+      typeof r.medicationName === 'string' && r.medicationName.trim()
+        ? r.medicationName.trim()
+        : undefined;
+    const medicationKey =
+      typeof r.medicationKey === 'string' && r.medicationKey.trim()
+        ? r.medicationKey.trim()
+        : undefined;
+    const linkageKey = (regimenId || medicationKey || medicationName || '').toLowerCase();
 
     if (mode === 'interval') {
       const intervalMinutes = Math.max(1, Math.min(10080, Math.round(r.intervalMinutes ?? 0)));
       if (!Number.isFinite(intervalMinutes) || intervalMinutes <= 0) continue;
-      const key = `interval::${intervalMinutes}::${label.toLowerCase()}`;
+      const key = `interval::${intervalMinutes}::${label.toLowerCase()}::${linkageKey}`;
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       seenIds.add(id);
@@ -1158,6 +1172,9 @@ export function normalizeAndDeduplicateReminders(
         intervalMinutes,
         anchorTimestampMs,
         notificationId,
+        regimenId,
+        medicationName,
+        medicationKey,
       });
       continue;
     }
@@ -1165,18 +1182,21 @@ export function normalizeAndDeduplicateReminders(
     const parsed = parseHHMM(r.time);
     if (!parsed) continue;
     const time = formatHHMM(parsed.hours, parsed.minutes);
-    const repeatRule = resolveReminderRepeatRule(r);
-    const repeatIntervalDays =
-      repeatRule === 'interval_days'
+    const rawRepeatRule = resolveReminderRepeatRule(r);
+    const rawIntervalDays =
+      rawRepeatRule === 'interval_days'
         ? Math.max(1, Math.min(365, Math.round(r.repeatIntervalDays ?? 2)))
         : undefined;
+    const repeatRule: ReminderRepeatRule =
+      rawRepeatRule === 'interval_days' && rawIntervalDays === 1 ? 'daily' : rawRepeatRule;
+    const repeatIntervalDays = repeatRule === 'interval_days' ? rawIntervalDays : undefined;
     const repeatAnchorDate =
       repeatRule === 'interval_days' &&
       typeof r.repeatAnchorDate === 'string' &&
       /^\d{4}-\d{2}-\d{2}$/.test(r.repeatAnchorDate)
         ? r.repeatAnchorDate
         : undefined;
-    const key = `fixed::${repeatRule}::${repeatIntervalDays ?? ''}::${time}::${label.toLowerCase()}`;
+    const key = `fixed::${repeatRule}::${repeatIntervalDays ?? ''}::${time}::${label.toLowerCase()}::${linkageKey}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
     seenIds.add(id);
@@ -1198,10 +1218,13 @@ export function normalizeAndDeduplicateReminders(
       label,
       enabled,
       scheduleMode: 'fixed_time',
-      repeatRule: r.repeatRule,
+      repeatRule: r.repeatRule ? repeatRule : undefined,
       repeatIntervalDays,
       repeatAnchorDate,
       notificationId,
+      regimenId,
+      medicationName,
+      medicationKey,
     });
   }
 
@@ -1308,15 +1331,80 @@ function extractMedicationMatchTokens(raw: string): { normalized: string; tokens
   };
 }
 
+export interface DoseTimerMatchTarget {
+  regimenId?: string;
+  medicationKey?: string;
+  name: string;
+  dosageMg?: string;
+}
+
+function scoreMedicationMatchText(
+  candidateText: string,
+  targetNameMeta: { normalized: string; tokens: string[] },
+  targetDosage?: string
+): number {
+  const candidateMeta = extractMedicationMatchTokens(candidateText);
+  if (!candidateMeta.normalized && candidateMeta.tokens.length === 0) return 0;
+
+  let score = 0;
+  if (
+    candidateMeta.normalized &&
+    targetNameMeta.normalized &&
+    candidateMeta.normalized === targetNameMeta.normalized
+  ) {
+    score = 100;
+  } else if (
+    candidateMeta.normalized.length >= 3 &&
+    targetNameMeta.normalized.length >= 3 &&
+    (candidateMeta.normalized.includes(targetNameMeta.normalized) ||
+      targetNameMeta.normalized.includes(candidateMeta.normalized))
+  ) {
+    score = 80;
+  } else {
+    const sharedTokens = targetNameMeta.tokens.filter((t) =>
+      candidateMeta.tokens.includes(t)
+    );
+    if (sharedTokens.length > 0) {
+      score = 40 + sharedTokens.length * 10;
+    }
+  }
+
+  if (score > 0 && targetDosage) {
+    const normDosage = targetDosage.trim().toLowerCase().replace(/\s+/g, '');
+    const normCandidate = candidateText.trim().toLowerCase().replace(/\s+/g, '');
+    if (normDosage.length >= 2 && normCandidate.includes(normDosage)) {
+      score += 15;
+    }
+  }
+
+  return score;
+}
+
 export function findMatchingActiveIntervalTimer(
   reminders: MedicationReminder[],
-  medicationNames: string | string[],
+  medicationTargets: string | string[] | DoseTimerMatchTarget | DoseTimerMatchTarget[],
   nowMs = Date.now()
 ): MedicationReminder | null {
-  const names = (Array.isArray(medicationNames) ? medicationNames : [medicationNames])
-    .map((n) => n.trim())
-    .filter(Boolean);
-  if (names.length === 0) return null;
+  const rawList = Array.isArray(medicationTargets)
+    ? medicationTargets
+    : [medicationTargets];
+  const targets = rawList
+    .map((entry): DoseTimerMatchTarget | null => {
+      if (typeof entry === 'string') {
+        const name = entry.trim();
+        return name ? { name } : null;
+      }
+      if (!entry || typeof entry !== 'object') return null;
+      const name = (entry.name || '').trim();
+      const regimenId = entry.regimenId?.trim() || undefined;
+      const medicationKey = entry.medicationKey?.trim() || undefined;
+      const dosageMg = entry.dosageMg?.trim() || undefined;
+      if (!name && !regimenId && !medicationKey) return null;
+      return { regimenId, medicationKey, name, dosageMg };
+    })
+    .filter((t): t is DoseTimerMatchTarget => t !== null);
+
+  if (targets.length === 0) return null;
 
   const activeTimers = sortRemindersByNextDue(
     reminders.filter((r) => r.enabled && resolveReminderScheduleMode(r) === 'interval'),
@@ -1324,36 +1412,57 @@ export function findMatchingActiveIntervalTimer(
   );
   if (activeTimers.length === 0) return null;
 
-  const parsedNames = names.map((n) => extractMedicationMatchTokens(n));
+  const parsedTargets = targets.map((t) => ({
+    regimenId: t.regimenId?.toLowerCase(),
+    medicationKey: t.medicationKey?.toLowerCase(),
+    dosageMg: t.dosageMg,
+    nameMeta: extractMedicationMatchTokens(t.name),
+  }));
+
   let bestTimer: MedicationReminder | null = null;
   let bestScore = 0;
 
   for (const timer of activeTimers) {
-    const labelMeta = extractMedicationMatchTokens(timer.label);
-    if (!labelMeta.normalized && labelMeta.tokens.length === 0) continue;
+    const timerRegimenId = timer.regimenId?.trim().toLowerCase();
+    const timerMedKey = timer.medicationKey?.trim().toLowerCase();
+    const timerMedName = timer.medicationName?.trim();
 
     let timerScore = 0;
-    for (const medMeta of parsedNames) {
-      if (!medMeta.normalized && medMeta.tokens.length === 0) continue;
-
-      if (labelMeta.normalized && medMeta.normalized && labelMeta.normalized === medMeta.normalized) {
-        timerScore = Math.max(timerScore, 100);
+    for (const target of parsedTargets) {
+      // 1. Highest priority: exact Saved Active Regimen ID linkage
+      if (timerRegimenId && target.regimenId && timerRegimenId === target.regimenId) {
+        timerScore = Math.max(timerScore, 240);
         continue;
       }
 
-      if (
-        labelMeta.normalized.length >= 3 &&
-        medMeta.normalized.length >= 3 &&
-        (labelMeta.normalized.includes(medMeta.normalized) ||
-          medMeta.normalized.includes(labelMeta.normalized))
-      ) {
-        timerScore = Math.max(timerScore, 80);
+      // 2. Next priority: exact normalized medication/quick-log key linkage
+      if (timerMedKey && target.medicationKey && timerMedKey === target.medicationKey) {
+        timerScore = Math.max(timerScore, 190);
         continue;
       }
 
-      const sharedTokens = medMeta.tokens.filter((t) => labelMeta.tokens.includes(t));
-      if (sharedTokens.length > 0) {
-        timerScore = Math.max(timerScore, 40 + sharedTokens.length * 10);
+      // 3. Linked medicationName on reminder (exact / normalized / dosage bonus)
+      if (timerMedName && (target.nameMeta.normalized || target.nameMeta.tokens.length > 0)) {
+        const medNameScore = scoreMedicationMatchText(
+          timerMedName,
+          target.nameMeta,
+          target.dosageMg
+        );
+        if (medNameScore > 0) {
+          timerScore = Math.max(timerScore, 60 + medNameScore);
+        }
+      }
+
+      // 4. Fallback: match against timer's private in-app label
+      if (target.nameMeta.normalized || target.nameMeta.tokens.length > 0) {
+        const labelScore = scoreMedicationMatchText(
+          timer.label,
+          target.nameMeta,
+          target.dosageMg
+        );
+        if (labelScore > 0) {
+          timerScore = Math.max(timerScore, labelScore);
+        }
       }
     }
 

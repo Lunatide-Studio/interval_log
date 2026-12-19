@@ -18,6 +18,7 @@ import {
   Plus,
   RotateCcw,
   Share2,
+  SlidersHorizontal,
   Trash2,
   Upload,
   X,
@@ -37,6 +38,8 @@ import {
 } from '../data/clinicPrep';
 import {
   ExportDeliveryMode,
+  PdfLayoutDensity,
+  PdfPaperSize,
   exportEncryptedVaultBackupFile,
   generateEncryptedCsvZipBlob,
   generateEncryptedPdfBlob,
@@ -44,6 +47,7 @@ import {
   parseEncryptedVaultBackup,
   saveOrShareFile,
 } from '../services/exportService';
+import { getCapacitorRuntimeStatus } from '../services/capacitorGuard';
 import { decryptVault } from '../services/cryptoService';
 import { formatLocalDateISO } from '../services/clinicalAnalytics';
 
@@ -105,10 +109,23 @@ export const ExportView: React.FC<ExportViewProps> = ({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [includeSafetyNotes, setIncludeSafetyNotes] = useState(false);
+  const [pdfOptionsExpanded, setPdfOptionsExpanded] = useState(false);
+  const [pdfPaperSize, setPdfPaperSize] = useState<PdfPaperSize>('a4');
+  const [pdfLayoutDensity, setPdfLayoutDensity] = useState<PdfLayoutDensity>('detailed');
+  const [pdfIncludeChart, setPdfIncludeChart] = useState(true);
+  const [pdfIncludeTimestampedDoses, setPdfIncludeTimestampedDoses] = useState(true);
+  const [pdfIncludeJournalNotes, setPdfIncludeJournalNotes] = useState(true);
+  const [pdfIncludeClinicPrep, setPdfIncludeClinicPrep] = useState(false);
+  const [pdfCustomIdentifier, setPdfCustomIdentifier] = useState<string | null>(null);
+  const [pdfNotesHeading, setPdfNotesHeading] = useState(
+    'Patient Visit Note & Appointment Goals'
+  );
+  const [pdfPatientNote, setPdfPatientNote] = useState('');
   const [busyAction, setBusyAction] = useState<ExportBusyAction | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [statusTone, setStatusTone] = useState<'success' | 'cancelled'>('success');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [nativeExportDiagnostic, setNativeExportDiagnostic] = useState<string | null>(null);
   const [lastPdfExport, setLastPdfExport] = useState<LastPdfExportInfo | null>(null);
   const [copiedPdfPassword, setCopiedPdfPassword] = useState(false);
   const [prepExpanded, setPrepExpanded] = useState(false);
@@ -140,6 +157,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
   const [backupStatusMsg, setBackupStatusMsg] = useState<string | null>(null);
   const [backupStatusTone, setBackupStatusTone] = useState<'success' | 'cancelled'>('success');
   const [backupErrorMsg, setBackupErrorMsg] = useState<string | null>(null);
+  const [backupNativeDiagnostic, setBackupNativeDiagnostic] = useState<string | null>(null);
   const [pendingBackup, setPendingBackup] = useState<PendingRestoreBackup | null>(null);
   const [backupPin, setBackupPin] = useState('');
   const [showBackupPin, setShowBackupPin] = useState(false);
@@ -270,9 +288,30 @@ export const ExportView: React.FC<ExportViewProps> = ({
     setPastedBackupText('');
   };
 
+  const resolveMissingPluginDiagnostic = (
+    missingPlugins?: Array<'Filesystem' | 'Share'>
+  ): string | null => {
+    const runtime = getCapacitorRuntimeStatus();
+    if (!runtime.isNative) return null;
+    const missing =
+      missingPlugins && missingPlugins.length > 0
+        ? missingPlugins
+        : [
+            ...(!runtime.hasFilesystem ? (['Filesystem'] as const) : []),
+            ...(!runtime.hasShare ? (['Share'] as const) : []),
+          ];
+    if (missing.length === 0) return null;
+    const registeredLabel =
+      runtime.plugins.length > 0 ? runtime.plugins.join(', ') : 'none';
+    return `Diagnostic (${runtime.platform} native bridge): missing ${missing.join(
+      ' / '
+    )} plugin${missing.length > 1 ? 's' : ''} (detected: ${registeredLabel}).`;
+  };
+
   const handleExportPdf = async (mode: ExportDeliveryMode) => {
     if (!validatePassword()) return;
     setErrorMsg(null);
+    setNativeExportDiagnostic(null);
     setStatusMsg(null);
     setBusyAction(mode === 'share' ? 'pdf-share' : 'pdf-download');
     try {
@@ -281,7 +320,20 @@ export const ExportView: React.FC<ExportViewProps> = ({
         vault,
         exportPassword,
         accentHex,
-        includeSafetyNotes
+        {
+          paperSize: pdfPaperSize,
+          layoutDensity: pdfLayoutDensity,
+          includeTimelineChart: pdfIncludeChart,
+          includeTimestampedDoses: pdfIncludeTimestampedDoses,
+          includeJournalNotes:
+            pdfIncludeJournalNotes && featureVisibility.journal.enabled,
+          includeClinicPrepQuestions: pdfIncludeClinicPrep,
+          includeSafetyNotes,
+          customIdentifier: pdfCustomIdentifier ?? vault.aliasIdentifier,
+          patientNotesHeading: pdfNotesHeading,
+          patientVisitNote: pdfPatientNote,
+          clinicPrepItems: prepItems,
+        }
       );
       if (!blob || blob.size === 0) {
         setErrorMsg('Encrypted PDF generation returned an empty file.');
@@ -313,13 +365,14 @@ export const ExportView: React.FC<ExportViewProps> = ({
         setPrepExpanded(true);
       } else if (result.outcome === 'shared') {
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        const sharedName = result.sharedFilename ?? filename;
         setStatusTone('success');
         setStatusMsg(
-          `Encrypted PDF shared (${filename}, ${sizeKb} KB). Share the temporary password verbally or separately.`
+          `Encrypted PDF shared (${sharedName}, ${sizeKb} KB). Share the temporary password verbally or separately.`
         );
         setLastPdfExport({
           password: exportPassword,
-          filename,
+          filename: sharedName,
           includeSafetyNotes,
         });
         setCopiedPdfPassword(false);
@@ -327,10 +380,18 @@ export const ExportView: React.FC<ExportViewProps> = ({
       } else if (result.outcome === 'cancelled') {
         setStatusTone('cancelled');
         setStatusMsg('PDF share sheet was cancelled — file was not shared.');
+      } else if (result.outcome === 'needs_manual_tap') {
+        setStatusTone('cancelled');
+        setStatusMsg(
+          result.errorDetail || 'Tap Share or Download Locally again to finish saving the PDF.'
+        );
       } else {
         setErrorMsg(
           result.errorDetail ||
             'Could not save or share the encrypted PDF on this device.'
+        );
+        setNativeExportDiagnostic(
+          resolveMissingPluginDiagnostic(result.missingNativePlugins)
         );
       }
     } catch (err) {
@@ -345,6 +406,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
   const handleExportCsvZip = async (mode: ExportDeliveryMode) => {
     if (!validatePassword()) return;
     setErrorMsg(null);
+    setNativeExportDiagnostic(null);
     setStatusMsg(null);
     setBusyAction(mode === 'share' ? 'csv-share' : 'csv-download');
     try {
@@ -372,17 +434,26 @@ export const ExportView: React.FC<ExportViewProps> = ({
         );
       } else if (result.outcome === 'shared') {
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        const sharedName = result.sharedFilename ?? filename;
         setStatusTone('success');
         setStatusMsg(
-          `AES-256 encrypted CSV ZIP shared (${filename}, ${sizeKb} KB).`
+          `AES-256 encrypted CSV ZIP shared (${sharedName}, ${sizeKb} KB).`
         );
       } else if (result.outcome === 'cancelled') {
         setStatusTone('cancelled');
         setStatusMsg('CSV ZIP share sheet was cancelled — file was not shared.');
+      } else if (result.outcome === 'needs_manual_tap') {
+        setStatusTone('cancelled');
+        setStatusMsg(
+          result.errorDetail || 'Tap Share or Download Locally again to finish saving the CSV ZIP.'
+        );
       } else {
         setErrorMsg(
           result.errorDetail ||
             'Could not save or share the encrypted CSV ZIP on this device.'
+        );
+        setNativeExportDiagnostic(
+          resolveMissingPluginDiagnostic(result.missingNativePlugins)
         );
       }
     } catch (err) {
@@ -398,6 +469,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
 
   const handleExportVaultBackup = async (mode: ExportDeliveryMode) => {
     setBackupErrorMsg(null);
+    setBackupNativeDiagnostic(null);
     setBackupStatusMsg(null);
     setBusyAction(mode === 'share' ? 'backup-share' : 'backup-download');
     try {
@@ -419,16 +491,25 @@ export const ExportView: React.FC<ExportViewProps> = ({
         );
       } else if (result.outcome === 'shared') {
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
+        const sharedName = result.sharedFilename ?? filename;
         setBackupStatusTone('success');
         setBackupStatusMsg(
-          `Encrypted vault backup shared (${filename}, ${sizeKb} KB). Your PIN is required to restore it.`
+          `Encrypted vault backup shared (${sharedName}, ${sizeKb} KB). Your PIN is required to restore it.`
         );
       } else if (result.outcome === 'cancelled') {
         setBackupStatusTone('cancelled');
         setBackupStatusMsg('Backup share sheet was cancelled — file was not shared.');
+      } else if (result.outcome === 'needs_manual_tap') {
+        setBackupStatusTone('cancelled');
+        setBackupStatusMsg(
+          result.errorDetail || 'Tap Share Backup or Download Locally again to finish saving.'
+        );
       } else {
         setBackupErrorMsg(
           result.errorDetail || 'Could not save or share the encrypted vault backup.'
+        );
+        setBackupNativeDiagnostic(
+          resolveMissingPluginDiagnostic(result.missingNativePlugins)
         );
       }
     } catch (err) {
@@ -620,9 +701,16 @@ export const ExportView: React.FC<ExportViewProps> = ({
         </div>
 
         {errorMsg && (
-          <p className="text-xs font-medium text-red-600 dark:text-red-400" role="alert">
-            {errorMsg}
-          </p>
+          <div className="space-y-1" role="alert">
+            <p className="text-xs font-medium text-red-600 dark:text-red-400">
+              {errorMsg}
+            </p>
+            {nativeExportDiagnostic && (
+              <p className="text-[11px] font-mono text-[var(--text-secondary)] bg-[var(--bg-subtle)] border border-[var(--border-hairline)] rounded-lg px-2.5 py-1.5">
+                {nativeExportDiagnostic}
+              </p>
+            )}
+          </div>
         )}
 
         {statusMsg && (
@@ -651,6 +739,262 @@ export const ExportView: React.FC<ExportViewProps> = ({
             <span>{statusMsg}</span>
           </div>
         )}
+
+        {/* Collapsible PDF Formatting & Patient Notes Customization */}
+        <div className="rounded-2xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setPdfOptionsExpanded((prev) => !prev)}
+            aria-expanded={pdfOptionsExpanded}
+            className="w-full min-h-[50px] px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <SlidersHorizontal className="w-4 h-4 text-[var(--accent-text)] shrink-0" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[var(--text-primary)]">
+                  PDF Formatting &amp; Patient Notes
+                </p>
+                <p className="text-[11px] text-[var(--text-muted)] truncate">
+                  {pdfPaperSize === 'letter' ? 'US Letter' : 'A4'} ·{' '}
+                  {pdfLayoutDensity === 'summary' ? 'Compact Summary' : 'Full Report'} ·{' '}
+                  {pdfPatientNote.trim() ? 'Patient Note Added' : 'Customize sections & notes'}
+                </p>
+              </div>
+            </div>
+            {pdfOptionsExpanded ? (
+              <ChevronUp className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+            )}
+          </button>
+
+          {pdfOptionsExpanded && (
+            <div className="px-3.5 pb-3.5 pt-3 border-t border-[var(--border-hairline)] space-y-3.5">
+              {/* Paper Size & Report Layout */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <p className="text-[11px] font-medium text-[var(--text-secondary)] mb-1.5">
+                    Paper Size
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: 'a4', label: 'A4' },
+                        { id: 'letter', label: 'US Letter' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = pdfPaperSize === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setPdfPaperSize(opt.id)}
+                          aria-pressed={active}
+                          className="min-h-[44px] px-2.5 rounded-xl text-xs font-semibold border transition-colors"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: 'var(--accent-soft-bg)',
+                                  borderColor: 'var(--accent-primary)',
+                                  color: 'var(--accent-text)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--bg-subtle)',
+                                  borderColor: 'var(--border-hairline)',
+                                  color: 'var(--text-secondary)',
+                                }
+                          }
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="text-[11px] font-medium text-[var(--text-secondary)] mb-1.5">
+                    Report Format
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        { id: 'detailed', label: 'Full Report' },
+                        { id: 'summary', label: 'Compact Summary' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = pdfLayoutDensity === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setPdfLayoutDensity(opt.id);
+                            if (opt.id === 'summary') {
+                              setPdfIncludeTimestampedDoses(false);
+                              setPdfIncludeJournalNotes(false);
+                            } else {
+                              setPdfIncludeTimestampedDoses(true);
+                              setPdfIncludeJournalNotes(true);
+                            }
+                          }}
+                          aria-pressed={active}
+                          className="min-h-[44px] px-2.5 rounded-xl text-xs font-semibold border transition-colors"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: 'var(--accent-soft-bg)',
+                                  borderColor: 'var(--accent-primary)',
+                                  color: 'var(--accent-text)',
+                                }
+                              : {
+                                  backgroundColor: 'var(--bg-subtle)',
+                                  borderColor: 'var(--border-hairline)',
+                                  color: 'var(--text-secondary)',
+                                }
+                          }
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* PDF Header Identifier Override */}
+              <div>
+                <label
+                  htmlFor="pdf-custom-identifier"
+                  className="block text-[11px] font-medium text-[var(--text-secondary)] mb-1"
+                >
+                  Identifier on Exported PDF (Optional)
+                </label>
+                <input
+                  id="pdf-custom-identifier"
+                  type="text"
+                  maxLength={80}
+                  value={pdfCustomIdentifier ?? vault.aliasIdentifier}
+                  onChange={(e) => setPdfCustomIdentifier(e.target.value)}
+                  placeholder="Initials, alias, or leave blank for 'Not specified'"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)]"
+                />
+              </div>
+
+              {/* Section Toggles */}
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  Included Sections
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      {
+                        label: '90-Day Timeline Chart',
+                        checked: pdfIncludeChart,
+                        onToggle: () => setPdfIncludeChart((v) => !v),
+                        visible: true,
+                      },
+                      {
+                        label: 'Timestamped Dose Log',
+                        checked: pdfIncludeTimestampedDoses,
+                        onToggle: () => setPdfIncludeTimestampedDoses((v) => !v),
+                        visible: featureVisibility.tabs.meds,
+                      },
+                      {
+                        label: 'Daily Journal & Weight Notes',
+                        checked: pdfIncludeJournalNotes,
+                        onToggle: () => setPdfIncludeJournalNotes((v) => !v),
+                        visible: featureVisibility.journal.enabled,
+                      },
+                      {
+                        label: `Clinic Visit Prep (${prepItems.length})`,
+                        checked: pdfIncludeClinicPrep,
+                        onToggle: () => setPdfIncludeClinicPrep((v) => !v),
+                        visible: prepItems.length > 0,
+                      },
+                    ] as const
+                  )
+                    .filter((item) => item.visible)
+                    .map((item) => (
+                      <button
+                        key={item.label}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={item.checked}
+                        onClick={item.onToggle}
+                        className="min-h-[44px] px-3 py-2 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] flex items-center gap-2.5 text-left"
+                      >
+                        <span
+                          className="w-4 h-4 rounded flex items-center justify-center border shrink-0"
+                          style={
+                            item.checked
+                              ? {
+                                  backgroundColor: 'var(--accent-primary)',
+                                  borderColor: 'var(--accent-primary)',
+                                  color: '#FFFFFF',
+                                }
+                              : {
+                                  backgroundColor: 'var(--bg-subtle)',
+                                  borderColor: 'var(--border-hairline)',
+                                }
+                          }
+                        >
+                          {item.checked && <Check className="w-3 h-3" />}
+                        </span>
+                        <span className="text-xs font-medium text-[var(--text-primary)] truncate">
+                          {item.label}
+                        </span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+
+              {/* Patient Visit Note Customization */}
+              <div className="space-y-2 pt-1 border-t border-[var(--border-hairline)]">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="pdf-patient-note-heading"
+                    className="text-[11px] font-medium text-[var(--text-secondary)]"
+                  >
+                    Custom Patient Note for Clinician (Top of Page 1)
+                  </label>
+                  {pdfPatientNote.trim().length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPdfPatientNote('')}
+                      className="text-[11px] font-medium text-[var(--text-muted)] underline underline-offset-2"
+                    >
+                      Clear note
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="pdf-patient-note-heading"
+                  type="text"
+                  maxLength={80}
+                  value={pdfNotesHeading}
+                  onChange={(e) => setPdfNotesHeading(e.target.value)}
+                  placeholder="Section heading (e.g., Patient Visit Note & Appointment Goals)"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
+                />
+                <textarea
+                  id="pdf-patient-note-body"
+                  rows={3}
+                  maxLength={1500}
+                  value={pdfPatientNote}
+                  onChange={(e) => setPdfPatientNote(e.target.value)}
+                  placeholder="Optional note to highlight at the top of the PDF (e.g., primary concerns, recent med changes, or specific questions for this visit)..."
+                  aria-label="Custom patient visit note for PDF"
+                  className="w-full p-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)] leading-relaxed"
+                />
+                <p className="text-[11px] text-[var(--text-muted)] tabular-nums text-right">
+                  {pdfPatientNote.length}/1500
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
 
         {safetyEntriesCount > 0 && safetyNoteAllowed && (
           <button
@@ -981,9 +1325,16 @@ export const ExportView: React.FC<ExportViewProps> = ({
         </div>
 
         {backupErrorMsg && (
-          <p className="text-xs font-medium text-red-600 dark:text-red-400" role="alert">
-            {backupErrorMsg}
-          </p>
+          <div className="space-y-1" role="alert">
+            <p className="text-xs font-medium text-red-600 dark:text-red-400">
+              {backupErrorMsg}
+            </p>
+            {backupNativeDiagnostic && (
+              <p className="text-[11px] font-mono text-[var(--text-secondary)] bg-[var(--bg-subtle)] border border-[var(--border-hairline)] rounded-lg px-2.5 py-1.5">
+                {backupNativeDiagnostic}
+              </p>
+            )}
+          </div>
         )}
 
         {backupStatusMsg && (

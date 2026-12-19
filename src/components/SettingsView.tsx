@@ -1438,7 +1438,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               About &amp; App Info
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-              Interval Log · v1.4.2 · 100% Offline Encrypted Vault
+              Interval Log · v1.4.3 · 100% Offline Encrypted Vault
             </p>
           </div>
 

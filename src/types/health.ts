@@ -279,6 +279,9 @@ export interface MedicationReminder {
   anchorTimestampMs?: number; // Epoch ms when interval timer started / last restarted
   lastTriggeredMs?: number; // Epoch ms of last fired alert (prevents duplicate alerts)
   snoozedUntilMs?: number; // Optional epoch ms when snoozed
+  regimenId?: string; // Optional link to SavedRegimenItem.id (in-app only, never shown on lock screen)
+  medicationName?: string; // Optional linked medication/treatment display name (in-app only)
+  medicationKey?: string; // Optional normalized quick-log/regimen candidate key (in-app only)
 }
 
 export interface ReminderCountdownStatus {

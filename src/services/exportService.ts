@@ -4,8 +4,10 @@ import {
   AnnotatedDay,
   AppVaultData,
   ClinicalInsightsReport,
+  ClinicPrepChecklistItem,
   EncryptedVaultEnvelope,
 } from '../types/health';
+import { resolveClinicPrepChecklist } from '../data/clinicPrep';
 import {
   BLEED_ML_WEIGHTS,
   HORMONAL_CLUE_LABELS,
@@ -29,59 +31,32 @@ import {
   resolveTreatmentRoute,
 } from './clinicalAnalytics';
 
+import {
+  CapacitorRuntimeStatus,
+  formatMissingNativePluginsError,
+  getCapacitorPlugins,
+  getCapacitorRuntimeStatus,
+  getMissingNativeExportPlugins,
+} from './capacitorGuard';
+
+export { getCapacitorRuntimeStatus };
+export type { CapacitorRuntimeStatus };
+
 configure({ useWebWorkers: false });
-
-interface CapacitorFilesystemPlugin {
-  writeFile(options: {
-    path: string;
-    data: string;
-    directory?: string;
-  }): Promise<{ uri: string }>;
-  deleteFile?(options: {
-    path: string;
-    directory?: string;
-  }): Promise<void>;
-}
-
-interface CapacitorSharePlugin {
-  share(options: {
-    title?: string;
-    text?: string;
-    url?: string;
-    dialogTitle?: string;
-  }): Promise<void>;
-}
-
-function getCapacitorPlugins(): {
-  Filesystem?: CapacitorFilesystemPlugin;
-  Share?: CapacitorSharePlugin;
-} {
-  if (typeof window === 'undefined') return {};
-  const cap = (window as unknown as {
-    Capacitor?: {
-      isNativePlatform?: () => boolean;
-      Plugins?: {
-        Filesystem?: CapacitorFilesystemPlugin;
-        Share?: CapacitorSharePlugin;
-      };
-    };
-  }).Capacitor;
-
-  const isNative =
-    typeof cap?.isNativePlatform === 'function' ? cap.isNativePlatform() : false;
-  if (!isNative) return {};
-  return cap?.Plugins ?? {};
-}
 
 async function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onloadend = () => {
-      const result = String(reader.result || '');
-      const base64 = result.split(',')[1] || '';
-      resolve(base64);
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      if (commaIdx === -1) {
+        reject(new Error('Failed to encode file bytes as base64.'));
+        return;
+      }
+      resolve(result.slice(commaIdx + 1));
     };
-    reader.onerror = reject;
+    reader.onerror = () => reject(reader.error ?? new Error('FileReader failed'));
     reader.readAsDataURL(blob);
   });
 }
@@ -105,13 +80,15 @@ export interface SaveFileResult {
     | 'anchor_blob'
     | 'anchor_data_url';
   savedLocation?: string;
+  sharedFilename?: string;
+  missingNativePlugins?: Array<'Filesystem' | 'Share'>;
   errorDetail?: string;
 }
 
 function isAndroidWebView(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
-  return /Android/i.test(ua) && /; wv\)/i.test(ua);
+  return /Android/i.test(ua) && (/; wv\)/i.test(ua) || /\bwv\b/i.test(ua));
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {
@@ -217,14 +194,31 @@ export async function saveOrShareFile(
         : 'application/json');
 
   const typedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
-  const { Filesystem, Share } = getCapacitorPlugins();
+  const { Filesystem, Share, status: capStatus } = getCapacitorPlugins();
   let lastError: string | undefined;
 
   // Explicit Local Download path (never opens Share sheet)
   if (mode === 'download') {
+    const missingDownloadPlugins = getMissingNativeExportPlugins(capStatus, ['Filesystem']);
+    if (missingDownloadPlugins.length > 0) {
+      return {
+        outcome: 'failed',
+        blobSize: typedBlob.size,
+        missingNativePlugins: missingDownloadPlugins,
+        errorDetail: formatMissingNativePluginsError(capStatus, missingDownloadPlugins),
+      };
+    }
+
     if (Filesystem) {
       try {
         const base64 = await blobToBase64(typedBlob);
+        if (!base64) {
+          return {
+            outcome: 'failed',
+            blobSize: typedBlob.size,
+            errorDetail: 'Failed to encode file data for device storage.',
+          };
+        }
         await Filesystem.writeFile({
           path: filename,
           data: base64,
@@ -238,72 +232,121 @@ export async function saveOrShareFile(
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        lastError = `Device storage save failed: ${msg}`;
+        return {
+          outcome: 'failed',
+          blobSize: typedBlob.size,
+          errorDetail: `Device storage save failed: ${msg}. Try using Share instead to save to Files or Drive.`,
+        };
       }
     }
     return triggerWebLocalDownload(typedBlob, filename, lastError);
   }
 
+  const missingSharePlugins = getMissingNativeExportPlugins(capStatus, [
+    'Filesystem',
+    'Share',
+  ]);
+  if (missingSharePlugins.length > 0) {
+    lastError = formatMissingNativePluginsError(capStatus, missingSharePlugins);
+  }
+
   // 1. Native Capacitor Filesystem + Share (Android / iOS APK)
   if (Filesystem && Share) {
+    let wroteCacheFile = false;
     try {
       const base64 = await blobToBase64(typedBlob);
+      if (!base64) {
+        return {
+          outcome: 'failed',
+          blobSize: typedBlob.size,
+          errorDetail: 'Failed to encode file data for sharing.',
+        };
+      }
       const written = await Filesystem.writeFile({
         path: filename,
         data: base64,
         directory: 'CACHE',
       });
+      wroteCacheFile = true;
       await Share.share({
         title,
         url: written.uri,
         dialogTitle: title,
       });
-      // Delay cache cleanup so Android target apps (Files, Drive, Gmail) finish reading the URI
-      setTimeout(() => {
-        void Filesystem.deleteFile?.({
-          path: filename,
-          directory: 'CACHE',
-        }).catch(() => {});
-      }, 60_000);
 
       return {
         outcome: 'shared',
         blobSize: typedBlob.size,
         method: 'capacitor_share',
+        sharedFilename: filename,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (/cancel/i.test(msg)) {
+      if (/cancel|abort|dismiss/i.test(msg)) {
         return { outcome: 'cancelled', blobSize: typedBlob.size };
       }
       lastError = `Native share failed: ${msg}`;
+    } finally {
+      if (wroteCacheFile) {
+        // Delay cache cleanup so Android target apps (Files, Drive, Gmail) finish reading the URI
+        setTimeout(() => {
+          void Filesystem.deleteFile?.({
+            path: filename,
+            directory: 'CACHE',
+          }).catch(() => {});
+        }, 60_000);
+      }
     }
   }
 
-  // 2. Web Share API with File (works in modern Android WebView & mobile browsers)
+  // 2. Web Share API with File (with .json -> .txt canShare fallback for Android WebView / Chrome)
   if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-    try {
-      const file = new File([typedBlob], filename, { type: mimeType });
-      const canShareFiles =
-        typeof navigator.canShare === 'function' ? navigator.canShare({ files: [file] }) : true;
+    const shareCandidates: Array<{ file: File; name: string }> = [
+      {
+        file: new File([typedBlob], filename, { type: mimeType }),
+        name: filename,
+      },
+    ];
+    if (/\.json$/i.test(filename)) {
+      const txtFilename = filename.replace(/\.json$/i, '.txt');
+      const txtBlob = new Blob([typedBlob], { type: 'text/plain' });
+      shareCandidates.push({
+        file: new File([txtBlob], txtFilename, { type: 'text/plain' }),
+        name: txtFilename,
+      });
+    }
 
-      if (canShareFiles) {
+    for (const candidate of shareCandidates) {
+      const canShareCandidate =
+        typeof navigator.canShare === 'function'
+          ? navigator.canShare({ files: [candidate.file] })
+          : true;
+      if (!canShareCandidate) {
+        continue;
+      }
+      try {
         await navigator.share({
           title,
-          files: [file],
+          files: [candidate.file],
         });
         return {
           outcome: 'shared',
           blobSize: typedBlob.size,
           method: 'web_share',
+          sharedFilename: candidate.name,
         };
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return { outcome: 'cancelled', blobSize: typedBlob.size };
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        lastError = lastError ?? `Web share failed: ${msg}`;
       }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return { outcome: 'cancelled', blobSize: typedBlob.size };
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      lastError = lastError ?? `Web share failed: ${msg}`;
+    }
+
+    if (!lastError) {
+      lastError =
+        'System Share does not support sharing this file type in this browser. Use Download Locally instead.';
     }
   }
 
@@ -311,13 +354,25 @@ export async function saveOrShareFile(
     return {
       outcome: 'failed',
       blobSize: typedBlob.size,
+      missingNativePlugins:
+        missingSharePlugins.length > 0 ? missingSharePlugins : undefined,
       errorDetail:
         lastError ??
         'System Share is not supported in this browser. Use Download Locally to save the file directly.',
     };
   }
 
-  // 3 & 4. Auto fallback to local download on Android WebView or desktop/mobile browser
+  if (capStatus.isNative || Filesystem) {
+    return {
+      outcome: 'failed',
+      blobSize: typedBlob.size,
+      missingNativePlugins:
+        missingSharePlugins.length > 0 ? missingSharePlugins : undefined,
+      errorDetail: lastError ?? 'Could not share file on this device.',
+    };
+  }
+
+  // 3 & 4. Auto fallback to local download on Android WebView (without native plugins) or browser
   return triggerWebLocalDownload(typedBlob, filename, lastError);
 }
 
@@ -384,6 +439,18 @@ export async function exportEncryptedVaultBackupFile(
   filename: string,
   mode: ExportDeliveryMode = 'auto'
 ): Promise<SaveFileResult> {
+  if (
+    !envelope ||
+    !envelope.salt?.trim() ||
+    !envelope.iv?.trim() ||
+    !envelope.ciphertext?.trim()
+  ) {
+    return {
+      outcome: 'failed',
+      blobSize: 0,
+      errorDetail: 'Encrypted vault payload is empty or incomplete.',
+    };
+  }
   const jsonContent = buildEncryptedVaultBackupJson(envelope);
   const blob = new Blob([jsonContent], { type: 'application/json' });
   return saveOrShareFile(blob, filename, 'Interval Log — Encrypted Vault Backup', mode);
@@ -580,17 +647,66 @@ export function getSafetyNoteLogs(logs: AppVaultData['logs']) {
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
+export type PdfPaperSize = 'a4' | 'letter';
+export type PdfLayoutDensity = 'detailed' | 'summary';
+
+export interface PdfExportOptions {
+  paperSize?: PdfPaperSize;
+  layoutDensity?: PdfLayoutDensity;
+  includeTimelineChart?: boolean;
+  includeTimestampedDoses?: boolean;
+  includeJournalNotes?: boolean;
+  includeClinicPrepQuestions?: boolean;
+  includeSafetyNotes?: boolean;
+  customIdentifier?: string;
+  patientNotesHeading?: string;
+  patientVisitNote?: string;
+  clinicPrepItems?: ClinicPrepChecklistItem[];
+}
+
+function parseAccentHexRgb(hex: string): [number, number, number] {
+  const clean = hex.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return [
+      Number.parseInt(clean.slice(0, 2), 16),
+      Number.parseInt(clean.slice(2, 4), 16),
+      Number.parseInt(clean.slice(4, 6), 16),
+    ];
+  }
+  return [74, 124, 89];
+}
+
 export function generateEncryptedPdfBlob(
   report: ClinicalInsightsReport,
   vault: AppVaultData,
   password: string,
   accentHex: string,
-  includeSafetyNotes = false
+  optionsOrIncludeSafetyNotes: boolean | PdfExportOptions = false
 ): Blob {
+  const opts: PdfExportOptions =
+    typeof optionsOrIncludeSafetyNotes === 'boolean'
+      ? { includeSafetyNotes: optionsOrIncludeSafetyNotes }
+      : (optionsOrIncludeSafetyNotes ?? {});
+
+  const paperSize: PdfPaperSize = opts.paperSize === 'letter' ? 'letter' : 'a4';
+  const layoutDensity: PdfLayoutDensity = opts.layoutDensity === 'summary' ? 'summary' : 'detailed';
+  const isCompact = layoutDensity === 'summary';
+  const includeTimelineChart = opts.includeTimelineChart ?? true;
+  const includeTimestampedDoses =
+    opts.includeTimestampedDoses ?? (layoutDensity === 'detailed');
+  const includeJournalNotes =
+    opts.includeJournalNotes ?? (layoutDensity === 'detailed');
+  const includeClinicPrepQuestions = opts.includeClinicPrepQuestions ?? false;
+  const includeSafetyNotes = opts.includeSafetyNotes ?? false;
+  const customPatientNote = (opts.patientVisitNote ?? '').trim();
+  const customPatientHeading =
+    (opts.patientNotesHeading ?? '').trim() || 'Patient Visit Note & Appointment Goals';
+  const [accentR, accentG, accentB] = parseAccentHexRgb(accentHex);
+
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'mm',
-    format: 'a4',
+    format: paperSize,
     encryption: {
       userPassword: password,
       ownerPassword: `${password}_owner_il`,
@@ -600,8 +716,9 @@ export function generateEncryptedPdfBlob(
 
   const pageW = doc.internal.pageSize.getWidth();
   const pageH = doc.internal.pageSize.getHeight();
-  const margin = 14;
-  let y = 16;
+  const margin = isCompact ? 12 : 14;
+  let y = isCompact ? 14 : 16;
+  let sectionNum = 1;
 
   // Pre-calculate Page 1 bottom footnote dimensions so Page 1 content never overlaps it
   const methodologyTitle = 'Clinical Reference Methodology';
@@ -616,42 +733,118 @@ export function generateEncryptedPdfBlob(
   const footnoteHeight = 4.2 + methodologyLines.length * 3.1;
   const footnoteTopY = pageH - 9 - footnoteHeight;
   const page1MaxY = footnoteTopY - 5;
+  const subPageMaxY = pageH - 14;
+  const currentMaxY = () => (doc.getNumberOfPages() === 1 ? page1MaxY : subPageMaxY);
 
   // Header
   doc.setFillColor(248, 249, 250);
   doc.rect(margin, y - 5, pageW - margin * 2, 22, 'F');
   doc.setDrawColor(210, 214, 220);
   doc.rect(margin, y - 5, pageW - margin * 2, 22, 'S');
+  doc.setFillColor(accentR, accentG, accentB);
+  doc.rect(margin, y - 5, 1.8, 22, 'F');
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(14);
+  doc.setFontSize(isCompact ? 13 : 14);
   doc.setTextColor(17, 24, 39);
-  doc.text('Interval Log — Clinical Cycle & Symptom Report', margin + 4, y + 2);
+  doc.text('Interval Log — Clinical Cycle & Symptom Report', margin + 5, y + 2);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
+  doc.setFontSize(isCompact ? 9 : 9.5);
   doc.setTextColor(75, 85, 99);
-  const aliasText = vault.aliasIdentifier.trim() || 'Not specified';
+  const rawIdentifier =
+    opts.customIdentifier !== undefined ? opts.customIdentifier : vault.aliasIdentifier;
+  const aliasText = rawIdentifier.trim() || 'Not specified';
   const dateRangeText =
     report.dateRangeStart && report.dateRangeEnd
       ? `${report.dateRangeStart} to ${report.dateRangeEnd}`
       : 'No logs recorded';
-  doc.text(`Identifier: ${aliasText}`, margin + 4, y + 9);
+  doc.text(`Identifier: ${aliasText}`, margin + 5, y + 9);
   doc.text(
     `Date Range: ${dateRangeText} (${report.totalDaysLogged} logged days)`,
-    margin + 4,
+    margin + 5,
     y + 14
   );
   doc.text(`Generated: ${new Date().toISOString().slice(0, 10)}`, pageW - margin - 42, y + 9);
 
-  y += 24;
+  y += isCompact ? 22 : 24;
+
+  // Optional Custom Patient Visit Note Callout (top of report for immediate clinician visibility)
+  if (customPatientNote) {
+    const paragraphs = customPatientNote
+      .split(/\r?\n/)
+      .map((p) => p.trim())
+      .filter((p, idx, arr) => p.length > 0 || (idx > 0 && idx < arr.length - 1));
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(isCompact ? 8.3 : 8.8);
+    const wrappedParagraphs = paragraphs.map((p) =>
+      p.length > 0 ? (doc.splitTextToSize(p, pageW - margin * 2 - 10) as string[]) : ['']
+    );
+    const noteLineH = isCompact ? 3.9 : 4.2;
+    const totalNoteLines = wrappedParagraphs.reduce((sum, lines) => sum + lines.length, 0);
+    const noteBoxH = Math.max(15, 10 + totalNoteLines * noteLineH + 3);
+
+    if (y + Math.min(noteBoxH, 28) > currentMaxY()) {
+      doc.addPage();
+      y = 16;
+    }
+
+    const renderNoteChunk = (
+      chunkLines: string[],
+      isContinuation: boolean
+    ) => {
+      const boxH = 9.5 + chunkLines.length * noteLineH + 3;
+      doc.setFillColor(246, 249, 247);
+      doc.setDrawColor(200, 210, 204);
+      doc.rect(margin, y, pageW - margin * 2, boxH, 'FD');
+      doc.setFillColor(accentR, accentG, accentB);
+      doc.rect(margin, y, 1.8, boxH, 'F');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(isCompact ? 9.2 : 9.8);
+      doc.setTextColor(17, 24, 39);
+      doc.text(
+        isContinuation ? `${customPatientHeading} (cont.)` : customPatientHeading,
+        margin + 4.5,
+        y + 5.5
+      );
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(isCompact ? 8.3 : 8.8);
+      doc.setTextColor(31, 41, 55);
+      let ny = y + 10;
+      for (const line of chunkLines) {
+        if (line) {
+          doc.text(line, margin + 4.5, ny);
+        }
+        ny += noteLineH;
+      }
+      y += boxH + (isCompact ? 4 : 5.5);
+    };
+
+    const flatLines = wrappedParagraphs.flat();
+    let idx = 0;
+    let firstChunk = true;
+    while (idx < flatLines.length) {
+      const availH = currentMaxY() - y - 13;
+      const maxLines = Math.max(1, Math.floor(availH / noteLineH));
+      const slice = flatLines.slice(idx, idx + maxLines);
+      renderNoteChunk(slice, !firstChunk);
+      idx += slice.length;
+      firstChunk = false;
+      if (idx < flatLines.length) {
+        doc.addPage();
+        y = 16;
+      }
+    }
+  }
 
   // Cycle Statistics Box
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
+  doc.setFontSize(isCompact ? 10.2 : 11);
   doc.setTextColor(17, 24, 39);
-  doc.text('1. Cycle, Bleeding & Breakthrough Summary', margin, y);
-  y += 4;
+  doc.text(`${sectionNum++}. Cycle, Bleeding & Breakthrough Summary`, margin, y);
+  y += isCompact ? 3.5 : 4;
 
   const statsRows = [
     [
@@ -691,20 +884,26 @@ export function generateEncryptedPdfBlob(
     ],
   ];
 
-  doc.setFontSize(8.6);
+  const statRowH = isCompact ? 7.2 : 8.2;
+  const statTextOffsetY = isCompact ? 4.8 : 5.3;
+  doc.setFontSize(isCompact ? 8.1 : 8.6);
   const colW = (pageW - margin * 2) / 4;
   for (const row of statsRows) {
+    if (y + statRowH > currentMaxY()) {
+      doc.addPage();
+      y = 16;
+    }
     doc.setDrawColor(229, 231, 235);
-    doc.rect(margin, y, pageW - margin * 2, 8.2, 'S');
+    doc.rect(margin, y, pageW - margin * 2, statRowH, 'S');
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(75, 85, 99);
-    doc.text(row[0], margin + 2, y + 5.3);
-    doc.text(row[2], margin + colW * 2 + 2, y + 5.3);
+    doc.text(row[0], margin + 2, y + statTextOffsetY);
+    doc.text(row[2], margin + colW * 2 + 2, y + statTextOffsetY);
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(17, 24, 39);
-    doc.text(row[1], margin + colW + 2, y + 5.3, { maxWidth: colW - 3 });
-    doc.text(row[3], margin + colW * 3 + 2, y + 5.3, { maxWidth: colW - 3 });
-    y += 8.2;
+    doc.text(row[1], margin + colW + 2, y + statTextOffsetY, { maxWidth: colW - 3 });
+    doc.text(row[3], margin + colW * 3 + 2, y + statTextOffsetY, { maxWidth: colW - 3 });
+    y += statRowH;
   }
 
   // Full-width Bleeding Product Breakdown row in Section 1
@@ -793,16 +992,20 @@ export function generateEncryptedPdfBlob(
     breakdownSummary,
     colW * 3 - 4
   ) as string[];
-  const breakdownRowH = Math.max(8.2, breakdownLines.length * 4 + 4.2);
+  const breakdownRowH = Math.max(statRowH, breakdownLines.length * 3.8 + 4.0);
+  if (y + breakdownRowH > currentMaxY()) {
+    doc.addPage();
+    y = 16;
+  }
 
   doc.setDrawColor(229, 231, 235);
   doc.rect(margin, y, pageW - margin * 2, breakdownRowH, 'S');
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(75, 85, 99);
-  doc.text('Bleeding Breakdown', margin + 2, y + 5.3);
+  doc.text('Bleeding Breakdown', margin + 2, y + statTextOffsetY);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(17, 24, 39);
-  doc.text(breakdownLines, margin + colW + 2, y + 5.3);
+  doc.text(breakdownLines, margin + colW + 2, y + statTextOffsetY);
   y += breakdownRowH;
 
   // Full-width Unscheduled / Intermenstrual Bleeding row in Section 1
@@ -823,26 +1026,34 @@ export function generateEncryptedPdfBlob(
     unscheduledSummary,
     colW * 3 - 4
   ) as string[];
-  const unscheduledRowH = Math.max(8.2, unscheduledLines.length * 4 + 4.2);
+  const unscheduledRowH = Math.max(statRowH, unscheduledLines.length * 3.8 + 4.0);
+  if (y + unscheduledRowH > currentMaxY()) {
+    doc.addPage();
+    y = 16;
+  }
 
   doc.setDrawColor(229, 231, 235);
   doc.rect(margin, y, pageW - margin * 2, unscheduledRowH, 'S');
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(75, 85, 99);
-  doc.text('Unscheduled Bleeds', margin + 2, y + 5.3);
+  doc.text('Unscheduled Bleeds', margin + 2, y + statTextOffsetY);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(17, 24, 39);
-  doc.text(unscheduledLines, margin + colW + 2, y + 5.3);
+  doc.text(unscheduledLines, margin + colW + 2, y + statTextOffsetY);
   y += unscheduledRowH;
 
-  y += 6;
+  y += isCompact ? 4.5 : 6;
 
-  // Flagged Clinical Thresholds Box (Page 1)
+  // Flagged Clinical Thresholds Box
+  if (y + 18 > currentMaxY()) {
+    doc.addPage();
+    y = 16;
+  }
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
+  doc.setFontSize(isCompact ? 10.2 : 11);
   doc.setTextColor(17, 24, 39);
-  doc.text('2. Flagged Clinical Thresholds', margin, y);
-  y += 4;
+  doc.text(`${sectionNum++}. Flagged Clinical Thresholds`, margin, y);
+  y += isCompact ? 3.5 : 4;
 
   const flags: string[] = [];
   if (report.isIrregularCycleFlag) {
@@ -970,56 +1181,67 @@ export function generateEncryptedPdfBlob(
   }
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.2);
+  doc.setFontSize(isCompact ? 7.9 : 8.2);
+  const flagLineH = isCompact ? 3.7 : 4.0;
   const wrappedFlags = flags.map(
     (flagText) => doc.splitTextToSize(flagText, pageW - margin * 2 - 6) as string[]
   );
   const totalLines = wrappedFlags.reduce((sum, lines) => sum + lines.length, 0);
-  const boxHeight = Math.max(14, totalLines * 4.0 + wrappedFlags.length * 1.4 + 5);
+  const boxHeight = Math.max(13, totalLines * flagLineH + wrappedFlags.length * 1.2 + 4.5);
+
+  if (y + boxHeight > currentMaxY()) {
+    doc.addPage();
+    y = 16;
+  }
 
   doc.setFillColor(250, 248, 246);
   doc.setDrawColor(200, 205, 212);
   doc.rect(margin, y, pageW - margin * 2, boxHeight, 'FD');
 
   doc.setTextColor(31, 41, 55);
-  let fy = y + 4.8;
+  let fy = y + 4.5;
   for (const lines of wrappedFlags) {
     doc.text(lines, margin + 3, fy);
-    fy += lines.length * 4.0 + 1.4;
+    fy += lines.length * flagLineH + 1.2;
   }
 
-  y += boxHeight + 6;
+  y += boxHeight + (isCompact ? 4.5 : 6);
 
-  // Embedded 90-day Chart
-  const chartW = pageW - margin * 2;
-  const chartH = (chartW * 390) / 1200;
-  const currentMaxY = () => (doc.getNumberOfPages() === 1 ? page1MaxY : 282);
-  if (y + chartH + 14 > currentMaxY()) {
-    doc.addPage();
-    y = 18;
+  // Embedded 90-day Chart (optional)
+  if (includeTimelineChart) {
+    const chartW = pageW - margin * 2;
+    const chartH = (chartW * 390) / 1200;
+    if (y + chartH + 12 > currentMaxY()) {
+      doc.addPage();
+      y = 16;
+    }
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isCompact ? 10.2 : 11);
+    doc.setTextColor(17, 24, 39);
+    doc.text(
+      `${sectionNum++}. 90-Day Symptom & Cycle Timeline (Luteal PMDD vs Post-Bleed)`,
+      margin,
+      y
+    );
+    y += 3;
+
+    const chartUrl = renderTimelineChartDataUrl(report.annotatedDays, accentHex);
+    doc.addImage(chartUrl, 'PNG', margin, y, chartW, chartH);
+    y += chartH + (isCompact ? 5.5 : 8);
   }
-
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
-  doc.setTextColor(17, 24, 39);
-  doc.text('3. 90-Day Symptom & Cycle Timeline (Luteal PMDD vs Post-Bleed)', margin, y);
-  y += 3;
-
-  const chartUrl = renderTimelineChartDataUrl(report.annotatedDays, accentHex);
-  doc.addImage(chartUrl, 'PNG', margin, y, chartW, chartH);
-  y += chartH + 8;
 
   // Medication Efficacy Table
-  if (y + 22 > currentMaxY()) {
+  if (y + 20 > currentMaxY()) {
     doc.addPage();
-    y = 18;
+    y = 16;
   }
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11);
+  doc.setFontSize(isCompact ? 10.2 : 11);
   doc.setTextColor(17, 24, 39);
-  doc.text('4. Medications, Treatments & Symptom Relief', margin, y);
-  y += 4;
+  doc.text(`${sectionNum++}. Medications, Treatments & Symptom Relief`, margin, y);
+  y += isCompact ? 3.5 : 4;
 
   if (report.medicationEfficacy.length === 0) {
     doc.setFont('helvetica', 'normal');
@@ -1068,11 +1290,11 @@ export function generateEncryptedPdfBlob(
       y += 7;
     }
 
-    if (report.timestampedDoses.length > 0) {
+    if (includeTimestampedDoses && report.timestampedDoses.length > 0) {
       y += 5;
       if (y + 14 > currentMaxY()) {
         doc.addPage();
-        y = 18;
+        y = 16;
       }
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(9.5);
@@ -1180,27 +1402,29 @@ export function generateEncryptedPdfBlob(
     }
   }
 
-  // 5. Daily Clinical Journal Notes & Weight (strictly logged dates with journal/weight entries)
-  const journalEntries = report.annotatedDays.filter(
-    (d) =>
-      hasAnyLoggedData(d.log) &&
-      ((d.log.journalNotes?.trim().length ?? 0) > 0 ||
-        (typeof d.log.weightKg === 'number' && d.log.weightKg > 0))
-  );
+  // Daily Clinical Journal Notes & Weight (optional, strictly logged dates with journal/weight entries)
+  const journalEntries = includeJournalNotes
+    ? report.annotatedDays.filter(
+        (d) =>
+          hasAnyLoggedData(d.log) &&
+          ((d.log.journalNotes?.trim().length ?? 0) > 0 ||
+            (typeof d.log.weightKg === 'number' && d.log.weightKg > 0))
+      )
+    : [];
   if (journalEntries.length > 0) {
-    y += 6;
+    y += isCompact ? 4.5 : 6;
     if (y + 18 > currentMaxY()) {
       doc.addPage();
-      y = 18;
+      y = 16;
     }
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11);
+    doc.setFontSize(isCompact ? 10.2 : 11);
     doc.setTextColor(17, 24, 39);
-    doc.text('5. Daily Clinical Journal Notes & Weight', margin, y);
+    doc.text(`${sectionNum++}. Daily Clinical Journal Notes & Weight`, margin, y);
     y += 5;
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.5);
+    doc.setFontSize(isCompact ? 8.1 : 8.5);
     for (const entry of journalEntries) {
       const noteText = (entry.log.journalNotes || '').trim().replace(/\s+/g, ' ');
       const weightText =
@@ -1218,11 +1442,49 @@ export function generateEncryptedPdfBlob(
       const lines = doc.splitTextToSize(`${header}${combinedText}`, pageW - margin * 2 - 4) as string[];
       if (y + lines.length * 4.5 > currentMaxY()) {
         doc.addPage();
-        y = 18;
+        y = 16;
       }
       doc.setTextColor(31, 41, 55);
       doc.text(lines, margin + 2, y);
       y += lines.length * 4.4 + 2;
+    }
+  }
+
+  // Optional Clinic Visit Questions & Prep Checklist
+  if (includeClinicPrepQuestions) {
+    const prepList = (
+      Array.isArray(opts.clinicPrepItems)
+        ? opts.clinicPrepItems
+        : resolveClinicPrepChecklist(vault.clinicPrepChecklist)
+    ).filter((item) => item.text.trim().length > 0);
+    if (prepList.length > 0) {
+      y += isCompact ? 4.5 : 6;
+      if (y + 18 > currentMaxY()) {
+        doc.addPage();
+        y = 16;
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(isCompact ? 10.2 : 11);
+      doc.setTextColor(17, 24, 39);
+      doc.text(`${sectionNum++}. Patient Clinic Visit Questions & Prep Checklist`, margin, y);
+      y += 5;
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(isCompact ? 8.1 : 8.5);
+      doc.setTextColor(31, 41, 55);
+      for (const item of prepList) {
+        const prefix = item.checked ? '[x] ' : '[ ] ';
+        const lines = doc.splitTextToSize(
+          `${prefix}${item.text.trim()}`,
+          pageW - margin * 2 - 4
+        ) as string[];
+        if (y + lines.length * 4.4 > currentMaxY()) {
+          doc.addPage();
+          y = 16;
+        }
+        doc.text(lines, margin + 2, y);
+        y += lines.length * 4.3 + 1.6;
+      }
     }
   }
 
@@ -1258,7 +1520,7 @@ export function generateEncryptedPdfBlob(
       y += 6;
       if (y + Math.min(estimatedBoxH, 34) > currentMaxY()) {
         doc.addPage();
-        y = 18;
+        y = 16;
       }
 
       const boxStartY = y;
@@ -1280,7 +1542,7 @@ export function generateEncryptedPdfBlob(
           doc.setDrawColor(180, 188, 198);
           doc.rect(margin, segmentStartY, pageW - margin * 2, y - segmentStartY + 2, 'S');
           doc.addPage();
-          y = 18;
+          y = 16;
           segmentStartY = y;
           doc.setFont('helvetica', 'bold');
           doc.setFontSize(10.5);
@@ -1305,7 +1567,7 @@ export function generateEncryptedPdfBlob(
     }
   }
 
-  // Page 1 Clinical Reference Methodology Footnote
+  // Page 1 Clinical Reference Methodology Footnote & Page Numbers
   doc.setPage(1);
   doc.setDrawColor(215, 220, 226);
   doc.setLineWidth(0.3);
@@ -1320,6 +1582,20 @@ export function generateEncryptedPdfBlob(
   doc.setFontSize(7.2);
   doc.setTextColor(107, 114, 128);
   doc.text(methodologyLines, margin, footnoteTopY + 6.8, { lineHeightFactor: 1.22 });
+
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    doc.setTextColor(107, 114, 128);
+    doc.text(
+      `Page ${p} of ${totalPages}`,
+      pageW - margin,
+      pageH - 4.5,
+      { align: 'right' }
+    );
+  }
 
   return doc.output('blob');
 }
