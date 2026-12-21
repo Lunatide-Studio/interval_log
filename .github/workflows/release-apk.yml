@@ -40,6 +40,10 @@ jobs:
       - name: Generate Android project, icons & version metadata
         run: |
           rm -rf android
+          if [ ! -d "node_modules/@capacitor/android" ]; then
+            CAP_ANDROID_VER=$(node -p "require('./package.json').dependencies?.['@capacitor/android'] || '^9.2.0'")
+            npm install --no-save --legacy-peer-deps "@capacitor/android@${CAP_ANDROID_VER}"
+          fi
           npx --yes @capacitor/cli add android
           if [ -f "resources/icon.png" ]; then
             npx --yes @capacitor/assets generate --android
@@ -50,21 +54,23 @@ jobs:
           fi
           npx --yes @capacitor/cli sync android
 
-          RAW_TAG="${GITHUB_REF_NAME:-v1.4.0}"
+          RAW_TAG="${GITHUB_REF_NAME:-v1.4.5}"
           CLEAN_VER="${RAW_TAG#v}"
           IFS='.' read -r MAJOR MINOR PATCH _ <<< "$CLEAN_VER"
           MAJOR="${MAJOR:-1}"
           MINOR="${MINOR:-4}"
-          PATCH="${PATCH:-0}"
+          PATCH="${PATCH:-5}"
           VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          export CLEAN_VER VERSION_CODE
 
-          python3 - <<EOF
+          python3 - <<'EOF'
+          import os
           from pathlib import Path
 
           build_gradle = Path("android/app/build.gradle")
           content = build_gradle.read_text(encoding="utf-8")
-          content = content.replace("versionCode 1", f"versionCode ${VERSION_CODE}", 1)
-          content = content.replace('versionName "1.0"', f'versionName "${CLEAN_VER}"', 1)
+          content = content.replace("versionCode 1", f"versionCode {os.environ['VERSION_CODE']}", 1)
+          content = content.replace('versionName "1.0"', f'versionName "{os.environ["CLEAN_VER"]}"', 1)
           build_gradle.write_text(content, encoding="utf-8")
           EOF
 
@@ -99,7 +105,7 @@ jobs:
 
       - name: Verify APK & rename with version tag
         run: |
-          TAG_NAME=${GITHUB_REF_NAME:-v1.4.0}
+          TAG_NAME=${GITHUB_REF_NAME:-v1.4.5}
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
             echo "Signed release APK not found."
