@@ -1,10 +1,16 @@
-# Interval Log (`v1.4.4`)
+# Interval Log (`v1.4.5`)
 
 A private, offline-first cycle, pelvic pain, and chronic symptom tracker designed for clinical clarity and user discretion.
 
 Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual and intermenstrual bleeding, localized pelvic pain, systemic chronic pain flares, mood shifts, and complex medication regimens—translating daily logs into structured, physician-ready summaries while keeping 100% of health data encrypted locally on the device.
 
 ## What's New
+
+### v1.4.5
+- **Per-Slot Dosage & Quantity Overrides:** Split or titrated regimens (for example, Gabapentin `9:00 AM · 1 × 100mg`, `12:30 PM · 2 × 100mg`, `10:30 PM · 3 × 300mg`) now support per-slot **Quantity**, **Strength**, and **Unit** overrides directly in **Add Schedule** and inline **Edit Schedule** without duplicating medication entries.
+- **Backward-Compatible Vault Normalization:** Legacy `1.4.4` vaults, string time slots, and schedules without overrides inherit the parent medication's default quantity and strength automatically on read without mutating or wiping existing data.
+- **Slot-Aware Quick-Log, Daily Totals & Exports:** Tapping **Log** on a scheduled slot pre-fills that slot's editable time, quantity, and strength; **Saved Active Regimen** cards display scheduled daily totals (e.g., `1,200 mg/day`), and PDF/CSV exports include exact per-entry totals and daily medication summaries.
+- **Exact Slot Dose Notification Payloads:** Scheduled `@capacitor/local-notifications` alerts for linked medications now include the slot-specific regimen name, pill count, and strength while preserving generic custom text for unlinked check-in alerts.
 
 ### v1.4.4
 - **Per-Medication Scheduling Inside Saved Active Regimen:** Removed the orphaned standalone time picker above **Log All Daily Treatments** and ensured every `SavedRegimenItem` card always shows **Add Schedule**, **Edit**, and linked schedule chips with `>= 44px` tap targets and visible labels on narrow Android viewports.
@@ -21,9 +27,9 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Download & Install
 
-- **Android (Direct APK):** Download the latest release APK (`v1.4.4`) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
+- **Android (Direct APK):** Download the latest release APK (`v1.4.5`) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
 - **iPhone / iPad (Free Offline App):** Open `lunatide-studio.github.io/interval_log` in Safari, tap the **Share** button, and select **Add to Home Screen** for full-screen offline use with on-device AES-256-GCM encryption.
-- **Upgrading from v1.2.1 or earlier (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so updates install in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Vault Backup**, uninstall the old version, install `v1.4.4`, and restore your backup file.
+- **Upgrading from v1.2.1 or earlier (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so updates install in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Vault Backup**, uninstall the old version, install `v1.4.5`, and restore your backup file.
 
 ## Core Purpose & Philosophy
 
@@ -34,7 +40,7 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Release Metadata
 
-- **Current Version:** `v1.4.4` (`versionCode` `10404`)
+- **Current Version:** `v1.4.5` (`versionCode` `10405`)
 - **Package Name:** `interval-log` (`com.intervallog.app`)
 - **Repository:** [https://github.com/Lunatide-Studio/interval_log](https://github.com/Lunatide-Studio/interval_log)
 
@@ -48,7 +54,7 @@ npx tsc --noEmit && npm run build
 
 ### Android APK Sync (Capacitor)
 
-When building the Android APK wrapper after updating web assets or Capacitor plugins (`@capacitor/filesystem`, `@capacitor/share`, `@capacitor/local-notifications`), ensure `android/app/build.gradle` sets `versionCode 10404` and `versionName "1.4.4"`, then run:
+When building the Android APK wrapper after updating web assets or Capacitor plugins (`@capacitor/filesystem`, `@capacitor/share`, `@capacitor/local-notifications`), ensure `android/app/build.gradle` sets `versionCode 10405` and `versionName "1.4.5"`, then run:
 
 ```bash
 npm run build

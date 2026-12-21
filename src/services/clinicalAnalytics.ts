@@ -375,6 +375,11 @@ export function formatQuantityNumber(num: number): string {
   return String(rounded);
 }
 
+export function formatDoseTotalDisplay(num: number): string {
+  const rounded = Math.round(num * 1000) / 1000;
+  return rounded.toLocaleString('en-US', { maximumFractionDigits: 3 });
+}
+
 export function computeEffectiveDoseTotal(item: {
   dosageAmount?: string;
   dosageUnit?: DosageUnit;
@@ -487,7 +492,7 @@ export function computeDailyMedicationTotals(
 
   return Array.from(grouped.entries()).map(([key, g]) => {
     const unitParts = Array.from(g.totalsByUnit.entries()).map(
-      ([unit, val]) => `${formatQuantityNumber(val)} ${unit}`
+      ([unit, val]) => `${formatDoseTotalDisplay(val)} ${unit}`
     );
     return {
       key,
@@ -498,6 +503,198 @@ export function computeDailyMedicationTotals(
       totalDoseLabel: unitParts.length > 0 ? unitParts.join(' + ') : null,
     };
   });
+}
+
+export interface EffectiveSlotDose {
+  quantity: number | undefined;
+  dosageAmount: string;
+  dosageUnit: DosageUnit;
+  dosageMg: string;
+  unitDoseText: string;
+  totalDoseText: string | null;
+  numericTotal: number | null;
+  hasQuantityOverride: boolean;
+  hasDoseOverride: boolean;
+  isOverridden: boolean;
+}
+
+/**
+ * Formats an HH:MM 24h clock string into compact 12-hour format (e.g., "09:00" -> "9:00 AM").
+ */
+export function formatClockTime12h(hhmm?: string): string {
+  const parsed = parseHHMM(hhmm);
+  if (!parsed) return (hhmm ?? '').trim();
+  const suffix = parsed.hours >= 12 ? 'PM' : 'AM';
+  const h12 = parsed.hours % 12 === 0 ? 12 : parsed.hours % 12;
+  return `${h12}:${String(parsed.minutes).padStart(2, '0')} ${suffix}`;
+}
+
+/**
+ * Resolves a scheduled reminder slot's effective quantity and dose strength,
+ * falling back to its parent SavedRegimenItem defaults whenever slot overrides are omitted.
+ */
+export function resolveReminderEffectiveDose(
+  reminder: Pick<
+    MedicationReminder,
+    'quantity' | 'doseAmount' | 'doseUnit' | 'doseStrength'
+  >,
+  parent?: SavedRegimenItem
+): EffectiveSlotDose {
+  const parentParsed = parseDosageAmountAndUnit(parent?.dosageMg ?? '');
+  const parentAmount = (parent?.dosageAmount ?? parentParsed.dosageAmount).trim();
+  const parentUnit: DosageUnit = parent?.dosageUnit ?? parentParsed.dosageUnit;
+  const parentDosageMg = composeDosageString(
+    parent?.dosageAmount,
+    parent?.dosageUnit,
+    parent?.dosageMg
+  );
+  const parentQty = normalizeMedicationQuantity(parent?.quantity);
+
+  const slotQty = normalizeMedicationQuantity(reminder.quantity);
+  const effectiveQty = slotQty ?? parentQty;
+
+  const slotStrengthRaw = (reminder.doseStrength ?? '').trim();
+  const slotParsedFromStrength = slotStrengthRaw
+    ? parseDosageAmountAndUnit(slotStrengthRaw)
+    : null;
+  const rawSlotAmount = (reminder.doseAmount ?? '').trim();
+  const effectiveAmount =
+    rawSlotAmount ||
+    slotParsedFromStrength?.dosageAmount.trim() ||
+    parentAmount;
+  const effectiveUnit: DosageUnit =
+    reminder.doseUnit ??
+    (rawSlotAmount ? parentUnit : slotParsedFromStrength?.dosageUnit) ??
+    parentUnit;
+  const effectiveDosageMg = composeDosageString(
+    rawSlotAmount || slotParsedFromStrength?.dosageAmount,
+    reminder.doseUnit ?? slotParsedFromStrength?.dosageUnit ?? (rawSlotAmount ? parentUnit : undefined),
+    slotStrengthRaw || parentDosageMg
+  );
+
+  const effectiveCalc = computeEffectiveDoseTotal({
+    dosageAmount: effectiveAmount,
+    dosageUnit: effectiveUnit,
+    dosageMg: effectiveDosageMg,
+    quantity: effectiveQty,
+  });
+
+  const normalizedParentKey = parentDosageMg.toLowerCase().replace(/\s+/g, '');
+  const normalizedEffectiveKey = effectiveDosageMg.toLowerCase().replace(/\s+/g, '');
+  const hasQuantityOverride =
+    slotQty !== undefined && (parentQty === undefined || slotQty !== parentQty);
+  const hasDoseOverride =
+    (rawSlotAmount.length > 0 || slotStrengthRaw.length > 0 || reminder.doseUnit !== undefined) &&
+    normalizedEffectiveKey !== normalizedParentKey;
+
+  return {
+    quantity: effectiveQty,
+    dosageAmount: effectiveAmount,
+    dosageUnit: effectiveUnit,
+    dosageMg: effectiveDosageMg,
+    unitDoseText: effectiveCalc.unitDoseText,
+    totalDoseText: effectiveCalc.totalDoseText,
+    numericTotal: effectiveCalc.numericTotal,
+    hasQuantityOverride,
+    hasDoseOverride,
+    isOverridden: hasQuantityOverride || hasDoseOverride,
+  };
+}
+
+export function hasReminderDoseOverride(
+  reminder: Pick<
+    MedicationReminder,
+    'quantity' | 'doseAmount' | 'doseUnit' | 'doseStrength'
+  >,
+  parent?: SavedRegimenItem
+): boolean {
+  return resolveReminderEffectiveDose(reminder, parent).isOverridden;
+}
+
+/**
+ * Formats a compact slot dose string (e.g., "1 × 100mg", "2 × 100mg", "3 × 300mg").
+ */
+export function formatCompactSlotDose(effective: EffectiveSlotDose): string {
+  const compactUnit = effective.unitDoseText
+    .replace(/\s+(mg|mcg|g|mL|IU|drops?)\b/gi, '$1')
+    .trim();
+  if (effective.quantity !== undefined && compactUnit) {
+    return `${formatQuantityNumber(effective.quantity)} × ${compactUnit}`;
+  }
+  if (effective.quantity !== undefined) {
+    return `Qty ${formatQuantityNumber(effective.quantity)}`;
+  }
+  return compactUnit;
+}
+
+export interface RegimenScheduledDailyTotal {
+  slotCount: number;
+  totalQuantity: number | null;
+  totalDoseLabel: string | null;
+  hasAnyOverride: boolean;
+}
+
+/**
+ * Computes expected daily pill/unit count and total strength across enabled daily
+ * scheduled slots for a SavedRegimenItem (e.g., 1×100mg + 2×100mg + 3×300mg = 1,200 mg/day).
+ */
+export function computeRegimenScheduledDailyTotals(
+  item: SavedRegimenItem,
+  linkedReminders: MedicationReminder[]
+): RegimenScheduledDailyTotal {
+  const hasAnyOverride = linkedReminders.some((r) => hasReminderDoseOverride(r, item));
+  const enabledDailySlots = linkedReminders.filter((r) => {
+    if (!r.enabled) return false;
+    const mode = resolveReminderScheduleMode(r);
+    if (mode !== 'fixed_time') return false;
+    return resolveReminderRepeatRule(r) === 'daily';
+  });
+
+  if (enabledDailySlots.length === 0) {
+    return {
+      slotCount: 0,
+      totalQuantity: null,
+      totalDoseLabel: null,
+      hasAnyOverride,
+    };
+  }
+
+  let totalQty = 0;
+  let hasQty = false;
+  const totalsByUnit = new Map<DosageUnit, number>();
+
+  for (const rem of enabledDailySlots) {
+    const eff = resolveReminderEffectiveDose(rem, item);
+    if (eff.quantity !== undefined) {
+      hasQty = true;
+      totalQty = Math.round((totalQty + eff.quantity) * 1000) / 1000;
+      if (eff.numericTotal !== null) {
+        totalsByUnit.set(
+          eff.dosageUnit,
+          Math.round(((totalsByUnit.get(eff.dosageUnit) ?? 0) + eff.numericTotal) * 1000) / 1000
+        );
+      }
+    } else if (eff.dosageAmount && !/[-/]/.test(eff.dosageAmount) && eff.dosageUnit !== 'other') {
+      const perUnit = Number(eff.dosageAmount.replace(/,/g, '.'));
+      if (Number.isFinite(perUnit) && perUnit > 0) {
+        totalsByUnit.set(
+          eff.dosageUnit,
+          Math.round(((totalsByUnit.get(eff.dosageUnit) ?? 0) + perUnit) * 1000) / 1000
+        );
+      }
+    }
+  }
+
+  const unitParts = Array.from(totalsByUnit.entries()).map(
+    ([unit, val]) => `${formatDoseTotalDisplay(val)} ${unit}`
+  );
+
+  return {
+    slotCount: enabledDailySlots.length,
+    totalQuantity: hasQty ? totalQty : null,
+    totalDoseLabel: unitParts.length > 0 ? unitParts.join(' + ') : null,
+    hasAnyOverride,
+  };
 }
 
 export function formatCadenceSummary(
@@ -1129,11 +1326,27 @@ export function normalizeAndDeduplicateReminders(
         ? r.medicationKey.trim()
         : undefined;
     const linkageKey = (regimenId || medicationKey || medicationName || '').toLowerCase();
+    const slotQuantity = normalizeMedicationQuantity(r.quantity);
+    const slotDoseAmount =
+      typeof r.doseAmount === 'string' && r.doseAmount.trim()
+        ? r.doseAmount.trim()
+        : undefined;
+    const slotDoseUnit =
+      typeof r.doseUnit === 'string' && DOSAGE_UNITS.includes(r.doseUnit)
+        ? r.doseUnit
+        : undefined;
+    const slotDoseStrength =
+      typeof r.doseStrength === 'string' && r.doseStrength.trim()
+        ? r.doseStrength.trim()
+        : slotDoseAmount
+          ? composeDosageString(slotDoseAmount, slotDoseUnit)
+          : undefined;
+    const slotDoseDedupKey = `${slotQuantity ?? ''}::${(slotDoseStrength ?? '').toLowerCase().replace(/\s+/g, '')}`;
 
     if (mode === 'interval') {
       const intervalMinutes = Math.max(1, Math.min(10080, Math.round(r.intervalMinutes ?? 0)));
       if (!Number.isFinite(intervalMinutes) || intervalMinutes <= 0) continue;
-      const key = `interval::${intervalMinutes}::${label.toLowerCase()}::${linkageKey}`;
+      const key = `interval::${intervalMinutes}::${label.toLowerCase()}::${linkageKey}::${slotDoseDedupKey}`;
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       seenIds.add(id);
@@ -1175,6 +1388,10 @@ export function normalizeAndDeduplicateReminders(
         regimenId,
         medicationName,
         medicationKey,
+        quantity: slotQuantity,
+        doseAmount: slotDoseAmount,
+        doseUnit: slotDoseUnit,
+        doseStrength: slotDoseStrength,
       });
       continue;
     }
@@ -1196,7 +1413,7 @@ export function normalizeAndDeduplicateReminders(
       /^\d{4}-\d{2}-\d{2}$/.test(r.repeatAnchorDate)
         ? r.repeatAnchorDate
         : undefined;
-    const key = `fixed::${repeatRule}::${repeatIntervalDays ?? ''}::${time}::${label.toLowerCase()}::${linkageKey}`;
+    const key = `fixed::${repeatRule}::${repeatIntervalDays ?? ''}::${time}::${label.toLowerCase()}::${linkageKey}::${slotDoseDedupKey}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
     seenIds.add(id);
@@ -1225,6 +1442,10 @@ export function normalizeAndDeduplicateReminders(
       regimenId,
       medicationName,
       medicationKey,
+      quantity: slotQuantity,
+      doseAmount: slotDoseAmount,
+      doseUnit: slotDoseUnit,
+      doseStrength: slotDoseStrength,
     });
   }
 

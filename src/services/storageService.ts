@@ -1,5 +1,172 @@
-import { EncryptedVaultEnvelope, ThemePreference } from '../types/health';
+import {
+  AppVaultData,
+  DosageUnit,
+  EncryptedVaultEnvelope,
+  MedicationReminder,
+  SavedRegimenItem,
+  ScheduledDoseSlot,
+  ThemePreference,
+} from '../types/health';
 import { DEFAULT_THEME_PREFERENCE } from '../data/themes';
+
+const VALID_DOSAGE_UNITS = new Set<DosageUnit>([
+  'mg',
+  'mcg',
+  'g',
+  'mL',
+  'IU',
+  'units',
+  'patch',
+  'drops',
+  'other',
+]);
+
+function sanitizeOptionalQuantity(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return undefined;
+  return Math.round(raw * 1000) / 1000;
+}
+
+function sanitizeOptionalString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function sanitizeOptionalDosageUnit(raw: unknown): DosageUnit | undefined {
+  if (typeof raw !== 'string') return undefined;
+  return VALID_DOSAGE_UNITS.has(raw as DosageUnit) ? (raw as DosageUnit) : undefined;
+}
+
+/**
+ * Normalizes a legacy string time slot (e.g. "09:00") or partial ScheduledDoseSlot
+ * without mutating the source object. Missing overrides inherit parent defaults on read.
+ */
+export function normalizeScheduledDoseSlot(
+  slot: string | ScheduledDoseSlot | null | undefined,
+  parent?: Partial<Pick<SavedRegimenItem, 'quantity' | 'dosageAmount' | 'dosageUnit' | 'dosageMg'>>
+): ScheduledDoseSlot | null {
+  if (typeof slot === 'string') {
+    const time = slot.trim();
+    if (!time) return null;
+    return {
+      time,
+      quantity: sanitizeOptionalQuantity(parent?.quantity),
+      doseAmount: sanitizeOptionalString(parent?.dosageAmount),
+      doseUnit: sanitizeOptionalDosageUnit(parent?.dosageUnit),
+      doseStrength: sanitizeOptionalString(parent?.dosageMg),
+    };
+  }
+  if (!slot || typeof slot !== 'object') return null;
+  const time = sanitizeOptionalString(slot.time);
+  if (!time) return null;
+  const quantity =
+    sanitizeOptionalQuantity(slot.quantity) ?? sanitizeOptionalQuantity(parent?.quantity);
+  const rawSlotDoseAmount = sanitizeOptionalString(slot.doseAmount);
+  const rawSlotDoseUnit = sanitizeOptionalDosageUnit(slot.doseUnit);
+  const rawSlotDoseStrength = sanitizeOptionalString(slot.doseStrength);
+  const doseAmount = rawSlotDoseAmount ?? sanitizeOptionalString(parent?.dosageAmount);
+  const doseUnit = rawSlotDoseUnit ?? sanitizeOptionalDosageUnit(parent?.dosageUnit);
+  const composedFromSlotAmount = rawSlotDoseAmount
+    ? doseUnit && doseUnit !== 'other'
+      ? `${rawSlotDoseAmount} ${doseUnit}`
+      : rawSlotDoseAmount
+    : undefined;
+  const doseStrength =
+    rawSlotDoseStrength ?? composedFromSlotAmount ?? sanitizeOptionalString(parent?.dosageMg);
+  const label = sanitizeOptionalString(slot.label);
+  return {
+    time,
+    quantity,
+    doseAmount,
+    doseUnit,
+    doseStrength,
+    ...(label ? { label } : {}),
+  };
+}
+
+/**
+ * Returns normalized read-time view of a SavedRegimenItem's scheduleSlots,
+ * converting any legacy HH:MM string entries into ScheduledDoseSlot objects
+ * inheriting parent medication defaults.
+ */
+export function getNormalizedRegimenSlots(item: SavedRegimenItem): ScheduledDoseSlot[] {
+  if (!Array.isArray(item.scheduleSlots) || item.scheduleSlots.length === 0) return [];
+  const normalized: ScheduledDoseSlot[] = [];
+  for (const raw of item.scheduleSlots) {
+    const slot = normalizeScheduledDoseSlot(raw, item);
+    if (slot) normalized.push(slot);
+  }
+  return normalized;
+}
+
+/**
+ * Non-destructively normalizes optional per-slot override fields on a MedicationReminder
+ * while preserving all existing fields and compatibility with v1.4.4 vaults.
+ */
+export function normalizeReminderSlotOverrides(rem: MedicationReminder): MedicationReminder {
+  const quantity = sanitizeOptionalQuantity(rem.quantity);
+  const doseAmount = sanitizeOptionalString(rem.doseAmount);
+  const doseUnit = sanitizeOptionalDosageUnit(rem.doseUnit);
+  const doseStrength = sanitizeOptionalString(rem.doseStrength);
+
+  if (
+    quantity === rem.quantity &&
+    doseAmount === rem.doseAmount &&
+    doseUnit === rem.doseUnit &&
+    doseStrength === rem.doseStrength
+  ) {
+    return rem;
+  }
+  return {
+    ...rem,
+    quantity,
+    doseAmount,
+    doseUnit,
+    doseStrength,
+  };
+}
+
+/**
+ * Read-time normalization for v1.4.4 -> v1.4.5 vault compatibility.
+ * Preserves existing encrypted vault data without wiping or mutating missing fields.
+ */
+export function normalizeVaultSchedulesOnRead(data: AppVaultData): AppVaultData {
+  const rawRegimen = Array.isArray(data.savedRegimen) ? data.savedRegimen : undefined;
+  let regimenChanged = false;
+  const savedRegimen = rawRegimen?.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    if (!Array.isArray(item.scheduleSlots)) return item;
+    const hasStringSlot = item.scheduleSlots.some((s) => typeof s === 'string');
+    if (!hasStringSlot) return item;
+    regimenChanged = true;
+    const normalizedSlots: ScheduledDoseSlot[] = [];
+    for (const raw of item.scheduleSlots) {
+      const slot = normalizeScheduledDoseSlot(raw);
+      if (slot) normalizedSlots.push(slot);
+    }
+    return {
+      ...item,
+      scheduleSlots: normalizedSlots,
+    };
+  });
+
+  const rawReminders = Array.isArray(data.reminders) ? data.reminders : [];
+  let remindersChanged = false;
+  const reminders = rawReminders.map((rem) => {
+    const next = normalizeReminderSlotOverrides(rem);
+    if (next !== rem) remindersChanged = true;
+    return next;
+  });
+
+  if (!regimenChanged && !remindersChanged) {
+    return data;
+  }
+  return {
+    ...data,
+    ...(savedRegimen !== undefined ? { savedRegimen } : {}),
+    reminders,
+  };
+}
 
 const VAULT_STORAGE_KEY = 'interval_log_encrypted_vault_v1';
 const THEME_STORAGE_KEY = 'interval_log_theme_pref_v1';

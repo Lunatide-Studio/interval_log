@@ -21,6 +21,8 @@ import {
   SYSTEMIC_FLARE_LABELS,
   TREATMENT_CATEGORY_LABELS,
   TREATMENT_ROUTE_SHORT_LABELS,
+  computeDailyMedicationTotals,
+  computeEffectiveDoseTotal,
   formatCadenceSummary,
   formatDoseSummaryWithQuantity,
   formatDoseTime24h,
@@ -1395,17 +1397,25 @@ export function generateEncryptedPdfBlob(
       }
       const scoreLabel =
         row.avgReliefScore !== null ? `${row.avgReliefScore}%` : 'Pending';
+      const dosageCellText = row.dosages.join(', ') || '—';
+      const dosageLines = doc.splitTextToSize(dosageCellText, 30) as string[];
+      const rowHeight = Math.max(7, dosageLines.length * 3.5 + 3.2);
+      if (y + rowHeight > currentMaxY()) {
+        doc.addPage();
+        y = 18;
+        drawMedicationTableHeader();
+      }
       doc.setDrawColor(229, 231, 235);
-      doc.rect(margin, y, pageW - margin * 2, 7, 'S');
+      doc.rect(margin, y, pageW - margin * 2, rowHeight, 'S');
       doc.text(`#${row.reliefRank} ${row.name}`.slice(0, 30), margin + 2, y + 4.8);
-      doc.text((row.dosages.join(', ') || '—').slice(0, 16), margin + 62, y + 4.8);
+      doc.text(dosageLines, margin + 62, y + 4.6);
       doc.text(`${row.dailyCount}S / ${row.prnCount}AN`, margin + 94, y + 4.8);
       doc.text(
         `${scoreLabel} (${row.yesCount}Y · ${row.partiallyCount}P · ${row.noCount}N · ${row.tooSoonCount}S)`,
         margin + 120,
         y + 4.8
       );
-      y += 7;
+      y += rowHeight;
     }
 
     if (includeTimestampedDoses && report.timestampedDoses.length > 0) {
@@ -1508,6 +1518,51 @@ export function generateEncryptedPdfBlob(
 
           const lineText = `${d.date} · ${time24} — ${d.medicationName}${dosePart} (${routeLabel}${cadenceLabel})${reliefNote}${contextSuffix}`;
           const wrapped = doc.splitTextToSize(lineText, pageW - margin * 2 - 8) as string[];
+          if (y + wrapped.length * 4 > currentMaxY()) {
+            doc.addPage();
+            y = 18;
+          }
+          doc.text(wrapped, margin + 5, y);
+          y += wrapped.length * 3.9 + 1;
+        }
+        y += 2;
+      }
+
+      // Daily effective dose totals (captures split-strength regimens such as 1×100mg + 2×100mg + 3×300mg = 1,200 mg)
+      const dailyTotalLines: string[] = [];
+      for (const day of report.annotatedDays) {
+        if (!hasAnyLoggedData(day.log)) continue;
+        const dayMeds = getNormalizedDayMedications(day.log);
+        if (dayMeds.length === 0) continue;
+        const totals = computeDailyMedicationTotals(dayMeds).filter(
+          (t) => t.totalDoseLabel !== null && (t.doseCount > 1 || t.totalQuantity !== null)
+        );
+        if (totals.length === 0) continue;
+        const parts = totals.map((t) => {
+          const qtySuffix =
+            t.totalQuantity !== null ? `Qty ${formatQuantityNumber(t.totalQuantity)}, ` : '';
+          return `${t.name}: ${t.totalDoseLabel} (${qtySuffix}${t.doseCount} ${
+            t.doseCount === 1 ? 'dose' : 'doses'
+          })`;
+        });
+        dailyTotalLines.push(`${day.date} — ${parts.join(' · ')}`);
+      }
+
+      if (dailyTotalLines.length > 0) {
+        if (y + 10 > currentMaxY()) {
+          doc.addPage();
+          y = 18;
+        }
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.5);
+        doc.setTextColor(55, 65, 81);
+        doc.text('Daily Effective Dose Totals', margin + 2, y);
+        y += 4;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8.1);
+        doc.setTextColor(31, 41, 55);
+        for (const line of dailyTotalLines) {
+          const wrapped = doc.splitTextToSize(line, pageW - margin * 2 - 8) as string[];
           if (y + wrapped.length * 4 > currentMaxY()) {
             doc.addPage();
             y = 18;
@@ -1770,6 +1825,8 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
     'Pain_Qualities',
     'Weight_kg',
     'Weight_lbs',
+    'Dose_Total_Per_Entry',
+    'Medication_Daily_Totals',
   ];
 
   const lines = [headers.join(',')];
@@ -1847,6 +1904,21 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
       .map((m) => {
         const qty = normalizeMedicationQuantity(m.quantity);
         return qty !== undefined ? formatQuantityNumber(qty) : 'Unrecorded';
+      })
+      .join('; ');
+    const medDoseTotalPerEntryStr = normalizedMeds
+      .map((m) => {
+        const calc = computeEffectiveDoseTotal(m);
+        return calc.totalDoseText ?? (calc.unitDoseText || 'Unrecorded');
+      })
+      .join('; ');
+    const medDailyTotalsStr = computeDailyMedicationTotals(normalizedMeds)
+      .map((row) => {
+        const details: string[] = [];
+        if (row.totalDoseLabel) details.push(row.totalDoseLabel);
+        if (row.totalQuantity !== null) details.push(`Qty ${formatQuantityNumber(row.totalQuantity)}`);
+        details.push(`${row.doseCount} ${row.doseCount === 1 ? 'dose' : 'doses'}`);
+        return `${row.name}: ${details.join(', ')}`;
       })
       .join('; ');
     const medTimestampStr = normalizedMeds
@@ -1959,6 +2031,8 @@ export function buildStandardizedCsv(report: ClinicalInsightsReport): string {
       painQualitiesStr,
       typeof log.weightKg === 'number' && log.weightKg > 0 ? log.weightKg : '',
       typeof log.weightKg === 'number' && log.weightKg > 0 ? kgToLbs(log.weightKg) : '',
+      medDoseTotalPerEntryStr,
+      medDailyTotalsStr,
     ].map(escapeCsvCell);
 
     lines.push(row.join(','));

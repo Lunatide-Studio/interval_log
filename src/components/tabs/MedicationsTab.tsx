@@ -63,10 +63,13 @@ import {
   computeDailyMedicationTotals,
   computeEffectiveDoseTotal,
   computeNextReminderSummary,
+  computeRegimenScheduledDailyTotals,
   computeReminderNotificationId,
   diffDaysISO,
   findMatchingActiveIntervalTimer,
   formatCadenceSummary,
+  formatClockTime12h,
+  formatCompactSlotDose,
   formatDoseSummaryWithQuantity,
   formatDoseTime12h,
   formatDoseTime24h,
@@ -78,11 +81,13 @@ import {
   formatTimeSinceDose,
   getNormalizedDayMedications,
   getReminderCountdownStatus,
+  hasReminderDoseOverride,
   normalizeMedicationQuantity,
   parseDosageAmountAndUnit,
   parseDoseTimestampMs,
   parseHHMM,
   parseOptionalQuantityInput,
+  resolveReminderEffectiveDose,
   resolveReminderRepeatRule,
   resolveReminderScheduleMode,
   resolveTreatmentCategory,
@@ -490,6 +495,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [regimenEditError, setRegimenEditError] = useState<string | null>(null);
   const [regimenLogQuantities, setRegimenLogQuantities] = useState<Record<string, string>>({});
   const [regimenLogTimes, setRegimenLogTimes] = useState<Record<string, string>>({});
+  const [regimenLogDoseAmounts, setRegimenLogDoseAmounts] = useState<Record<string, string>>({});
+  const [regimenLogDoseUnits, setRegimenLogDoseUnits] = useState<Record<string, DosageUnit>>({});
+  const [regimenActiveSlotMeta, setRegimenActiveSlotMeta] = useState<
+    Record<string, { reminderId: string; clockLabel: string; summary: string } | null>
+  >({});
   const [quickDropdownKey, setQuickDropdownKey] = useState<string>('');
   const [quickDropdownQuantity, setQuickDropdownQuantity] = useState<string>('');
   const [quickDropdownTime, setQuickDropdownTime] = useState<string>('');
@@ -520,6 +530,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [inlineStartMode, setInlineStartMode] = useState<'now' | 'custom_today'>('now');
   const [inlineStartTime, setInlineStartTime] = useState('');
   const [inlineLabel, setInlineLabel] = useState('');
+  const [inlineSlotQuantity, setInlineSlotQuantity] = useState('');
+  const [inlineSlotAmount, setInlineSlotAmount] = useState('');
+  const [inlineSlotUnit, setInlineSlotUnit] = useState<DosageUnit>('mg');
   const [inlineScheduleError, setInlineScheduleError] = useState<string | null>(null);
 
   // Inline Edit Schedule states for existing schedule chips
@@ -533,6 +546,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [editScheduleIntervalMinutes, setEditScheduleIntervalMinutes] = useState('0');
   const [editScheduleEnabled, setEditScheduleEnabled] = useState<boolean>(true);
   const [editScheduleLabel, setEditScheduleLabel] = useState('');
+  const [editScheduleSlotQuantity, setEditScheduleSlotQuantity] = useState('');
+  const [editScheduleSlotAmount, setEditScheduleSlotAmount] = useState('');
+  const [editScheduleSlotUnit, setEditScheduleSlotUnit] = useState<DosageUnit>('mg');
   const [editScheduleResetTimer, setEditScheduleResetTimer] = useState<boolean>(false);
   const [editScheduleError, setEditScheduleError] = useState<string | null>(null);
 
@@ -979,6 +995,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setInlineStartTime('');
     setInlineStartMode('now');
     setInlineAnchorDate(todayISO);
+    const parsedDefault = parseDosageAmountAndUnit(item.dosageMg);
+    const defaultAmount = (item.dosageAmount ?? parsedDefault.dosageAmount).trim();
+    const defaultUnit: DosageUnit = item.dosageUnit ?? parsedDefault.dosageUnit;
+    const defaultQty = normalizeMedicationQuantity(item.quantity);
+    setInlineSlotQuantity(defaultQty !== undefined ? String(defaultQty) : '');
+    setInlineSlotAmount(defaultAmount);
+    setInlineSlotUnit(defaultUnit);
     const cadence: UnifiedReminderCadence | null =
       item.cadence === 'hourly' || (item.intervalHours && item.intervalHours > 0)
         ? 'interval_hours'
@@ -1003,6 +1026,64 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             : 2;
       setInlineIntervalDays(String(days));
     }
+  };
+
+  const resolveSlotOverridePayload = (
+    item: SavedRegimenItem,
+    qtyStr: string,
+    amountStr: string,
+    unit: DosageUnit
+  ):
+    | {
+        ok: true;
+        quantity?: number;
+        doseAmount?: string;
+        doseUnit?: DosageUnit;
+        doseStrength?: string;
+      }
+    | { ok: false; error: string } => {
+    const trimmedQty = qtyStr.trim();
+    let parsedQty: number | undefined;
+    if (trimmedQty !== '') {
+      parsedQty = parseOptionalQuantityInput(trimmedQty);
+      if (parsedQty === undefined) {
+        return {
+          ok: false,
+          error: 'Enter a positive quantity (e.g., 1, 2, or 0.5) or leave blank.',
+        };
+      }
+    }
+
+    const parentParsed = parseDosageAmountAndUnit(item.dosageMg);
+    const parentQty = normalizeMedicationQuantity(item.quantity);
+    const parentDosageMg = composeDosageString(
+      item.dosageAmount ?? parentParsed.dosageAmount,
+      item.dosageUnit ?? parentParsed.dosageUnit,
+      item.dosageMg
+    );
+
+    const trimmedAmount = amountStr.trim();
+    const composedSlotStrength = trimmedAmount
+      ? composeDosageString(trimmedAmount, unit)
+      : '';
+
+    const normalizedParentDose = parentDosageMg.toLowerCase().replace(/\s+/g, '');
+    const normalizedSlotDose = composedSlotStrength.toLowerCase().replace(/\s+/g, '');
+
+    const quantityOverride =
+      parsedQty !== undefined && (parentQty === undefined || parsedQty !== parentQty)
+        ? parsedQty
+        : undefined;
+    const doseChanged =
+      composedSlotStrength !== '' && normalizedSlotDose !== normalizedParentDose;
+
+    return {
+      ok: true,
+      quantity: quantityOverride,
+      doseAmount: doseChanged ? trimmedAmount : undefined,
+      doseUnit: doseChanged ? unit : undefined,
+      doseStrength: doseChanged ? composedSlotStrength : undefined,
+    };
   };
 
   const filteredCatalog = useMemo(() => {
@@ -1685,6 +1766,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     regimenId?: string;
     medicationName?: string;
     medicationKey?: string;
+    quantity?: number;
+    doseAmount?: string;
+    doseUnit?: DosageUnit;
+    doseStrength?: string;
   }): { ok: true; reminder: MedicationReminder } | { ok: false; error: string } => {
     const id = `rem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const usedIds = new Set<number>(
@@ -1703,6 +1788,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     )
       .trim()
       .toLowerCase();
+    const newSlotDoseKey = `${draft.quantity ?? ''}::${(draft.doseStrength ?? '').toLowerCase().replace(/\s+/g, '')}`;
 
     if (draft.cadence === 'interval_hours') {
       const parsedHours = Number.parseInt(draft.intervalHoursStr.trim() || '0', 10);
@@ -1754,11 +1840,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         )
           .trim()
           .toLowerCase();
+        const existingSlotDoseKey = `${r.quantity ?? ''}::${(r.doseStrength ?? '').toLowerCase().replace(/\s+/g, '')}`;
         return (
           resolveReminderScheduleMode(r) === 'interval' &&
           r.intervalMinutes === totalMinutes &&
           r.label.trim().toLowerCase() === normalizedLabel.toLowerCase() &&
-          existingLinkKey === newLinkKey
+          existingLinkKey === newLinkKey &&
+          existingSlotDoseKey === newSlotDoseKey
         );
       });
       if (duplicateExists) {
@@ -1784,6 +1872,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           regimenId: linkedRegimenId,
           medicationName: linkedMedicationName,
           medicationKey: linkedMedicationKey,
+          quantity: draft.quantity,
+          doseAmount: draft.doseAmount,
+          doseUnit: draft.doseUnit,
+          doseStrength: draft.doseStrength,
           notificationId: computeReminderNotificationId(
             {
               id,
@@ -1839,6 +1931,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       )
         .trim()
         .toLowerCase();
+      const existingSlotDoseKey = `${r.quantity ?? ''}::${(r.doseStrength ?? '').toLowerCase().replace(/\s+/g, '')}`;
       return (
         resolveReminderScheduleMode(r) === 'fixed_time' &&
         resolveReminderRepeatRule(r) === resolvedRepeatRule &&
@@ -1846,7 +1939,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           Math.max(1, Math.round(r.repeatIntervalDays ?? 2)) === repeatIntervalDays) &&
         r.time.trim() === time &&
         r.label.trim().toLowerCase() === normalizedLabel.toLowerCase() &&
-        existingLinkKey === newLinkKey
+        existingLinkKey === newLinkKey &&
+        existingSlotDoseKey === newSlotDoseKey
       );
     });
     if (duplicateExists) {
@@ -1870,6 +1964,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         regimenId: linkedRegimenId,
         medicationName: linkedMedicationName,
         medicationKey: linkedMedicationKey,
+        quantity: draft.quantity,
+        doseAmount: draft.doseAmount,
+        doseUnit: draft.doseUnit,
+        doseStrength: draft.doseStrength,
         notificationId: computeReminderNotificationId(
           { id, time, label: normalizedLabel, scheduleMode: 'fixed_time' },
           usedIds
@@ -1883,6 +1981,17 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     regimenCandidateKey: string
   ) => {
     setInlineScheduleError(null);
+    const overrideRes = resolveSlotOverridePayload(
+      item,
+      inlineSlotQuantity,
+      inlineSlotAmount,
+      inlineSlotUnit
+    );
+    if (!overrideRes.ok) {
+      setInlineScheduleError(overrideRes.error);
+      return;
+    }
+
     const result = buildValidatedReminder({
       cadence: inlineCadence,
       clockTime: inlineTime,
@@ -1896,12 +2005,22 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       regimenId: item.id,
       medicationName: item.name.trim(),
       medicationKey: regimenCandidateKey,
+      quantity: overrideRes.quantity,
+      doseAmount: overrideRes.doseAmount,
+      doseUnit: overrideRes.doseUnit,
+      doseStrength: overrideRes.doseStrength,
     });
     if (!result.ok) {
       setInlineScheduleError(result.error);
       return;
     }
-    onChangeReminders([...reminders, result.reminder]);
+    const nextReminders = [...reminders, result.reminder];
+    onChangeReminders(nextReminders);
+    void notificationService.syncScheduledReminders(
+      nextReminders,
+      discreetNotificationText,
+      savedRegimen
+    );
     setInlineScheduleRegimenId(null);
     setInlineLabel('');
     setInlineStartTime('');
@@ -1970,6 +2089,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       rem.label.trim().toLowerCase() ===
         `${item.name.trim()} (${scheduleLabel})`.toLowerCase();
     setEditScheduleLabel(isDefaultLabel ? '' : rem.label);
+    const effectiveDose = resolveReminderEffectiveDose(rem, item);
+    setEditScheduleSlotQuantity(
+      effectiveDose.quantity !== undefined ? String(effectiveDose.quantity) : ''
+    );
+    setEditScheduleSlotAmount(effectiveDose.dosageAmount);
+    setEditScheduleSlotUnit(effectiveDose.dosageUnit);
   };
 
   const handleSaveEditedSchedule = (
@@ -1978,6 +2103,17 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     regimenCandidateKey: string
   ) => {
     setEditScheduleError(null);
+    const overrideRes = resolveSlotOverridePayload(
+      item,
+      editScheduleSlotQuantity,
+      editScheduleSlotAmount,
+      editScheduleSlotUnit
+    );
+    if (!overrideRes.ok) {
+      setEditScheduleError(overrideRes.error);
+      return;
+    }
+    const newSlotDoseKey = `${overrideRes.quantity ?? ''}::${(overrideRes.doseStrength ?? '').toLowerCase().replace(/\s+/g, '')}`;
     const previousMode = resolveReminderScheduleMode(rem);
     const preservedRegimenId = rem.regimenId?.trim() || item.id;
     const preservedMedName = rem.medicationName?.trim() || item.name.trim();
@@ -2023,11 +2159,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         )
           .trim()
           .toLowerCase();
+        const existingSlotDoseKey = `${r.quantity ?? ''}::${(r.doseStrength ?? '').toLowerCase().replace(/\s+/g, '')}`;
         return (
           resolveReminderScheduleMode(r) === 'interval' &&
           r.intervalMinutes === totalMinutes &&
           r.label.trim().toLowerCase() === normalizedLabel.toLowerCase() &&
-          existingLinkKey === linkKey
+          existingLinkKey === linkKey &&
+          existingSlotDoseKey === newSlotDoseKey
         );
       });
       if (duplicateExists) {
@@ -2067,6 +2205,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         repeatRule: undefined,
         repeatIntervalDays: undefined,
         repeatAnchorDate: undefined,
+        quantity: overrideRes.quantity,
+        doseAmount: overrideRes.doseAmount,
+        doseUnit: overrideRes.doseUnit,
+        doseStrength: overrideRes.doseStrength,
         snoozedUntilMs: shouldResetAnchor ? undefined : rem.snoozedUntilMs,
         lastTriggeredMs: shouldResetAnchor ? undefined : rem.lastTriggeredMs,
       };
@@ -2116,6 +2258,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         )
           .trim()
           .toLowerCase();
+        const existingSlotDoseKey = `${r.quantity ?? ''}::${(r.doseStrength ?? '').toLowerCase().replace(/\s+/g, '')}`;
         return (
           resolveReminderScheduleMode(r) === 'fixed_time' &&
           resolveReminderRepeatRule(r) === resolvedRepeatRule &&
@@ -2123,7 +2266,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             Math.max(1, Math.round(r.repeatIntervalDays ?? 2)) === repeatIntervalDays) &&
           r.time.trim() === time &&
           r.label.trim().toLowerCase() === normalizedLabel.toLowerCase() &&
-          existingLinkKey === linkKey
+          existingLinkKey === linkKey &&
+          existingSlotDoseKey === newSlotDoseKey
         );
       });
       if (duplicateExists) {
@@ -2150,10 +2294,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         repeatAnchorDate,
         intervalMinutes: undefined,
         anchorTimestampMs: undefined,
+        quantity: overrideRes.quantity,
+        doseAmount: overrideRes.doseAmount,
+        doseUnit: overrideRes.doseUnit,
+        doseStrength: overrideRes.doseStrength,
         snoozedUntilMs: switchedFromInterval ? undefined : rem.snoozedUntilMs,
         lastTriggeredMs: switchedFromInterval ? undefined : rem.lastTriggeredMs,
       };
-      summaryText = `${time} · ${formatReminderRepeatRuleLabel(updatedReminder)}${
+      summaryText = `${formatClockTime12h(time)} · ${formatReminderRepeatRuleLabel(updatedReminder)}${
         editScheduleEnabled ? '' : ' · Paused'
       }`;
     }
@@ -2162,10 +2310,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     onChangeReminders(nextReminders);
     void notificationService.syncScheduledReminders(
       nextReminders,
-      discreetNotificationText
+      discreetNotificationText,
+      savedRegimen
+    );
+    const updatedDoseLabel = formatCompactSlotDose(
+      resolveReminderEffectiveDose(updatedReminder, item)
     );
     setRegimenNotice({
-      message: `Updated schedule for ${item.name} (${summaryText}).`,
+      message: `Updated schedule for ${item.name} (${summaryText}${
+        updatedDoseLabel ? ` · ${updatedDoseLabel}` : ''
+      }).`,
     });
     cancelEditingSchedule();
   };
@@ -3595,6 +3749,18 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   const savedQty = normalizeMedicationQuantity(item.quantity);
                   const rawRegimenLogQty = regimenLogQuantities[item.id] ?? '';
                   const rawRegimenLogTime = regimenLogTimes[item.id] ?? '';
+                  const activeSlotMeta = regimenActiveSlotMeta[item.id] ?? null;
+                  const activeLogAmount =
+                    regimenLogDoseAmounts[item.id] !== undefined
+                      ? regimenLogDoseAmounts[item.id]
+                      : (item.dosageAmount ?? parsed.dosageAmount);
+                  const activeLogUnit: DosageUnit =
+                    regimenLogDoseUnits[item.id] ?? unit;
+                  const activeLogDosageMg = composeDosageString(
+                    activeLogAmount,
+                    activeLogUnit,
+                    item.dosageMg
+                  );
                   const activeRegimenLogQty =
                     rawRegimenLogQty.trim() !== ''
                       ? parseOptionalQuantityInput(rawRegimenLogQty)
@@ -3603,7 +3769,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
                     dosageUnit: unit,
                     dosageMg: item.dosageMg,
-                    quantity: activeRegimenLogQty,
+                    quantity: savedQty,
                   });
                   const editPreview = formatDoseSummaryWithQuantity({
                     dosageAmount: regimenEditAmount,
@@ -3623,6 +3789,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   );
                   const linkedReminders = regimenLinkedRemindersMap.get(item.id) ?? [];
                   const linkedRemindersCount = linkedReminders.length;
+                  const scheduledDailyTotal = computeRegimenScheduledDailyTotals(
+                    item,
+                    linkedReminders
+                  );
+                  const showSlotDoseOnChips = scheduledDailyTotal.hasAnyOverride;
                   const isAddingInlineSchedule = inlineScheduleRegimenId === item.id;
                   return (
                     <motion.div
@@ -3694,6 +3865,23 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             <p className="text-[11px] text-[var(--text-muted)] tabular-nums mt-0.5 break-words">
                               {regimenDisplayDose || 'Standard'} · {cadenceLabel}
                             </p>
+                            {scheduledDailyTotal.slotCount > 0 &&
+                              (scheduledDailyTotal.totalDoseLabel ||
+                                scheduledDailyTotal.totalQuantity !== null) && (
+                                <p className="text-[11px] font-semibold text-[var(--accent-text)] tabular-nums mt-0.5 break-words">
+                                  Scheduled:{' '}
+                                  {scheduledDailyTotal.totalDoseLabel
+                                    ? `${scheduledDailyTotal.totalDoseLabel}/day`
+                                    : ''}
+                                  {scheduledDailyTotal.totalDoseLabel &&
+                                  scheduledDailyTotal.totalQuantity !== null
+                                    ? ' · '
+                                    : ''}
+                                  {scheduledDailyTotal.totalQuantity !== null
+                                    ? `Qty ${formatQuantityNumber(scheduledDailyTotal.totalQuantity)}/day`
+                                    : ''}
+                                </p>
+                              )}
                           </div>
                           <button
                             type="button"
@@ -3714,6 +3902,52 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
+
+                        {activeSlotMeta && (
+                          <div
+                            className="rounded-lg px-2.5 py-2 border flex items-center justify-between gap-2 min-w-0"
+                            style={{
+                              backgroundColor: 'var(--accent-soft-bg)',
+                              borderColor: 'var(--accent-border)',
+                            }}
+                          >
+                            <p className="text-[11px] font-semibold text-[var(--accent-text)] break-words min-w-0">
+                              Slot ready: {activeSlotMeta.clockLabel}
+                              {activeSlotMeta.summary ? ` · ${activeSlotMeta.summary}` : ''} (editable)
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRegimenActiveSlotMeta((prev) => ({
+                                  ...prev,
+                                  [item.id]: null,
+                                }));
+                                setRegimenLogQuantities((prev) => ({
+                                  ...prev,
+                                  [item.id]: '',
+                                }));
+                                setRegimenLogTimes((prev) => ({
+                                  ...prev,
+                                  [item.id]: '',
+                                }));
+                                setRegimenLogDoseAmounts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[item.id];
+                                  return next;
+                                });
+                                setRegimenLogDoseUnits((prev) => {
+                                  const next = { ...prev };
+                                  delete next[item.id];
+                                  return next;
+                                });
+                              }}
+                              aria-label={`Clear selected slot for ${item.name}`}
+                              className="min-h-[36px] px-2 rounded-md text-[11px] font-semibold text-[var(--accent-text)] shrink-0"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        )}
 
                         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                           <div className="flex items-center gap-1 min-h-[44px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] min-w-0 flex-1 sm:flex-initial">
@@ -3762,6 +3996,48 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                               className="w-12 min-h-[36px] px-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums text-[var(--text-primary)]"
                             />
                           </div>
+                          {activeSlotMeta && (
+                            <div className="flex items-center gap-1 min-h-[44px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] min-w-0 w-full sm:w-auto">
+                              <label
+                                htmlFor={`regimen-log-dose-${item.id}`}
+                                className="text-[10px] font-semibold text-[var(--text-muted)] shrink-0"
+                              >
+                                Dose
+                              </label>
+                              <input
+                                id={`regimen-log-dose-${item.id}`}
+                                type="text"
+                                inputMode="decimal"
+                                aria-label={`Dose strength to log for ${item.name}`}
+                                value={activeLogAmount}
+                                onChange={(e) =>
+                                  setRegimenLogDoseAmounts((prev) => ({
+                                    ...prev,
+                                    [item.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="e.g. 300"
+                                className="w-16 min-w-0 min-h-[36px] px-1.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold tabular-nums text-[var(--text-primary)]"
+                              />
+                              <select
+                                aria-label={`Dose unit to log for ${item.name}`}
+                                value={activeLogUnit}
+                                onChange={(e) =>
+                                  setRegimenLogDoseUnits((prev) => ({
+                                    ...prev,
+                                    [item.id]: e.target.value as DosageUnit,
+                                  }))
+                                }
+                                className="min-h-[36px] px-1.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)]"
+                              >
+                                {DOSAGE_UNITS.map((u) => (
+                                  <option key={u} value={u}>
+                                    {u}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--border-hairline)] min-w-0">
@@ -3774,9 +4050,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                   regimenId: item.id,
                                   medicationKey: regimenCandidateKey,
                                   name: item.name,
-                                  dosageMg: item.dosageMg,
-                                  dosageAmount: item.dosageAmount ?? parsed.dosageAmount,
-                                  dosageUnit: unit,
+                                  dosageMg: activeLogDosageMg,
+                                  dosageAmount: activeLogAmount.trim(),
+                                  dosageUnit: activeLogUnit,
                                   defaultQuantity: savedQty,
                                   regimenType: item.regimenType,
                                   category,
@@ -3799,11 +4075,25 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                 ...prev,
                                 [item.id]: '',
                               }));
+                              setRegimenActiveSlotMeta((prev) => ({
+                                ...prev,
+                                [item.id]: null,
+                              }));
+                              setRegimenLogDoseAmounts((prev) => {
+                                const next = { ...prev };
+                                delete next[item.id];
+                                return next;
+                              });
+                              setRegimenLogDoseUnits((prev) => {
+                                const next = { ...prev };
+                                delete next[item.id];
+                                return next;
+                              });
                             }}
                             className="min-h-[44px] min-w-[60px] px-3.5 rounded-lg text-xs font-semibold text-white shrink-0"
                             style={{ backgroundColor: 'var(--accent-primary)' }}
                           >
-                            Log
+                            {activeSlotMeta ? 'Log Dose' : 'Log'}
                           </button>
                           <button
                             type="button"
@@ -3894,6 +4184,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                     rem.label.trim().toLowerCase() !==
                                       `${item.name.trim()} (${scheduleLabel})`.toLowerCase();
                                   const isEditingSchedule = editingScheduleId === rem.id;
+                                  const slotEffective = resolveReminderEffectiveDose(rem, item);
+                                  const slotDoseCompact = formatCompactSlotDose(slotEffective);
+                                  const slotHasOverride = hasReminderDoseOverride(rem, item);
+                                  const showSlotDoseText =
+                                    Boolean(slotDoseCompact) &&
+                                    (showSlotDoseOnChips || slotHasOverride);
+                                  const slotClock12 =
+                                    mode === 'fixed_time'
+                                      ? formatClockTime12h(rem.time)
+                                      : scheduleLabel;
                                   return (
                                     <motion.div
                                       key={rem.id}
@@ -3964,8 +4264,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                             <span className="text-xs font-semibold tabular-nums text-[var(--text-primary)] whitespace-nowrap">
                                               {mode === 'interval'
                                                 ? scheduleLabel
-                                                : `${rem.time} · ${scheduleLabel}`}
+                                                : showSlotDoseText
+                                                  ? `${slotClock12} · ${slotDoseCompact}`
+                                                  : `${slotClock12} · ${scheduleLabel}`}
                                             </span>
+                                            {mode === 'fixed_time' && showSlotDoseText && scheduleLabel !== 'Daily' && (
+                                              <span className="text-[10px] font-medium text-[var(--text-muted)] whitespace-nowrap">
+                                                {scheduleLabel}
+                                              </span>
+                                            )}
                                             {status.isSnoozed && rem.enabled && (
                                               <span
                                                 className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
@@ -4035,36 +4342,81 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                     </div>
 
                                     <div className="space-y-1.5 pt-2 border-t border-[var(--border-hairline)] min-w-0">
-                                      {(mode === 'interval' || rem.enabled) && (
-                                        <div
-                                          className={`grid gap-1.5 min-w-0 ${
-                                            mode === 'interval' && rem.enabled
+                                      <div
+                                        className={`grid gap-1.5 min-w-0 ${
+                                          mode === 'interval' && rem.enabled
+                                            ? 'grid-cols-3'
+                                            : mode === 'interval' || rem.enabled
                                               ? 'grid-cols-2'
                                               : 'grid-cols-1'
-                                          }`}
+                                        }`}
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setRegimenLogTimes((prev) => ({
+                                              ...prev,
+                                              [item.id]:
+                                                mode === 'fixed_time'
+                                                  ? rem.time
+                                                  : formatDoseTime24h(new Date().toISOString()) || '',
+                                            }));
+                                            setRegimenLogQuantities((prev) => ({
+                                              ...prev,
+                                              [item.id]:
+                                                slotEffective.quantity !== undefined
+                                                  ? String(slotEffective.quantity)
+                                                  : '',
+                                            }));
+                                            setRegimenLogDoseAmounts((prev) => ({
+                                              ...prev,
+                                              [item.id]: slotEffective.dosageAmount,
+                                            }));
+                                            setRegimenLogDoseUnits((prev) => ({
+                                              ...prev,
+                                              [item.id]: slotEffective.dosageUnit,
+                                            }));
+                                            setRegimenActiveSlotMeta((prev) => ({
+                                              ...prev,
+                                              [item.id]: {
+                                                reminderId: rem.id,
+                                                clockLabel: slotClock12,
+                                                summary: slotDoseCompact,
+                                              },
+                                            }));
+                                            setRegimenNotice({
+                                              message: `Pre-filled ${item.name} (${slotClock12}${
+                                                slotDoseCompact ? ` · ${slotDoseCompact}` : ''
+                                              }). Review or edit above, then tap Log Dose.`,
+                                            });
+                                          }}
+                                          aria-label={`Pre-fill log for ${item.name} ${slotClock12} ${slotDoseCompact}`.trim()}
+                                          className="w-full min-h-[44px] px-2.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft-bg)] text-[11px] font-semibold text-[var(--accent-text)] inline-flex items-center justify-center gap-1 min-w-0"
                                         >
-                                          {mode === 'interval' && (
-                                            <button
-                                              type="button"
-                                              onClick={() => handleRestartIntervalTimer(rem.id)}
-                                              className="w-full min-h-[44px] px-2.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft-bg)] text-[11px] font-semibold text-[var(--accent-text)] inline-flex items-center justify-center gap-1 min-w-0"
-                                            >
-                                              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                                              <span className="truncate">Restart Now</span>
-                                            </button>
-                                          )}
-                                          {rem.enabled && (
-                                            <button
-                                              type="button"
-                                              onClick={() => handleSnoozeReminder(rem.id, 15)}
-                                              className="w-full min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-text)] inline-flex items-center justify-center gap-1 min-w-0"
-                                            >
-                                              <Clock className="w-3.5 h-3.5 shrink-0" />
-                                              <span className="truncate">+15m Snooze</span>
-                                            </button>
-                                          )}
-                                        </div>
-                                      )}
+                                          <Check className="w-3.5 h-3.5 shrink-0" />
+                                          <span className="truncate">Log</span>
+                                        </button>
+                                        {mode === 'interval' && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleRestartIntervalTimer(rem.id)}
+                                            className="w-full min-h-[44px] px-2.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft-bg)] text-[11px] font-semibold text-[var(--accent-text)] inline-flex items-center justify-center gap-1 min-w-0"
+                                          >
+                                            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                                            <span className="truncate">Restart</span>
+                                          </button>
+                                        )}
+                                        {rem.enabled && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSnoozeReminder(rem.id, 15)}
+                                            className="w-full min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-text)] inline-flex items-center justify-center gap-1 min-w-0"
+                                          >
+                                            <Clock className="w-3.5 h-3.5 shrink-0" />
+                                            <span className="truncate">+15m</span>
+                                          </button>
+                                        )}
+                                      </div>
                                       {status.isSnoozed && (
                                         <button
                                           type="button"
@@ -4460,12 +4812,137 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                             </span>
                                           </button>
 
+                                          {/* Per-Slot Quantity & Strength Override */}
+                                          <div className="space-y-1.5 min-w-0">
+                                            <div className="flex flex-wrap items-center justify-between gap-1">
+                                              <p className="text-[11px] font-medium text-[var(--text-muted)]">
+                                                Slot Qty &amp; Strength (optional override)
+                                              </p>
+                                              {hasReminderDoseOverride(
+                                                {
+                                                  quantity: parseOptionalQuantityInput(
+                                                    editScheduleSlotQuantity
+                                                  ),
+                                                  doseAmount: editScheduleSlotAmount.trim() || undefined,
+                                                  doseUnit: editScheduleSlotUnit,
+                                                  doseStrength: editScheduleSlotAmount.trim()
+                                                    ? composeDosageString(
+                                                        editScheduleSlotAmount,
+                                                        editScheduleSlotUnit
+                                                      )
+                                                    : undefined,
+                                                },
+                                                item
+                                              ) && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setEditScheduleSlotQuantity(
+                                                      savedQty !== undefined ? String(savedQty) : ''
+                                                    );
+                                                    setEditScheduleSlotAmount(
+                                                      item.dosageAmount ?? parsed.dosageAmount
+                                                    );
+                                                    setEditScheduleSlotUnit(unit);
+                                                    setEditScheduleError(null);
+                                                  }}
+                                                  className="min-h-[36px] px-2 rounded-lg text-[11px] font-semibold text-[var(--accent-text)]"
+                                                >
+                                                  Reset to default
+                                                </button>
+                                              )}
+                                            </div>
+                                            <div className="grid grid-cols-12 gap-2 min-w-0">
+                                              <div className="col-span-3 min-w-0">
+                                                <label
+                                                  htmlFor={`edit-schedule-qty-${rem.id}`}
+                                                  className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
+                                                >
+                                                  Qty
+                                                </label>
+                                                <input
+                                                  id={`edit-schedule-qty-${rem.id}`}
+                                                  type="number"
+                                                  min="0.25"
+                                                  step="any"
+                                                  inputMode="decimal"
+                                                  value={editScheduleSlotQuantity}
+                                                  onChange={(e) => {
+                                                    setEditScheduleSlotQuantity(e.target.value);
+                                                    setEditScheduleError(null);
+                                                  }}
+                                                  placeholder={savedQty !== undefined ? String(savedQty) : '1'}
+                                                  className="w-full min-w-0 min-h-[44px] px-2 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums"
+                                                />
+                                              </div>
+                                              <div className="col-span-5 min-w-0">
+                                                <label
+                                                  htmlFor={`edit-schedule-dose-${rem.id}`}
+                                                  className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
+                                                >
+                                                  Strength
+                                                </label>
+                                                <input
+                                                  id={`edit-schedule-dose-${rem.id}`}
+                                                  type="text"
+                                                  inputMode="decimal"
+                                                  value={editScheduleSlotAmount}
+                                                  onChange={(e) => {
+                                                    setEditScheduleSlotAmount(e.target.value);
+                                                    setEditScheduleError(null);
+                                                  }}
+                                                  placeholder="e.g., 300"
+                                                  className="w-full min-w-0 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold tabular-nums"
+                                                />
+                                              </div>
+                                              <div className="col-span-4 min-w-0">
+                                                <label
+                                                  htmlFor={`edit-schedule-unit-${rem.id}`}
+                                                  className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
+                                                >
+                                                  Unit
+                                                </label>
+                                                <select
+                                                  id={`edit-schedule-unit-${rem.id}`}
+                                                  value={editScheduleSlotUnit}
+                                                  onChange={(e) => {
+                                                    setEditScheduleSlotUnit(
+                                                      e.target.value as DosageUnit
+                                                    );
+                                                    setEditScheduleError(null);
+                                                  }}
+                                                  className="w-full min-w-0 min-h-[44px] px-2 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold"
+                                                >
+                                                  {DOSAGE_UNITS.map((u) => (
+                                                    <option key={u} value={u}>
+                                                      {u}
+                                                    </option>
+                                                  ))}
+                                                </select>
+                                              </div>
+                                            </div>
+                                            {(() => {
+                                              const preview = formatDoseSummaryWithQuantity({
+                                                dosageAmount: editScheduleSlotAmount,
+                                                dosageUnit: editScheduleSlotUnit,
+                                                quantity: parseOptionalQuantityInput(
+                                                  editScheduleSlotQuantity
+                                                ),
+                                              });
+                                              return preview ? (
+                                                <p className="text-[11px] font-medium text-[var(--accent-text)] tabular-nums">
+                                                  Slot dose: {preview}
+                                                </p>
+                                              ) : null;
+                                            })()}
+                                          </div>
+
                                           <div>
                                             <label
                                               htmlFor={`edit-schedule-label-${rem.id}`}
                                               className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
                                             >
-                                              Private In-App Label (never shown on lock screen)
+                                              Private In-App Label (optional)
                                             </label>
                                             <input
                                               id={`edit-schedule-label-${rem.id}`}
@@ -4805,12 +5282,98 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                 </div>
                               )}
 
+                              {/* Per-Slot Quantity & Strength Override */}
+                              <div className="space-y-1.5 min-w-0">
+                                <p className="text-[11px] font-medium text-[var(--text-muted)]">
+                                  Slot Qty &amp; Strength (pre-filled from default)
+                                </p>
+                                <div className="grid grid-cols-12 gap-2 min-w-0">
+                                  <div className="col-span-3 min-w-0">
+                                    <label
+                                      htmlFor={`inline-schedule-qty-${item.id}`}
+                                      className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
+                                    >
+                                      Qty
+                                    </label>
+                                    <input
+                                      id={`inline-schedule-qty-${item.id}`}
+                                      type="number"
+                                      min="0.25"
+                                      step="any"
+                                      inputMode="decimal"
+                                      value={inlineSlotQuantity}
+                                      onChange={(e) => {
+                                        setInlineSlotQuantity(e.target.value);
+                                        setInlineScheduleError(null);
+                                      }}
+                                      placeholder={savedQty !== undefined ? String(savedQty) : '1'}
+                                      className="w-full min-w-0 min-h-[44px] px-2 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums"
+                                    />
+                                  </div>
+                                  <div className="col-span-5 min-w-0">
+                                    <label
+                                      htmlFor={`inline-schedule-dose-${item.id}`}
+                                      className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
+                                    >
+                                      Strength
+                                    </label>
+                                    <input
+                                      id={`inline-schedule-dose-${item.id}`}
+                                      type="text"
+                                      inputMode="decimal"
+                                      value={inlineSlotAmount}
+                                      onChange={(e) => {
+                                        setInlineSlotAmount(e.target.value);
+                                        setInlineScheduleError(null);
+                                      }}
+                                      placeholder="e.g., 100"
+                                      className="w-full min-w-0 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold tabular-nums"
+                                    />
+                                  </div>
+                                  <div className="col-span-4 min-w-0">
+                                    <label
+                                      htmlFor={`inline-schedule-unit-${item.id}`}
+                                      className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
+                                    >
+                                      Unit
+                                    </label>
+                                    <select
+                                      id={`inline-schedule-unit-${item.id}`}
+                                      value={inlineSlotUnit}
+                                      onChange={(e) => {
+                                        setInlineSlotUnit(e.target.value as DosageUnit);
+                                        setInlineScheduleError(null);
+                                      }}
+                                      className="w-full min-w-0 min-h-[44px] px-2 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold"
+                                    >
+                                      {DOSAGE_UNITS.map((u) => (
+                                        <option key={u} value={u}>
+                                          {u}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+                                {(() => {
+                                  const preview = formatDoseSummaryWithQuantity({
+                                    dosageAmount: inlineSlotAmount,
+                                    dosageUnit: inlineSlotUnit,
+                                    quantity: parseOptionalQuantityInput(inlineSlotQuantity),
+                                  });
+                                  return preview ? (
+                                    <p className="text-[11px] font-medium text-[var(--accent-text)] tabular-nums">
+                                      Slot dose: {preview}
+                                    </p>
+                                  ) : null;
+                                })()}
+                              </div>
+
                               <div>
                                 <label
                                   htmlFor={`inline-schedule-label-${item.id}`}
                                   className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
                                 >
-                                  Private In-App Label (never shown on lock screen)
+                                  Private In-App Label (optional)
                                 </label>
                                 <input
                                   id={`inline-schedule-label-${item.id}`}
@@ -5221,7 +5784,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] text-[var(--text-muted)] flex items-center gap-1 min-w-0">
                         <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                        Shown on lock screen instead of medication names or dosages
+                        Used for generic check-ins; linked medication slots alert with exact dose
                       </span>
                       <button
                         type="button"

@@ -210,6 +210,15 @@ export interface MedicationDoseLog {
   cycleDays?: string;
 }
 
+export interface ScheduledDoseSlot {
+  time: string; // HH:MM 24h
+  quantity?: number;
+  doseAmount?: string;
+  doseUnit?: DosageUnit;
+  doseStrength?: string; // e.g., "100mg" or "300 mg"
+  label?: string;
+}
+
 export interface SavedRegimenItem {
   id: string;
   name: string;
@@ -224,6 +233,7 @@ export interface SavedRegimenItem {
   intervalHours?: number;
   intervalDays?: number;
   cycleDays?: string;
+  scheduleSlots?: Array<string | ScheduledDoseSlot>;
 }
 
 export type HormonalCycleClue =
@@ -282,6 +292,10 @@ export interface MedicationReminder {
   regimenId?: string; // Optional link to SavedRegimenItem.id (in-app only, never shown on lock screen)
   medicationName?: string; // Optional linked medication/treatment display name (in-app only)
   medicationKey?: string; // Optional normalized quick-log/regimen candidate key (in-app only)
+  quantity?: number; // Optional per-slot pill/unit count override (inherits parent regimen default if omitted)
+  doseAmount?: string; // Optional per-slot strength amount override (e.g., "300")
+  doseUnit?: DosageUnit; // Optional per-slot strength unit override (e.g., "mg")
+  doseStrength?: string; // Optional composed per-slot strength string (e.g., "300 mg")
 }
 
 export interface ReminderCountdownStatus {

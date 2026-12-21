@@ -37,7 +37,7 @@ import {
   DEFAULT_FEATURE_VISIBILITY,
   resolveFeatureVisibility,
 } from './data/featureVisibility';
-import { storageService } from './services/storageService';
+import { normalizeVaultSchedulesOnRead, storageService } from './services/storageService';
 import {
   decryptVault,
   deriveKeyFromPin,
@@ -311,14 +311,15 @@ export default function App() {
     [persistVault]
   );
 
-  // Sync Capacitor local notifications when reminders or discreet text change
+  // Sync Capacitor local notifications when reminders, saved regimen defaults, or discreet text change
   useEffect(() => {
     if (!vaultData) return;
     void notificationService.syncScheduledReminders(
       vaultData.reminders,
-      vaultData.discreetNotificationText
+      vaultData.discreetNotificationText,
+      vaultData.savedRegimen
     );
-  }, [vaultData?.reminders, vaultData?.discreetNotificationText]);
+  }, [vaultData?.reminders, vaultData?.savedRegimen, vaultData?.discreetNotificationText]);
 
   // In-app discreet reminder & timer check (every 15s + on foreground/unlock/focus)
   useEffect(() => {
@@ -431,21 +432,26 @@ export default function App() {
     if (!envelope) return false;
     try {
       const { data, key, salt } = await decryptVault(envelope, pin);
-      const rawReminders = Array.isArray(data.reminders) ? data.reminders : [];
+      const normalizedData = normalizeVaultSchedulesOnRead(data);
+      const rawReminders = Array.isArray(normalizedData.reminders)
+        ? normalizedData.reminders
+        : [];
       const dedupedReminders = deduplicateReminders(rawReminders);
-      const needsChecklistInit = !Array.isArray(data.clinicPrepChecklist);
+      const needsChecklistInit = !Array.isArray(normalizedData.clinicPrepChecklist);
       const needsReminderDedup = dedupedReminders.length !== rawReminders.length;
       const cleanedData: AppVaultData =
         needsReminderDedup || needsChecklistInit
           ? {
-              ...data,
+              ...normalizedData,
               reminders: dedupedReminders,
-              clinicPrepChecklist: resolveClinicPrepChecklist(data.clinicPrepChecklist),
+              clinicPrepChecklist: resolveClinicPrepChecklist(
+                normalizedData.clinicPrepChecklist
+              ),
               updatedAt: new Date().toISOString(),
             }
-          : data;
+          : normalizedData;
 
-      if (cleanedData !== data) {
+      if (needsReminderDedup || needsChecklistInit) {
         const cleanedEnvelope = await encryptVault(cleanedData, key, salt);
         await storageService.saveEncryptedVault(cleanedEnvelope);
       }
@@ -543,14 +549,15 @@ export default function App() {
       persistSeqRef.current += 1;
       inMemoryFiredIdsRef.current.clear();
       await storageService.saveEncryptedVault(envelope);
-      const rawReminders = Array.isArray(decrypted.data.reminders)
-        ? decrypted.data.reminders
+      const normalizedData = normalizeVaultSchedulesOnRead(decrypted.data);
+      const rawReminders = Array.isArray(normalizedData.reminders)
+        ? normalizedData.reminders
         : [];
       const cleanedData: AppVaultData = {
-        ...decrypted.data,
+        ...normalizedData,
         reminders: deduplicateReminders(rawReminders),
         clinicPrepChecklist: resolveClinicPrepChecklist(
-          decrypted.data.clinicPrepChecklist
+          normalizedData.clinicPrepChecklist
         ),
       };
       const safeTheme = sanitizeThemePreference(
