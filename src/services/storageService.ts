@@ -99,9 +99,35 @@ export function getNormalizedRegimenSlots(item: SavedRegimenItem): ScheduledDose
   return normalized;
 }
 
+function sanitizeOptionalHHMM(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+  if (!match) return undefined;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return undefined;
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function parseHHMMTodayMs(hhmm: string): number {
+  const [hh, mm] = hhmm.split(':').map(Number);
+  const dt = new Date();
+  dt.setHours(hh, mm, 0, 0);
+  return dt.getTime();
+}
+
+function formatLocalHHMM(ms: number): string {
+  const dt = new Date(ms);
+  return `${String(dt.getHours()).padStart(2, '0')}:${String(dt.getMinutes()).padStart(2, '0')}`;
+}
+
 /**
- * Non-destructively normalizes optional per-slot override fields on a MedicationReminder
- * while preserving all existing fields and compatibility with v1.4.4 vaults.
+ * Non-destructively normalizes optional per-slot override fields and interval anchor metadata
+ * on a MedicationReminder while preserving compatibility with v1.4.4/v1.4.5 vaults.
+ * Anchor fallback order when anchorTimestampMs is missing on interval reminders:
+ *   startTime (today local) -> lastTriggeredMs - intervalMinutes -> time (today local).
  */
 export function normalizeReminderSlotOverrides(rem: MedicationReminder): MedicationReminder {
   const quantity = sanitizeOptionalQuantity(rem.quantity);
@@ -109,11 +135,71 @@ export function normalizeReminderSlotOverrides(rem: MedicationReminder): Medicat
   const doseUnit = sanitizeOptionalDosageUnit(rem.doseUnit);
   const doseStrength = sanitizeOptionalString(rem.doseStrength);
 
+  const isInterval =
+    rem.scheduleMode === 'interval' ||
+    (rem.scheduleMode === undefined &&
+      ((typeof rem.intervalMinutes === 'number' &&
+        Number.isFinite(rem.intervalMinutes) &&
+        rem.intervalMinutes > 0) ||
+        (typeof rem.intervalHours === 'number' &&
+          Number.isFinite(rem.intervalHours) &&
+          rem.intervalHours > 0)));
+
+  let intervalMinutes = rem.intervalMinutes;
+  let intervalHours = rem.intervalHours;
+  let startTime = rem.startTime;
+  let anchorTimestampMs = rem.anchorTimestampMs;
+
+  if (isInterval) {
+    const rawMins =
+      typeof rem.intervalMinutes === 'number' &&
+      Number.isFinite(rem.intervalMinutes) &&
+      rem.intervalMinutes > 0
+        ? rem.intervalMinutes
+        : typeof rem.intervalHours === 'number' &&
+            Number.isFinite(rem.intervalHours) &&
+            rem.intervalHours > 0
+          ? rem.intervalHours * 60
+          : 60;
+    const clampedMins = Math.max(1, Math.min(10080, Math.round(rawMins)));
+    intervalMinutes = clampedMins;
+    intervalHours = Math.round((clampedMins / 60) * 100) / 100;
+
+    const cleanStartTime = sanitizeOptionalHHMM(rem.startTime);
+    const cleanTime = sanitizeOptionalHHMM(rem.time);
+    const hasValidAnchor =
+      typeof rem.anchorTimestampMs === 'number' && Number.isFinite(rem.anchorTimestampMs);
+
+    if (hasValidAnchor) {
+      anchorTimestampMs = rem.anchorTimestampMs;
+      startTime = cleanStartTime ?? formatLocalHHMM(rem.anchorTimestampMs!);
+    } else if (cleanStartTime) {
+      anchorTimestampMs = parseHHMMTodayMs(cleanStartTime);
+      startTime = cleanStartTime;
+    } else if (
+      typeof rem.lastTriggeredMs === 'number' &&
+      Number.isFinite(rem.lastTriggeredMs)
+    ) {
+      anchorTimestampMs = rem.lastTriggeredMs - clampedMins * 60_000;
+      startTime = formatLocalHHMM(anchorTimestampMs);
+    } else if (cleanTime) {
+      anchorTimestampMs = parseHHMMTodayMs(cleanTime);
+      startTime = cleanTime;
+    } else {
+      startTime = undefined;
+      anchorTimestampMs = undefined;
+    }
+  }
+
   if (
     quantity === rem.quantity &&
     doseAmount === rem.doseAmount &&
     doseUnit === rem.doseUnit &&
-    doseStrength === rem.doseStrength
+    doseStrength === rem.doseStrength &&
+    intervalMinutes === rem.intervalMinutes &&
+    intervalHours === rem.intervalHours &&
+    startTime === rem.startTime &&
+    anchorTimestampMs === rem.anchorTimestampMs
   ) {
     return rem;
   }
@@ -123,6 +209,14 @@ export function normalizeReminderSlotOverrides(rem: MedicationReminder): Medicat
     doseAmount,
     doseUnit,
     doseStrength,
+    ...(isInterval
+      ? {
+          intervalMinutes,
+          intervalHours,
+          startTime,
+          anchorTimestampMs,
+        }
+      : {}),
   };
 }
 

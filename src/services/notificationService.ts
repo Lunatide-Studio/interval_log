@@ -8,10 +8,8 @@ import { MedicationReminder, SavedRegimenItem } from '../types/health';
 import {
   computeReminderNextDueMs,
   computeReminderNotificationId,
-  formatCompactSlotDose,
   hasActiveReminderSnooze,
   parseHHMM,
-  resolveReminderEffectiveDose,
   resolveReminderRepeatRule,
   resolveReminderScheduleMode,
 } from './clinicalAnalytics';
@@ -50,9 +48,9 @@ async function ensureDiscreetAndroidChannel(): Promise<void> {
   try {
     await LocalNotifications.createChannel({
       id: DISCREET_NOTIFICATION_CHANNEL_ID,
-      name: 'Medication & Check-in Alerts',
+      name: 'Discreet Check-ins',
       description:
-        'Scheduled dose alerts with slot-specific count and strength, plus generic check-in notifications.',
+        'Generic lock-screen check-in alerts without medication names or dosages.',
       importance: 4,
       visibility: 1,
       vibration: true,
@@ -87,72 +85,23 @@ function isIntervalCycleAlreadyTriggered(reminder: MedicationReminder): boolean 
   return reminder.lastTriggeredMs >= dueMs;
 }
 
-function findParentRegimenItem(
-  reminder: MedicationReminder,
-  savedRegimen?: SavedRegimenItem[]
-): SavedRegimenItem | undefined {
-  if (!savedRegimen || savedRegimen.length === 0) return undefined;
-  if (reminder.regimenId) {
-    const byId = savedRegimen.find((item) => item.id === reminder.regimenId);
-    if (byId) return byId;
-  }
-  if (reminder.medicationName) {
-    const target = reminder.medicationName.trim().toLowerCase();
-    const byName = savedRegimen.find((item) => item.name.trim().toLowerCase() === target);
-    if (byName) return byName;
-  }
-  return undefined;
-}
-
 export function buildScheduledNotificationPayload(
   reminder: MedicationReminder,
   discreetLockScreenText: string,
-  savedRegimen?: SavedRegimenItem[]
+  _savedRegimen?: SavedRegimenItem[]
 ): {
   title: string;
   body: string;
   extra: Record<string, string | number | undefined>;
 } {
-  const fallbackBody =
+  const body =
     discreetLockScreenText.trim() || DEFAULT_DISCREET_NOTIFICATION_TEXT;
-  const parent = findParentRegimenItem(reminder, savedRegimen);
-  const medName = reminder.medicationName?.trim() || parent?.name.trim() || '';
-
-  if (!medName) {
-    return {
-      title: 'Interval Log',
-      body: fallbackBody,
-      extra: {
-        reminderId: reminder.id,
-      },
-    };
-  }
-
-  const effective = resolveReminderEffectiveDose(reminder, parent);
-  const compactDose = formatCompactSlotDose(effective);
-  const compactTotal = effective.totalDoseText
-    ? effective.totalDoseText.replace(/\s+(mg|mcg|g|mL|IU|drops?)\b/gi, '$1')
-    : null;
-  const showTotalParen =
-    compactTotal !== null &&
-    effective.quantity !== undefined &&
-    effective.quantity !== 1;
-  const doseDetail = compactDose
-    ? showTotalParen
-      ? `${compactDose} (${compactTotal})`
-      : compactDose
-    : '';
-  const body = doseDetail ? `${medName} — ${doseDetail}` : medName;
 
   return {
     title: 'Interval Log',
-    body,
+    body, // Strictly neutral text — never expose medication names, pill counts, or dosages
     extra: {
       reminderId: reminder.id,
-      regimenId: parent?.id ?? reminder.regimenId,
-      medicationName: medName,
-      quantity: effective.quantity,
-      doseStrength: effective.unitDoseText || undefined,
     },
   };
 }
@@ -160,28 +109,27 @@ export function buildScheduledNotificationPayload(
 export function buildReminderScheduleSignature(
   reminders: MedicationReminder[],
   discreetLockScreenText: string,
-  savedRegimen?: SavedRegimenItem[]
+  _savedRegimen?: SavedRegimenItem[]
 ): string {
   const bodyText = discreetLockScreenText.trim() || DEFAULT_DISCREET_NOTIFICATION_TEXT;
   const normalized = reminders
-    .map((r) => {
-      const payload = buildScheduledNotificationPayload(r, bodyText, savedRegimen);
-      return {
-        id: r.id,
-        enabled: r.enabled,
-        mode: resolveReminderScheduleMode(r),
-        time: r.time,
-        rule: resolveReminderRepeatRule(r),
-        days: r.repeatIntervalDays ?? null,
-        anchorDate: r.repeatAnchorDate ?? null,
-        intervalMinutes: r.intervalMinutes ?? null,
-        anchorMs: r.anchorTimestampMs ?? null,
-        snoozedUntilMs: hasActiveReminderSnooze(r) ? r.snoozedUntilMs ?? null : null,
-        firedIntervalCycle: isIntervalCycleAlreadyTriggered(r),
-        nid: r.notificationId ?? null,
-        payloadBody: payload.body,
-      };
-    })
+    .map((r) => ({
+      id: r.id,
+      enabled: r.enabled,
+      mode: resolveReminderScheduleMode(r),
+      time: r.time,
+      startTime: r.startTime ?? null,
+      rule: resolveReminderRepeatRule(r),
+      days: r.repeatIntervalDays ?? null,
+      anchorDate: r.repeatAnchorDate ?? null,
+      intervalMinutes: r.intervalMinutes ?? null,
+      intervalHours: r.intervalHours ?? null,
+      anchorMs: r.anchorTimestampMs ?? null,
+      snoozedUntilMs: hasActiveReminderSnooze(r) ? r.snoozedUntilMs ?? null : null,
+      firedIntervalCycle: isIntervalCycleAlreadyTriggered(r),
+      nid: r.notificationId ?? null,
+      payloadBody: bodyText,
+    }))
     .sort((a, b) => a.id.localeCompare(b.id));
   return JSON.stringify({ bodyText, normalized });
 }
@@ -243,10 +191,10 @@ export const notificationService = {
   async syncScheduledReminders(
     reminders: MedicationReminder[],
     discreetLockScreenText: string,
-    savedRegimen?: SavedRegimenItem[]
+    _savedRegimen?: SavedRegimenItem[]
   ): Promise<void> {
     const bodyText = discreetLockScreenText.trim() || DEFAULT_DISCREET_NOTIFICATION_TEXT;
-    const signature = buildReminderScheduleSignature(reminders, bodyText, savedRegimen);
+    const signature = buildReminderScheduleSignature(reminders, bodyText);
     if (signature === lastSyncedScheduleSignature) return;
 
     if (!isNativePlatform()) {
@@ -286,11 +234,7 @@ export const notificationService = {
         const mode = resolveReminderScheduleMode(reminder);
         const rule = resolveReminderRepeatRule(reminder);
         const snoozed = hasActiveReminderSnooze(reminder);
-        const payload = buildScheduledNotificationPayload(
-          reminder,
-          bodyText,
-          savedRegimen
-        );
+        const payload = buildScheduledNotificationPayload(reminder, bodyText);
 
         if (mode === 'fixed_time' && rule === 'daily' && !snoozed) {
           const parsed = parseHHMM(reminder.time);

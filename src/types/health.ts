@@ -142,6 +142,7 @@ export interface BleedingLog {
   largeClots: boolean;
   intermenstrual: boolean;
   postcoital: boolean;
+  flowLevel?: 0 | 1 | 2 | 3 | 4 | 5; // Optional 0-5 flow-heaviness scale (Simple Period Calendar Mode)
 }
 
 export interface PainLog {
@@ -286,6 +287,8 @@ export interface MedicationReminder {
   repeatIntervalDays?: number;
   repeatAnchorDate?: string; // YYYY-MM-DD local anchor for 'interval_days'
   intervalMinutes?: number; // Interval timer duration in minutes (e.g., 240 = 4h)
+  intervalHours?: number; // Optional convenience mirror of intervalMinutes / 60
+  startTime?: string; // Optional HH:MM 24h anchor clock time for interval timers
   anchorTimestampMs?: number; // Epoch ms when interval timer started / last restarted
   lastTriggeredMs?: number; // Epoch ms of last fired alert (prevents duplicate alerts)
   snoozedUntilMs?: number; // Optional epoch ms when snoozed
@@ -336,7 +339,11 @@ export interface MedicationCatalogItem {
   keywords?: string[];
 }
 
-export type TrackingPresetId = 'full_clinical' | 'simple_cycle' | 'pain_meds';
+export type TrackingPresetId =
+  | 'full_clinical'
+  | 'simple_cycle'
+  | 'simple_calendar'
+  | 'pain_meds';
 
 export interface FeatureVisibility {
   tabs: {
@@ -395,6 +402,7 @@ export interface AppVaultData {
   isSupporterUnlocked?: boolean;
   hasSeenWalkthrough?: boolean;
   clinicPrepChecklist?: ClinicPrepChecklistItem[];
+  androidFlagSecure?: boolean; // Optional native Android FLAG_SECURE preference
   updatedAt: string;
 }
 

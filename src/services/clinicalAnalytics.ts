@@ -259,6 +259,71 @@ export function calculateDailyBleedMl(b: BleedingLog): number {
   );
 }
 
+export type FlowHeavinessLevel = 0 | 1 | 2 | 3 | 4 | 5;
+
+export const FLOW_HEAVINESS_SCALE: {
+  level: FlowHeavinessLevel;
+  label: string;
+  description: string;
+  approxMl: number;
+}[] = [
+  { level: 0, label: 'None', description: 'No flow logged', approxMl: 0 },
+  { level: 1, label: 'Spotting', description: 'Very light / trace (~2 mL)', approxMl: 2 },
+  { level: 2, label: 'Light', description: 'Light flow (~5 mL)', approxMl: 5 },
+  { level: 3, label: 'Medium', description: 'Moderate flow (~10 mL)', approxMl: 10 },
+  { level: 4, label: 'Heavy', description: 'Heavy flow (~20 mL)', approxMl: 20 },
+  { level: 5, label: 'Very Heavy', description: 'Very heavy flow (~35 mL)', approxMl: 35 },
+];
+
+export function resolveFlowHeavinessLevel(b: BleedingLog): FlowHeavinessLevel {
+  if (typeof b.flowLevel === 'number' && Number.isFinite(b.flowLevel)) {
+    const clamped = Math.max(0, Math.min(5, Math.round(b.flowLevel)));
+    return clamped as FlowHeavinessLevel;
+  }
+  const ml = calculateDailyBleedMl(b);
+  if (ml <= 0) return 0;
+  if (ml <= 3) return 1;
+  if (ml <= 7) return 2;
+  if (ml <= 15) return 3;
+  if (ml <= 28) return 4;
+  return 5;
+}
+
+/**
+ * Maps a 0–5 flow-heaviness rating onto BleedingLog without modifying any other
+ * DailyLog modules (pain, mood, medications, journal, or safety notes).
+ */
+export function applyFlowHeavinessLevel(
+  b: BleedingLog,
+  level: FlowHeavinessLevel
+): BleedingLog {
+  const baseCleared: BleedingLog = {
+    ...b,
+    flowLevel: level,
+    liners: 0,
+    padsRegular: 0,
+    padsSuper: 0,
+    padsOvernight: 0,
+    tamponsLight: 0,
+    tamponsRegular: 0,
+    tamponsSuper: 0,
+    tamponsSuperPlus: 0,
+    cupDiscMl: 0,
+    reusablePadLight: 0,
+    reusablePadRegular: 0,
+    reusablePadHeavy: 0,
+    periodUnderwearLight: 0,
+    periodUnderwearHeavy: 0,
+  };
+
+  if (level === 0) return baseCleared;
+  if (level === 1) return { ...baseCleared, liners: 1 }; // 2 mL
+  if (level === 2) return { ...baseCleared, padsRegular: 1 }; // 5 mL
+  if (level === 3) return { ...baseCleared, padsSuper: 1 }; // 10 mL
+  if (level === 4) return { ...baseCleared, padsSuper: 2 }; // 20 mL
+  return { ...baseCleared, padsOvernight: 2, padsRegular: 1 }; // 35 mL
+}
+
 export const KG_TO_LBS = 2.2046226218;
 
 export function kgToLbs(kg: number): number {
@@ -1128,6 +1193,53 @@ export function hasActiveReminderSnooze(reminder: MedicationReminder): boolean {
   );
 }
 
+export function resolveIntervalAnchorMs(
+  reminder: MedicationReminder,
+  nowMs = Date.now()
+): number | null {
+  if (
+    typeof reminder.anchorTimestampMs === 'number' &&
+    Number.isFinite(reminder.anchorTimestampMs)
+  ) {
+    return reminder.anchorTimestampMs;
+  }
+
+  const baseDate = new Date(nowMs);
+  const parsedStart = parseHHMM(reminder.startTime);
+  if (parsedStart) {
+    const dt = new Date(baseDate);
+    dt.setHours(parsedStart.hours, parsedStart.minutes, 0, 0);
+    return dt.getTime();
+  }
+
+  if (
+    typeof reminder.lastTriggeredMs === 'number' &&
+    Number.isFinite(reminder.lastTriggeredMs)
+  ) {
+    const rawMins =
+      typeof reminder.intervalMinutes === 'number' &&
+      Number.isFinite(reminder.intervalMinutes) &&
+      reminder.intervalMinutes > 0
+        ? reminder.intervalMinutes
+        : typeof reminder.intervalHours === 'number' &&
+            Number.isFinite(reminder.intervalHours) &&
+            reminder.intervalHours > 0
+          ? reminder.intervalHours * 60
+          : 60;
+    const intervalMs = Math.max(1, Math.round(rawMins)) * 60_000;
+    return reminder.lastTriggeredMs - intervalMs;
+  }
+
+  const parsedTime = parseHHMM(reminder.time);
+  if (parsedTime) {
+    const dt = new Date(baseDate);
+    dt.setHours(parsedTime.hours, parsedTime.minutes, 0, 0);
+    return dt.getTime();
+  }
+
+  return null;
+}
+
 export function computeReminderNextDueMs(
   reminder: MedicationReminder,
   nowMs = Date.now()
@@ -1140,12 +1252,19 @@ export function computeReminderNextDueMs(
 
   const mode = resolveReminderScheduleMode(reminder);
   if (mode === 'interval') {
-    const intervalMs = Math.max(1, Math.round(reminder.intervalMinutes ?? 60)) * 60_000;
+    const rawMins =
+      typeof reminder.intervalMinutes === 'number' &&
+      Number.isFinite(reminder.intervalMinutes) &&
+      reminder.intervalMinutes > 0
+        ? reminder.intervalMinutes
+        : typeof reminder.intervalHours === 'number' &&
+            Number.isFinite(reminder.intervalHours) &&
+            reminder.intervalHours > 0
+          ? reminder.intervalHours * 60
+          : 60;
+    const intervalMs = Math.max(1, Math.round(rawMins)) * 60_000;
     // Never silently advance overdue interval timers; stay anchored until explicitly restarted/snoozed.
-    const anchorMs =
-      typeof reminder.anchorTimestampMs === 'number' && Number.isFinite(reminder.anchorTimestampMs)
-        ? reminder.anchorTimestampMs
-        : nowMs;
+    const anchorMs = resolveIntervalAnchorMs(reminder, nowMs) ?? nowMs;
     return anchorMs + intervalMs;
   }
 
@@ -1204,11 +1323,11 @@ export function getReminderCountdownStatus(
 ): ReminderCountdownStatus {
   const mode = resolveReminderScheduleMode(reminder);
   const snoozed = hasActiveReminderSnooze(reminder);
+  const resolvedAnchorMs =
+    mode === 'interval' ? resolveIntervalAnchorMs(reminder, nowMs) : null;
   const elapsedMs =
-    mode === 'interval' &&
-    typeof reminder.anchorTimestampMs === 'number' &&
-    Number.isFinite(reminder.anchorTimestampMs)
-      ? Math.max(0, nowMs - reminder.anchorTimestampMs)
+    mode === 'interval' && resolvedAnchorMs !== null
+      ? Math.max(0, nowMs - resolvedAnchorMs)
       : null;
 
   let elapsedText: string | null = null;
@@ -1344,19 +1463,34 @@ export function normalizeAndDeduplicateReminders(
     const slotDoseDedupKey = `${slotQuantity ?? ''}::${(slotDoseStrength ?? '').toLowerCase().replace(/\s+/g, '')}`;
 
     if (mode === 'interval') {
-      const intervalMinutes = Math.max(1, Math.min(10080, Math.round(r.intervalMinutes ?? 0)));
+      const rawMins =
+        typeof r.intervalMinutes === 'number' &&
+        Number.isFinite(r.intervalMinutes) &&
+        r.intervalMinutes > 0
+          ? r.intervalMinutes
+          : typeof r.intervalHours === 'number' &&
+              Number.isFinite(r.intervalHours) &&
+              r.intervalHours > 0
+            ? r.intervalHours * 60
+            : 0;
+      const intervalMinutes = Math.max(1, Math.min(10080, Math.round(rawMins)));
       if (!Number.isFinite(intervalMinutes) || intervalMinutes <= 0) continue;
+      const intervalHours = Math.round((intervalMinutes / 60) * 100) / 100;
       const key = `interval::${intervalMinutes}::${label.toLowerCase()}::${linkageKey}::${slotDoseDedupKey}`;
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
       seenIds.add(id);
 
       const anchorTimestampMs =
-        typeof r.anchorTimestampMs === 'number' && Number.isFinite(r.anchorTimestampMs)
-          ? r.anchorTimestampMs
-          : typeof r.lastTriggeredMs === 'number' && Number.isFinite(r.lastTriggeredMs)
-            ? r.lastTriggeredMs - intervalMinutes * 60_000
-            : nowMs;
+        resolveIntervalAnchorMs(
+          { ...r, scheduleMode: 'interval', intervalMinutes },
+          nowMs
+        ) ?? nowMs;
+
+      const parsedStartTime = parseHHMM(r.startTime);
+      const startTime = parsedStartTime
+        ? formatHHMM(parsedStartTime.hours, parsedStartTime.minutes)
+        : formatDoseTime24h(new Date(anchorTimestampMs).toISOString()) || '09:00';
 
       const parsedTime = parseHHMM(r.time);
       const time = parsedTime
@@ -1383,6 +1517,8 @@ export function normalizeAndDeduplicateReminders(
         enabled,
         scheduleMode: 'interval',
         intervalMinutes,
+        intervalHours,
+        startTime,
         anchorTimestampMs,
         notificationId,
         regimenId,
@@ -1459,12 +1595,16 @@ export function restartIntervalReminder(
   nowMs = Date.now()
 ): MedicationReminder {
   const intervalMinutes = Math.max(1, Math.min(10080, Math.round(reminder.intervalMinutes ?? 60)));
+  const intervalHours = Math.round((intervalMinutes / 60) * 100) / 100;
+  const startTime = formatDoseTime24h(new Date(nowMs).toISOString()) || reminder.startTime;
   const nextDueTime = formatDoseTime24h(new Date(nowMs + intervalMinutes * 60_000).toISOString());
   return {
     ...reminder,
     enabled: true,
     scheduleMode: 'interval',
     intervalMinutes,
+    intervalHours,
+    startTime,
     anchorTimestampMs: nowMs,
     lastTriggeredMs: undefined,
     snoozedUntilMs: undefined,
@@ -1784,6 +1924,7 @@ export function isReminderDueForTrigger(
 export function hasAnyLoggedData(log: DailyLog): boolean {
   const bleedMl = calculateDailyBleedMl(log.bleeding);
   const hasBleedFlags =
+    (log.bleeding.flowLevel ?? 0) > 0 ||
     log.bleeding.largeClots ||
     log.bleeding.intermenstrual ||
     log.bleeding.bleedingContext === 'intermenstrual' ||

@@ -196,6 +196,44 @@ export function getPresetVisibility(preset: TrackingPresetId): FeatureVisibility
         },
       };
 
+    case 'simple_calendar':
+      return {
+        tabs: {
+          meds: false,
+          insights: false,
+          export: true,
+        },
+        bleeding: {
+          enabled: true,
+          pads: false,
+          tampons: false,
+          reusableProducts: false,
+          intermenstrualContext: false,
+          bulkLogCycleDays: false,
+        },
+        pain: {
+          enabled: false,
+          pelvicBodyMap: false,
+          associatedPelvicSymptoms: false,
+          postBleedSymptoms: false,
+          systemicFlares: false,
+        },
+        mood: {
+          enabled: false,
+          drspSymptoms: false,
+        },
+        meds: {
+          savedRegimen: false,
+          reminders: false,
+        },
+        journal: {
+          enabled: false,
+          hormonalClues: false,
+          clinicianSafetyNote: false,
+          weightTracking: false,
+        },
+      };
+
     case 'pain_meds':
       return {
         tabs: {
@@ -257,6 +295,13 @@ export const TRACKING_PRESETS: TrackingPresetOption[] = [
     description:
       'Streamlined period & cycle interval tracker focused on bleeding flow, pelvic pain map & associated pelvic symptoms, cycle regularity, daily notes, and confidential provider notes—hiding systemic flares, mood/PMDD, and medication modules.',
     summaryBadges: ['Bleeding', 'Pelvic Pain', 'Cycle Insights', 'Basic Journal', 'Provider Notes', 'Encrypted Backup'],
+  },
+  {
+    id: 'simple_calendar',
+    label: 'Simple Period Calendar',
+    description:
+      'Focused month calendar with a single 0–5 flow-heaviness slider and a minimal Export & Settings bottom bar. Non-destructive: all saved pain, mood, medication, and journal data stays safely encrypted.',
+    summaryBadges: ['Month Calendar', '0–5 Flow Slider', 'Export', 'Settings'],
   },
   {
     id: 'pain_meds',

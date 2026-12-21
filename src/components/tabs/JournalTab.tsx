@@ -6,7 +6,9 @@ import {
   ChevronUp,
   ClipboardPlus,
   Eraser,
+  Info,
   Lock,
+  Scale,
   Shield,
   Sparkles,
 } from 'lucide-react';
@@ -15,9 +17,14 @@ import {
   ClinicianSafetyTag,
   FeatureVisibility,
   HormonalCycleClue,
+  WeightUnit,
 } from '../../types/health';
 import { DEFAULT_FEATURE_VISIBILITY } from '../../data/featureVisibility';
-import { HORMONAL_CLUE_LABELS } from '../../services/clinicalAnalytics';
+import {
+  HORMONAL_CLUE_LABELS,
+  kgToLbs,
+  lbsToKg,
+} from '../../services/clinicalAnalytics';
 
 interface JournalTabProps {
   selectedDate: string;
@@ -35,6 +42,9 @@ interface JournalTabProps {
   }) => void;
   clinicPrepChecklist?: ClinicPrepChecklistItem[];
   onAddClinicPrepItem?: (text: string) => boolean | void;
+  weightKg?: number;
+  preferredWeightUnit?: WeightUnit;
+  onChangeWeightKg?: (weightKg: number | undefined) => void;
   visibility?: FeatureVisibility['journal'];
 }
 
@@ -100,20 +110,43 @@ export const JournalTab: React.FC<JournalTabProps> = ({
   onChangeClinicianSafety,
   clinicPrepChecklist,
   onAddClinicPrepItem,
+  weightKg,
+  preferredWeightUnit = 'lbs',
+  onChangeWeightKg,
   visibility = DEFAULT_FEATURE_VISIBILITY.journal,
 }) => {
   const [journalExpanded, setJournalExpanded] = useState(true);
   const [cluesExpanded, setCluesExpanded] = useState(true);
+  const [weightExpanded, setWeightExpanded] = useState(true);
   const [safetyExpanded, setSafetyExpanded] = useState(false);
+  const [weightInput, setWeightInput] = useState<string>(() => {
+    if (typeof weightKg !== 'number' || !Number.isFinite(weightKg) || weightKg <= 0) {
+      return '';
+    }
+    const display = preferredWeightUnit === 'kg' ? weightKg : kgToLbs(weightKg);
+    return display.toFixed(1);
+  });
   const [activeSnippet, setActiveSnippet] = useState('');
-  const [visitPrepFeedback, setVisitPrepFeedback] = useState<string | null>(null);
+  const [visitPrepFeedback, setVisitPrepFeedback] = useState<{
+    message: string;
+    tone: 'added' | 'exists';
+  } | null>(null);
 
-  // Always re-collapse sensitive safety note on date change
+  // Always re-collapse sensitive safety note and sync weight input on date/unit change
   useEffect(() => {
     setSafetyExpanded(false);
     setActiveSnippet('');
     setVisitPrepFeedback(null);
   }, [selectedDate]);
+
+  useEffect(() => {
+    if (typeof weightKg !== 'number' || !Number.isFinite(weightKg) || weightKg <= 0) {
+      setWeightInput('');
+      return;
+    }
+    const display = preferredWeightUnit === 'kg' ? weightKg : kgToLbs(weightKg);
+    setWeightInput(display.toFixed(1));
+  }, [selectedDate, weightKg, preferredWeightUnit]);
 
   useEffect(() => {
     if (!visitPrepFeedback) return;
@@ -167,15 +200,34 @@ export const JournalTab: React.FC<JournalTabProps> = ({
   const visitPrepCandidate = notes.trim() || activeSnippet;
 
   const handleSendToVisitPrep = () => {
-    if (!onAddClinicPrepItem || !visitPrepCandidate) return;
-    const added = onAddClinicPrepItem(visitPrepCandidate);
-    if (added !== false) {
-      setVisitPrepFeedback(
-        clinicPrepChecklist
-          ? `Added to Visit Prep (${clinicPrepChecklist.length + 1} items)`
-          : 'Added to Visit Prep'
-      );
+    if (!onAddClinicPrepItem) return;
+    const candidate = visitPrepCandidate.trim();
+    if (!candidate) return;
+    const normalized = candidate.toLowerCase();
+    const alreadyExists = (clinicPrepChecklist ?? []).some(
+      (item) => item.text.trim().toLowerCase() === normalized
+    );
+    if (alreadyExists) {
+      setVisitPrepFeedback({
+        message: 'Already in Visit Prep Checklist',
+        tone: 'exists',
+      });
+      return;
     }
+    const added = onAddClinicPrepItem(candidate);
+    if (added === false) {
+      setVisitPrepFeedback({
+        message: 'Already in Visit Prep Checklist',
+        tone: 'exists',
+      });
+      return;
+    }
+    setVisitPrepFeedback({
+      message: clinicPrepChecklist
+        ? `Added to Visit Prep (${clinicPrepChecklist.length + 1} items)`
+        : 'Added to Visit Prep',
+      tone: 'added',
+    });
   };
 
   const toggleClue = (clue: HormonalCycleClue) => {
@@ -287,14 +339,26 @@ export const JournalTab: React.FC<JournalTabProps> = ({
                   role="status"
                   aria-live="polite"
                   className="mb-2 px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border"
-                  style={{
-                    backgroundColor: 'var(--accent-soft-bg)',
-                    borderColor: 'var(--accent-border)',
-                    color: 'var(--accent-text)',
-                  }}
+                  style={
+                    visitPrepFeedback.tone === 'exists'
+                      ? {
+                          backgroundColor: 'var(--bg-subtle)',
+                          borderColor: 'var(--border-hairline)',
+                          color: 'var(--text-secondary)',
+                        }
+                      : {
+                          backgroundColor: 'var(--accent-soft-bg)',
+                          borderColor: 'var(--accent-border)',
+                          color: 'var(--accent-text)',
+                        }
+                  }
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>{visitPrepFeedback}</span>
+                  {visitPrepFeedback.tone === 'exists' ? (
+                    <Info className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{visitPrepFeedback.message}</span>
                 </p>
               )}
               <textarea
@@ -440,6 +504,108 @@ export const JournalTab: React.FC<JournalTabProps> = ({
         </section>
       )}
 
+      {/* 2b. Weight & Vitals (Collapsible, shown only when enabled) */}
+      {visibility.weightTracking && onChangeWeightKg && (
+        <section className="card-surface rounded-2xl overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setWeightExpanded((prev) => !prev)}
+            aria-expanded={weightExpanded}
+            className="w-full min-h-[44px] p-4 flex items-center justify-between gap-3 text-left"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div
+                className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
+                style={{
+                  backgroundColor: 'var(--accent-soft-bg)',
+                  border: '1px solid var(--accent-border)',
+                  color: 'var(--accent-text)',
+                }}
+              >
+                <Scale className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Weight &amp; Vitals ({selectedDate})
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                  Optional body weight entry synced with Insights trends
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {typeof weightKg === 'number' && weightKg > 0 && (
+                <span
+                  className="px-2.5 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums"
+                  style={{
+                    backgroundColor: 'var(--accent-soft-bg)',
+                    color: 'var(--accent-text)',
+                    border: '1px solid var(--accent-border)',
+                  }}
+                >
+                  {(preferredWeightUnit === 'kg' ? weightKg : kgToLbs(weightKg)).toFixed(1)}{' '}
+                  {preferredWeightUnit}
+                </span>
+              )}
+              {weightExpanded ? (
+                <ChevronUp className="w-4 h-4 text-[var(--text-muted)]" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-[var(--text-muted)]" />
+              )}
+            </div>
+          </button>
+
+          {weightExpanded && (
+            <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)]">
+              <div className="flex items-center gap-2">
+                <label htmlFor="journal-weight-input" className="sr-only">
+                  Body weight in {preferredWeightUnit}
+                </label>
+                <input
+                  id="journal-weight-input"
+                  type="number"
+                  inputMode="decimal"
+                  step="0.1"
+                  min="0"
+                  max={preferredWeightUnit === 'kg' ? 500 : 1100}
+                  value={weightInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setWeightInput(raw);
+                    if (!raw.trim()) {
+                      onChangeWeightKg(undefined);
+                      return;
+                    }
+                    const parsed = Number(raw);
+                    if (!Number.isFinite(parsed) || parsed <= 0) return;
+                    const kgVal =
+                      preferredWeightUnit === 'kg' ? parsed : lbsToKg(parsed);
+                    onChangeWeightKg(Math.round(kgVal * 100) / 100);
+                  }}
+                  placeholder={`Weight (${preferredWeightUnit})`}
+                  className="flex-1 min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-sm text-[var(--text-primary)] tabular-nums"
+                />
+                <span className="text-xs font-semibold text-[var(--text-secondary)] shrink-0">
+                  {preferredWeightUnit}
+                </span>
+                {typeof weightKg === 'number' && weightKg > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWeightInput('');
+                      onChangeWeightKg(undefined);
+                    }}
+                    className="min-h-[44px] px-3 rounded-xl bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-secondary)] shrink-0"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* 3. Low-visibility Confidential Provider Note Accordion (Collapsed & masked by default) */}
       {visibility.clinicianSafetyNote && (
         <section className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] overflow-hidden">
@@ -496,7 +662,7 @@ export const JournalTab: React.FC<JournalTabProps> = ({
                         type="button"
                         onClick={() => toggleSafetyTag(tag)}
                         aria-pressed={active}
-                        className="min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors text-left"
+                        className="min-h-[44px] px-3 py-2 rounded-xl text-xs font-medium border transition-colors text-left"
                         style={
                           active
                             ? {
@@ -541,7 +707,7 @@ export const JournalTab: React.FC<JournalTabProps> = ({
                       <button
                         type="button"
                         onClick={handleClearSafetyNote}
-                        className="min-h-[36px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)]"
+                        className="min-h-[44px] px-3.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-xs font-medium text-[var(--text-secondary)]"
                       >
                         Clear
                       </button>
@@ -549,7 +715,7 @@ export const JournalTab: React.FC<JournalTabProps> = ({
                     <button
                       type="button"
                       onClick={() => setSafetyExpanded(false)}
-                      className="min-h-[36px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-secondary)]"
+                      className="min-h-[44px] px-3.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-secondary)]"
                     >
                       Hide
                     </button>

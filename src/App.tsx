@@ -35,6 +35,7 @@ import {
 } from './data/themes';
 import {
   DEFAULT_FEATURE_VISIBILITY,
+  inferActivePreset,
   resolveFeatureVisibility,
 } from './data/featureVisibility';
 import { normalizeVaultSchedulesOnRead, storageService } from './services/storageService';
@@ -65,12 +66,14 @@ import {
 } from './services/clinicalAnalytics';
 import { PinLockScreen, OnboardingSetupOptions } from './components/PinLockScreen';
 import { DailyLogView } from './components/DailyLogView';
+import { SimpleCalendarView } from './components/SimpleCalendarView';
 import { InsightsView } from './components/InsightsView';
 import { MedicationsTab } from './components/tabs/MedicationsTab';
 import { ExportView } from './components/ExportView';
 import { SettingsView } from './components/SettingsView';
 import { WelcomeWalkthroughModal } from './components/WelcomeWalkthroughModal';
 import { AppIcon, installAppFavicons } from './components/AppIcon';
+import { screenSecurityService } from './services/screenSecurityService';
 
 type BottomTab = 'log' | 'insights' | 'meds' | 'export' | 'settings';
 
@@ -107,6 +110,7 @@ function createInitialVault(
     isSupporterUnlocked: Boolean(setupOptions?.isSupporterUnlocked),
     hasSeenWalkthrough: false,
     clinicPrepChecklist: createDefaultClinicPrepChecklist(),
+    androidFlagSecure: false,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -311,15 +315,20 @@ export default function App() {
     [persistVault]
   );
 
-  // Sync Capacitor local notifications when reminders, saved regimen defaults, or discreet text change
+  // Sync strictly discreet Capacitor local notifications when reminders or discreet text change
   useEffect(() => {
     if (!vaultData) return;
     void notificationService.syncScheduledReminders(
       vaultData.reminders,
-      vaultData.discreetNotificationText,
-      vaultData.savedRegimen
+      vaultData.discreetNotificationText
     );
-  }, [vaultData?.reminders, vaultData?.savedRegimen, vaultData?.discreetNotificationText]);
+  }, [vaultData?.reminders, vaultData?.discreetNotificationText]);
+
+  // Apply optional native Android FLAG_SECURE preference when vault unlocks or setting changes
+  useEffect(() => {
+    if (isLocked || !vaultData) return;
+    void screenSecurityService.setFlagSecure(Boolean(vaultData.androidFlagSecure));
+  }, [isLocked, vaultData?.androidFlagSecure]);
 
   // In-app discreet reminder & timer check (every 15s + on foreground/unlock/focus)
   useEffect(() => {
@@ -702,15 +711,25 @@ export default function App() {
     (rawText: string): boolean => {
       const trimmed = rawText.trim();
       if (!trimmed) return false;
+      const normalized = trimmed.toLowerCase();
+      const existing = resolveClinicPrepChecklist(
+        vaultDataRef.current?.clinicPrepChecklist
+      );
+      if (existing.some((item) => item.text.trim().toLowerCase() === normalized)) {
+        return false;
+      }
       const newItem = createClinicPrepChecklistItem(trimmed);
-      void updateVault((prev) => ({
-        ...prev,
-        clinicPrepChecklist: [
-          ...resolveClinicPrepChecklist(prev.clinicPrepChecklist),
-          newItem,
-        ],
-        updatedAt: new Date().toISOString(),
-      }));
+      void updateVault((prev) => {
+        const current = resolveClinicPrepChecklist(prev.clinicPrepChecklist);
+        if (current.some((item) => item.text.trim().toLowerCase() === normalized)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          clinicPrepChecklist: [...current, newItem],
+          updatedAt: new Date().toISOString(),
+        };
+      });
       return true;
     },
     [updateVault]
@@ -762,29 +781,45 @@ export default function App() {
     [themePref.colorId]
   );
 
+  const trackingPreset = useMemo<TrackingPresetId | null>(
+    () => inferActivePreset(featureVisibility),
+    [featureVisibility]
+  );
+
+  const isSimpleCalendarMode = trackingPreset === 'simple_calendar';
+
   const visibleNavItems = useMemo(
     () =>
-      NAV_ITEMS.filter((item) => {
-        if (item.id === 'log' || item.id === 'settings') return true;
-        if (item.id === 'meds') return featureVisibility.tabs.meds;
-        if (item.id === 'insights') return featureVisibility.tabs.insights;
-        if (item.id === 'export') return featureVisibility.tabs.export;
-        return true;
-      }),
-    [featureVisibility]
+      isSimpleCalendarMode
+        ? NAV_ITEMS.filter((item) => item.id === 'export' || item.id === 'settings')
+        : NAV_ITEMS.filter((item) => {
+            if (item.id === 'log' || item.id === 'settings') return true;
+            if (item.id === 'meds') return featureVisibility.tabs.meds;
+            if (item.id === 'insights') return featureVisibility.tabs.insights;
+            if (item.id === 'export') return featureVisibility.tabs.export;
+            return true;
+          }),
+    [isSimpleCalendarMode, featureVisibility]
   );
 
   const handleSelectTab = useCallback(
     (nextTab: BottomTab) => {
+      if (isSimpleCalendarMode && nextTab === activeTab) {
+        setTabDirection(-1);
+        setActiveTab('log');
+        return;
+      }
       if (nextTab === activeTab) return;
       const prevIdx = visibleNavItems.findIndex((item) => item.id === activeTab);
       const nextIdx = visibleNavItems.findIndex((item) => item.id === nextTab);
       if (prevIdx !== -1 && nextIdx !== -1) {
         setTabDirection(nextIdx > prevIdx ? 1 : -1);
+      } else if (nextTab === 'log') {
+        setTabDirection(-1);
       }
       setActiveTab(nextTab);
     },
-    [activeTab, visibleNavItems]
+    [activeTab, isSimpleCalendarMode, visibleNavItems]
   );
 
   useEffect(() => {
@@ -843,25 +878,44 @@ export default function App() {
       >
         <div className="max-w-lg mx-auto w-full h-14 px-4 flex items-center justify-between gap-4">
           <div className="min-w-0 flex items-center gap-2.5">
-            <div
-              className="rounded-lg overflow-hidden shrink-0"
-              style={{ border: '1px solid var(--accent-border)' }}
-            >
-              <AppIcon size={30} />
-            </div>
-            <div className="min-w-0 flex items-baseline gap-2">
-              <span className="text-base font-bold tracking-tight whitespace-nowrap shrink-0">
-                Interval Log
-              </span>
-              {vaultData.aliasIdentifier.trim() && (
-                <span
-                  className="text-xs font-medium text-[var(--text-secondary)] truncate max-w-[160px] sm:max-w-[220px]"
-                  title={`${greeting}, ${vaultData.aliasIdentifier.trim()}`}
+            {isSimpleCalendarMode && activeTab !== 'log' ? (
+              <button
+                type="button"
+                onClick={() => handleSelectTab('log')}
+                aria-label="Back to Period Calendar"
+                className="min-h-[44px] -ml-1 px-2.5 rounded-xl flex items-center gap-2 hover:opacity-90 active:scale-95 transition-transform shrink-0"
+                style={{
+                  backgroundColor: 'var(--accent-soft-bg)',
+                  border: '1px solid var(--accent-border)',
+                  color: 'var(--accent-text)',
+                }}
+              >
+                <CalendarDays className="w-4 h-4 shrink-0" />
+                <span className="text-xs font-semibold whitespace-nowrap">Calendar</span>
+              </button>
+            ) : (
+              <>
+                <div
+                  className="rounded-lg overflow-hidden shrink-0"
+                  style={{ border: '1px solid var(--accent-border)' }}
                 >
-                  {greeting}, {vaultData.aliasIdentifier.trim()}
-                </span>
-              )}
-            </div>
+                  <AppIcon size={30} />
+                </div>
+                <div className="min-w-0 flex items-baseline gap-2">
+                  <span className="text-base font-bold tracking-tight whitespace-nowrap shrink-0">
+                    Interval Log
+                  </span>
+                  {vaultData.aliasIdentifier.trim() && (
+                    <span
+                      className="text-xs font-medium text-[var(--text-secondary)] truncate max-w-[160px] sm:max-w-[220px]"
+                      title={`${greeting}, ${vaultData.aliasIdentifier.trim()}`}
+                    >
+                      {greeting}, {vaultData.aliasIdentifier.trim()}
+                    </span>
+                  )}
+                </div>
+              </>
+            )}
           </div>
 
           <button
@@ -945,28 +999,48 @@ export default function App() {
             exit="exit"
             className="min-w-0 w-full"
           >
-        {activeTab === 'log' && (
-          <DailyLogView
-            selectedDate={selectedDate}
-            onSelectDate={setSelectedDate}
-            currentLog={currentLog}
-            allLogs={vaultData.logs}
-            onUpdateLog={(updated) =>
-              updateVault((prev) => ({
-                ...prev,
-                logs: { ...prev.logs, [selectedDate]: updated },
-                updatedAt: new Date().toISOString(),
-              }))
-            }
-            onBulkLogCycleDays={handleBulkLogCycleDays}
-            loggedDateSet={loggedDateSet}
-            bleedingDateSet={bleedingDateSet}
-            savedRegimen={vaultData.savedRegimen ?? []}
-            clinicPrepChecklist={clinicPrepChecklist}
-            onAddClinicPrepItem={handleAddClinicPrepItem}
-            featureVisibility={featureVisibility}
-          />
-        )}
+        {activeTab === 'log' &&
+          (isSimpleCalendarMode ? (
+            <SimpleCalendarView
+              selectedDate={selectedDate}
+              onSelectDate={setSelectedDate}
+              allLogs={vaultData.logs}
+              onSaveLog={(targetDate, updated) =>
+                updateVault((prev) => {
+                  const nextLogs = { ...prev.logs };
+                  if (updated === null) {
+                    delete nextLogs[targetDate];
+                  } else {
+                    nextLogs[targetDate] = updated;
+                  }
+                  return {
+                    ...prev,
+                    logs: nextLogs,
+                    updatedAt: new Date().toISOString(),
+                  };
+                })
+              }
+            />
+          ) : (
+            <DailyLogView
+              selectedDate={selectedDate}
+              onSelectDate={setSelectedDate}
+              currentLog={currentLog}
+              allLogs={vaultData.logs}
+              onUpdateLog={(updated) =>
+                updateVault((prev) => ({
+                  ...prev,
+                  logs: { ...prev.logs, [selectedDate]: updated },
+                  updatedAt: new Date().toISOString(),
+                }))
+              }
+              onBulkLogCycleDays={handleBulkLogCycleDays}
+              loggedDateSet={loggedDateSet}
+              bleedingDateSet={bleedingDateSet}
+              savedRegimen={vaultData.savedRegimen ?? []}
+              featureVisibility={featureVisibility}
+            />
+          ))}
 
         {activeTab === 'insights' && featureVisibility.tabs.insights && (
           <InsightsView
@@ -1068,6 +1142,14 @@ export default function App() {
             report={clinicalReport}
             vault={vaultData}
             accentHex={activeSwatch.primary}
+            selectedDate={selectedDate}
+            onUpdateLog={(targetDate, updated) =>
+              updateVault((prev) => ({
+                ...prev,
+                logs: { ...prev.logs, [targetDate]: updated },
+                updatedAt: new Date().toISOString(),
+              }))
+            }
             onGetEncryptedEnvelope={handleGetEncryptedEnvelope}
             onRestoreVault={handleRestoreVault}
             clinicPrepChecklist={clinicPrepChecklist}
@@ -1093,6 +1175,7 @@ export default function App() {
               }))
             }
             featureVisibility={featureVisibility}
+            trackingPreset={trackingPreset}
           />
         )}
 
@@ -1115,6 +1198,14 @@ export default function App() {
             isSupporterUnlocked={Boolean(vaultData.isSupporterUnlocked)}
             onUnlockSupporter={handleUnlockSupporter}
             onOpenWalkthrough={() => setShowWelcomeWalkthrough(true)}
+            androidFlagSecure={Boolean(vaultData.androidFlagSecure)}
+            onChangeAndroidFlagSecure={(androidFlagSecure) =>
+              updateVault((prev) => ({
+                ...prev,
+                androidFlagSecure,
+                updatedAt: new Date().toISOString(),
+              }))
+            }
             onChangeFeatureVisibility={(
               nextVisibility: FeatureVisibility,
               presetId?: TrackingPresetId

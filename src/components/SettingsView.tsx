@@ -51,6 +51,7 @@ import {
   TrackingPresetId,
 } from '../types/health';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { screenSecurityService } from '../services/screenSecurityService';
 
 const INTENSITY_OPTIONS: { id: ThemeIntensity; label: string; desc: string }[] = [
   { id: 'subtle', label: 'Subtle', desc: 'Minimal tint' },
@@ -80,6 +81,8 @@ interface SettingsViewProps {
   isSupporterUnlocked?: boolean;
   onUnlockSupporter?: (passkey: string) => Promise<boolean>;
   onOpenWalkthrough?: () => void;
+  androidFlagSecure?: boolean;
+  onChangeAndroidFlagSecure?: (enabled: boolean) => Promise<void> | void;
 }
 
 interface ToggleRowProps {
@@ -160,7 +163,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   isSupporterUnlocked = false,
   onUnlockSupporter,
   onOpenWalkthrough,
+  androidFlagSecure = false,
+  onChangeAndroidFlagSecure,
 }) => {
+  const [flagSecureMsg, setFlagSecureMsg] = useState<string | null>(null);
   const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [confirmNewPin, setConfirmNewPin] = useState('');
@@ -826,7 +832,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {openModuleGroup === 'journal' && (
                   <div className="px-3.5 pb-2.5 pt-1 border-t border-[var(--border-hairline)] space-y-0.5">
                     <FeatureToggleRow
-                      label="Journal Sub-Tab"
+                      label="Journal & Notes (in Export)"
                       checked={featureVisibility.journal.enabled}
                       disabled={
                         featureVisibility.journal.enabled &&
@@ -1364,64 +1370,109 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         {securityExpanded && (
-          <form
-            onSubmit={(e) => void handlePinSubmit(e)}
-            className="px-4 pb-4 pt-3 space-y-2.5 border-t border-[var(--border-hairline)]"
-          >
-            <div className="flex flex-col gap-2">
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={currentPin}
-                onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, ''))}
-                placeholder="Current PIN"
-                aria-label="Current PIN"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums"
+          <div className="px-4 pb-4 pt-3 space-y-4 border-t border-[var(--border-hairline)]">
+            {/* Optional Native Android FLAG_SECURE Toggle */}
+            <div className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] px-3 py-1.5">
+              <FeatureToggleRow
+                label="Prevent Screenshots (Android FLAG_SECURE)"
+                description="Blocks screenshots, screen recordings, and app-switcher previews on Android APKs with the native ScreenSecurity / PrivacyScreen bridge. Saved encrypted in your vault."
+                checked={androidFlagSecure}
+                onToggle={() => {
+                  const next = !androidFlagSecure;
+                  setFlagSecureMsg(null);
+                  void onChangeAndroidFlagSecure?.(next);
+                  void screenSecurityService.setFlagSecure(next).then((status) => {
+                    if (status === 'applied') {
+                      setFlagSecureMsg(
+                        next
+                          ? 'Android FLAG_SECURE enabled — screenshots and app-switcher previews are blocked.'
+                          : 'Android FLAG_SECURE disabled.'
+                      );
+                    } else if (status === 'plugin_unavailable') {
+                      setFlagSecureMsg(
+                        'Preference saved encrypted. Install/register the native ScreenSecurity or PrivacyScreen bridge in your Android APK wrapper to enforce FLAG_SECURE.'
+                      );
+                    } else if (status === 'unsupported_web') {
+                      setFlagSecureMsg(
+                        'Preference saved encrypted — enforced automatically inside compatible Android APK builds.'
+                      );
+                    } else {
+                      setFlagSecureMsg(
+                        'Preference saved encrypted, but the native Android window flag could not be updated.'
+                      );
+                    }
+                  });
+                }}
               />
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={newPin}
-                onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
-                placeholder="New PIN (4–6 digits)"
-                aria-label="New PIN"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums"
-              />
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={confirmNewPin}
-                onChange={(e) => setConfirmNewPin(e.target.value.replace(/\D/g, ''))}
-                placeholder="Confirm PIN"
-                aria-label="Confirm PIN"
-                className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums"
-              />
+              {flagSecureMsg && (
+                <p
+                  role="status"
+                  className="text-[11px] font-medium text-[var(--accent-text)] pb-2 leading-snug"
+                >
+                  {flagSecureMsg}
+                </p>
+              )}
             </div>
 
-            {pinMsg && (
-              <p
-                className={`text-xs font-medium ${
-                  pinMsg.type === 'ok'
-                    ? 'text-[var(--accent-text)]'
-                    : 'text-red-600 dark:text-red-400'
-                }`}
-              >
-                {pinMsg.text}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              className="w-full min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-2"
-              style={{ backgroundColor: 'var(--accent-primary)' }}
+            <form
+              onSubmit={(e) => void handlePinSubmit(e)}
+              className="space-y-2.5 pt-3 border-t border-[var(--border-hairline)]"
             >
-              <KeyRound className="w-4 h-4 shrink-0" />
-              Update PIN &amp; Re-Encrypt Vault
-            </button>
-          </form>
+              <div className="flex flex-col gap-2">
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={currentPin}
+                  onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, ''))}
+                  placeholder="Current PIN"
+                  aria-label="Current PIN"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums"
+                />
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={newPin}
+                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ''))}
+                  placeholder="New PIN (4–6 digits)"
+                  aria-label="New PIN"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums"
+                />
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={confirmNewPin}
+                  onChange={(e) => setConfirmNewPin(e.target.value.replace(/\D/g, ''))}
+                  placeholder="Confirm PIN"
+                  aria-label="Confirm PIN"
+                  className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm tabular-nums"
+                />
+              </div>
+
+              {pinMsg && (
+                <p
+                  className={`text-xs font-medium ${
+                    pinMsg.type === 'ok'
+                      ? 'text-[var(--accent-text)]'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {pinMsg.text}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                className="w-full min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-2"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                <KeyRound className="w-4 h-4 shrink-0" />
+                Update PIN &amp; Re-Encrypt Vault
+              </button>
+            </form>
+          </div>
         )}
       </section>
 
@@ -1438,7 +1489,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               About &amp; App Info
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-              Interval Log · v1.4.5 · 100% Offline Encrypted Vault
+              Interval Log · v1.5.0 (10500) · 100% Offline Encrypted Vault
             </p>
           </div>
 

@@ -3,12 +3,10 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Activity,
   AlertTriangle,
-  BookOpen,
   Droplets,
   Smile,
 } from 'lucide-react';
 import {
-  ClinicPrepChecklistItem,
   DailyLog,
   FeatureVisibility,
   SavedRegimenItem,
@@ -22,9 +20,8 @@ import { DateStrip } from './DateStrip';
 import { BleedingTab } from './tabs/BleedingTab';
 import { PainPelvicTab } from './tabs/PainPelvicTab';
 import { MoodPmddTab } from './tabs/MoodPmddTab';
-import { JournalTab } from './tabs/JournalTab';
 
-export type LogSubTab = 'bleeding' | 'pain' | 'mood' | 'journal';
+export type LogSubTab = 'bleeding' | 'pain' | 'mood';
 
 interface DailyLogViewProps {
   selectedDate: string;
@@ -38,8 +35,6 @@ interface DailyLogViewProps {
   loggedDateSet: Set<string>;
   bleedingDateSet: Set<string>;
   savedRegimen: SavedRegimenItem[];
-  clinicPrepChecklist?: ClinicPrepChecklistItem[];
-  onAddClinicPrepItem?: (text: string) => boolean | void;
   featureVisibility?: FeatureVisibility;
 }
 
@@ -51,7 +46,6 @@ const SUB_TABS: {
   { id: 'bleeding', label: 'Bleeding', icon: Droplets },
   { id: 'pain', label: 'Pain & Pelvic', icon: Activity },
   { id: 'mood', label: 'Mood & PMDD', icon: Smile },
-  { id: 'journal', label: 'Journal', icon: BookOpen },
 ];
 
 const SUB_TAB_PANEL_VARIANTS = {
@@ -82,8 +76,6 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
   loggedDateSet,
   bleedingDateSet,
   savedRegimen,
-  clinicPrepChecklist,
-  onAddClinicPrepItem,
   featureVisibility = DEFAULT_FEATURE_VISIBILITY,
 }) => {
   const visibleSubTabs = useMemo(
@@ -92,7 +84,6 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
         if (tab.id === 'bleeding') return featureVisibility.bleeding.enabled;
         if (tab.id === 'pain') return featureVisibility.pain.enabled;
         if (tab.id === 'mood') return featureVisibility.mood.enabled;
-        if (tab.id === 'journal') return featureVisibility.journal.enabled;
         return true;
       }),
     [featureVisibility]
@@ -215,45 +206,6 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
         />
       );
     }
-
-    if (subTab === 'journal' && featureVisibility.journal.enabled) {
-      return (
-        <JournalTab
-          key={`journal-${selectedDate}`}
-          selectedDate={selectedDate}
-          notes={currentLog.journalNotes ?? ''}
-          onChange={(journalNotes) =>
-            onUpdateLog({
-              ...currentLog,
-              journalNotes,
-              updatedAt: new Date().toISOString(),
-            })
-          }
-          hormonalClues={currentLog.hormonalClues ?? []}
-          onChangeHormonalClues={(hormonalClues) =>
-            onUpdateLog({
-              ...currentLog,
-              hormonalClues,
-              updatedAt: new Date().toISOString(),
-            })
-          }
-          clinicianSafetyFlag={currentLog.clinicianSafetyFlag ?? false}
-          clinicianSafetyTags={currentLog.clinicianSafetyTags ?? []}
-          clinicianSafetyNote={currentLog.clinicianSafetyNote ?? ''}
-          onChangeClinicianSafety={(safetyUpdate) =>
-            onUpdateLog({
-              ...currentLog,
-              ...safetyUpdate,
-              updatedAt: new Date().toISOString(),
-            })
-          }
-          clinicPrepChecklist={clinicPrepChecklist}
-          onAddClinicPrepItem={onAddClinicPrepItem}
-          visibility={featureVisibility.journal}
-        />
-      );
-    }
-
     return null;
   };
 
@@ -321,8 +273,12 @@ export const DailyLogView: React.FC<DailyLogViewProps> = ({
         </div>
       ) : (
         <div className="card-surface rounded-2xl p-4 text-xs text-[var(--text-secondary)] leading-relaxed">
-          All Daily Log sections (Bleeding, Pain &amp; Pelvic, Mood &amp; PMDD, Journal) are
-          currently hidden in Settings. Medications and reminders are managed on the dedicated{' '}
+          All Daily Log sections (Bleeding, Pain &amp; Pelvic, Mood &amp; PMDD) are currently
+          hidden in Settings. Journal &amp; Notes live under{' '}
+          <span className="font-semibold text-[var(--text-primary)]">
+            Export → Clinic Visit Prep
+          </span>
+          , and medications and reminders are managed on the dedicated{' '}
           <span className="font-semibold text-[var(--text-primary)]">Meds</span> tab.
         </div>
       )}

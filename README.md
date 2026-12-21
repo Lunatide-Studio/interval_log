@@ -1,4 +1,4 @@
-# Interval Log (`v1.4.5`)
+# Interval Log (`v1.5.0`)
 
 A private, offline-first cycle, pelvic pain, and chronic symptom tracker designed for clinical clarity and user discretion.
 
@@ -6,11 +6,18 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## What's New
 
+### v1.5.0
+- **Simple Period Calendar Mode (`simple_calendar`):** Non-destructive preset selectable during onboarding and in **Settings → Modular Features & Tracking Focus**. Features a focused month calendar, a single `0–5` flow-heaviness slider (with quick-tap `0–5` buttons), and a minimal 2-button bottom bar (**Export** and **Settings** only) wired to existing exports and theme controls—without ever deleting saved pain, mood, medication, or journal records.
+- **Every X Hours Start-Time Clock & Persistent Anchor:** Adds an always-visible **Start Time** (`HH:MM`) picker and **Start Now / Now** quick-set button for **Every X Hours** schedules in both **Add Schedule** and **Edit Schedule**, persisting `startTime`, `intervalHours`, and `anchorTimestampMs` so schedules keep their exact phase across edits and reloads instead of drifting to `Date.now()`.
+- **Strictly Discreet Lock-Screen Notifications:** Restores generic lock-screen check-in notifications (`Interval Log` + customizable neutral text on the `Discreet Check-ins` channel)—never exposing medication names, pill counts, or dosages on the lock screen.
+- **Optional Android `FLAG_SECURE` Toggle:** Adds a **Prevent Screenshots (Android `FLAG_SECURE`)** toggle inside **Settings → Local Encryption & PIN Lock** wired to an optional native Capacitor bridge (`ScreenSecurity` / `FlagSecure` / `PrivacyScreen`), safely saved encrypted inside the vault.
+- **Localization Note:** Spanish, French, and German translations are deferred to `v1.6.0`.
+
 ### v1.4.5
 - **Per-Slot Dosage & Quantity Overrides:** Split or titrated regimens (for example, Gabapentin `9:00 AM · 1 × 100mg`, `12:30 PM · 2 × 100mg`, `10:30 PM · 3 × 300mg`) now support per-slot **Quantity**, **Strength**, and **Unit** overrides directly in **Add Schedule** and inline **Edit Schedule** without duplicating medication entries.
 - **Backward-Compatible Vault Normalization:** Legacy `1.4.4` vaults, string time slots, and schedules without overrides inherit the parent medication's default quantity and strength automatically on read without mutating or wiping existing data.
 - **Slot-Aware Quick-Log, Daily Totals & Exports:** Tapping **Log** on a scheduled slot pre-fills that slot's editable time, quantity, and strength; **Saved Active Regimen** cards display scheduled daily totals (e.g., `1,200 mg/day`), and PDF/CSV exports include exact per-entry totals and daily medication summaries.
-- **Exact Slot Dose Notification Payloads:** Scheduled `@capacitor/local-notifications` alerts for linked medications now include the slot-specific regimen name, pill count, and strength while preserving generic custom text for unlinked check-in alerts.
+- **Discreet Lock-Screen Notification Safety:** Updated in `v1.5.0` so all scheduled alerts strictly use generic discreet lock-screen text only.
 
 ### v1.4.4
 - **Per-Medication Scheduling Inside Saved Active Regimen:** Removed the orphaned standalone time picker above **Log All Daily Treatments** and ensured every `SavedRegimenItem` card always shows **Add Schedule**, **Edit**, and linked schedule chips with `>= 44px` tap targets and visible labels on narrow Android viewports.
@@ -27,9 +34,9 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Download & Install
 
-- **Android (Direct APK):** Download the latest release APK (`v1.4.5`) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
+- **Android (Direct APK):** Download the latest release APK (`v1.5.0`) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
 - **iPhone / iPad (Free Offline App):** Open `lunatide-studio.github.io/interval_log` in Safari, tap the **Share** button, and select **Add to Home Screen** for full-screen offline use with on-device AES-256-GCM encryption.
-- **Upgrading from v1.2.1 or earlier (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so updates install in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Vault Backup**, uninstall the old version, install `v1.4.5`, and restore your backup file.
+- **Upgrading from v1.2.1 or earlier (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so updates install in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Vault Backup**, uninstall the old version, install `v1.5.0`, and restore your backup file.
 
 ## Core Purpose & Philosophy
 
@@ -40,7 +47,7 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Release Metadata
 
-- **Current Version:** `v1.4.5` (`versionCode` `10405`)
+- **Current Version:** `v1.5.0` (`versionCode` `10500`)
 - **Package Name:** `interval-log` (`com.intervallog.app`)
 - **Repository:** [https://github.com/Lunatide-Studio/interval_log](https://github.com/Lunatide-Studio/interval_log)
 
@@ -54,11 +61,13 @@ npx tsc --noEmit && npm run build
 
 ### Android APK Sync (Capacitor)
 
-When building the Android APK wrapper after updating web assets or Capacitor plugins (`@capacitor/filesystem`, `@capacitor/share`, `@capacitor/local-notifications`), ensure `android/app/build.gradle` sets `versionCode 10405` and `versionName "1.4.5"`, then run:
+When building the Android APK wrapper after updating web assets or Capacitor plugins (`@capacitor/filesystem`, `@capacitor/share`, `@capacitor/local-notifications`), ensure `android/app/build.gradle` (and any CI workflow fallback) sets `versionCode 10500` and `versionName "1.5.0"`, then run:
 
 ```bash
 npm run build
 npx cap sync android
 ```
+
+To enforce the optional **Prevent Screenshots (Android `FLAG_SECURE`)** toggle on native Android builds, register a Capacitor plugin exposing `ScreenSecurity.setFlagSecure({ enabled })`, `FlagSecure.setEnabled({ enabled })`, or `PrivacyScreen.enable()` / `disable()`.
 
 Android 13+ (`POST_NOTIFICATIONS`) permission is requested automatically when testing or enabling discreet lock-screen alerts. Alerts are delivered on the `interval_log_discreet_alerts` channel (`Discreet Check-ins`, default system sound, no bundled audio files) with generic text only.

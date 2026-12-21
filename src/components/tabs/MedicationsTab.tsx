@@ -87,6 +87,7 @@ import {
   parseDoseTimestampMs,
   parseHHMM,
   parseOptionalQuantityInput,
+  resolveIntervalAnchorMs,
   resolveReminderEffectiveDose,
   resolveReminderRepeatRule,
   resolveReminderScheduleMode,
@@ -544,6 +545,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [editScheduleAnchorDate, setEditScheduleAnchorDate] = useState(todayISO);
   const [editScheduleIntervalHours, setEditScheduleIntervalHours] = useState('6');
   const [editScheduleIntervalMinutes, setEditScheduleIntervalMinutes] = useState('0');
+  const [editScheduleStartTime, setEditScheduleStartTime] = useState('09:00');
+  const [editScheduleStartMode, setEditScheduleStartMode] = useState<
+    'preserved' | 'now' | 'custom_today'
+  >('preserved');
   const [editScheduleEnabled, setEditScheduleEnabled] = useState<boolean>(true);
   const [editScheduleLabel, setEditScheduleLabel] = useState('');
   const [editScheduleSlotQuantity, setEditScheduleSlotQuantity] = useState('');
@@ -992,7 +997,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setRegimenExpanded(true);
     setInlineScheduleRegimenId(item.id);
     setInlineLabel('');
-    setInlineStartTime('');
+    setInlineStartTime(formatDoseTime24h(new Date().toISOString()) || '09:00');
     setInlineStartMode('now');
     setInlineAnchorDate(todayISO);
     const parsedDefault = parseDosageAmountAndUnit(item.dosageMg);
@@ -1810,12 +1815,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       }
 
       let anchorTimestampMs = Date.now();
+      let startTime = formatDoseTime24h(new Date(anchorTimestampMs).toISOString()) || '09:00';
       if (draft.startMode === 'custom_today') {
         const parsedStart = parseHHMM(draft.startTime);
         if (!parsedStart) {
           return {
             ok: false,
-            error: 'Pick a start time for today, or switch to Start Now.',
+            error: 'Pick a valid start time, or tap Start Now.',
           };
         }
         const customMs = parseDoseTimestampMs(draft.startTime, todayISO);
@@ -1823,9 +1829,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           return { ok: false, error: 'Enter a valid start time.' };
         }
         anchorTimestampMs = customMs;
+        startTime = `${String(parsedStart.hours).padStart(2, '0')}:${String(
+          parsedStart.minutes
+        ).padStart(2, '0')}`;
       }
 
       const intervalLabel = formatIntervalDurationLabel(totalMinutes);
+      const intervalHours = Math.round((totalMinutes / 60) * 100) / 100;
       const normalizedLabel =
         draft.label.trim() ||
         (linkedMedicationName
@@ -1868,6 +1878,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           enabled: true,
           scheduleMode: 'interval',
           intervalMinutes: totalMinutes,
+          intervalHours,
+          startTime,
           anchorTimestampMs,
           regimenId: linkedRegimenId,
           medicationName: linkedMedicationName,
@@ -2018,17 +2030,17 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     onChangeReminders(nextReminders);
     void notificationService.syncScheduledReminders(
       nextReminders,
-      discreetNotificationText,
-      savedRegimen
+      discreetNotificationText
     );
     setInlineScheduleRegimenId(null);
     setInlineLabel('');
-    setInlineStartTime('');
+    setInlineStartTime(formatDoseTime24h(new Date().toISOString()) || '09:00');
   };
 
   const cancelEditingSchedule = () => {
     setEditingScheduleId(null);
     setEditScheduleResetTimer(false);
+    setEditScheduleStartMode('preserved');
     setEditScheduleError(null);
   };
 
@@ -2046,22 +2058,34 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     }
     setEditScheduleError(null);
     setEditScheduleResetTimer(false);
+    setEditScheduleStartMode('preserved');
     setEditingScheduleId(rem.id);
     setEditScheduleEnabled(rem.enabled);
 
     const mode = resolveReminderScheduleMode(rem);
     const rule = resolveReminderRepeatRule(rem);
+    const fallbackNowHHMM = formatDoseTime24h(new Date().toISOString()) || '09:00';
     if (mode === 'interval') {
       const totalMins = Math.max(1, Math.round(rem.intervalMinutes ?? 360));
+      const resolvedAnchor = resolveIntervalAnchorMs(rem, Date.now());
+      const savedStart = parseHHMM(rem.startTime)
+        ? formatDoseTime24h(rem.startTime)
+        : resolvedAnchor !== null
+          ? formatDoseTime24h(new Date(resolvedAnchor).toISOString())
+          : parseHHMM(rem.time)
+            ? formatDoseTime24h(rem.time)
+            : fallbackNowHHMM;
       setEditScheduleCadence('interval_hours');
       setEditScheduleIntervalHours(String(Math.floor(totalMins / 60)));
       setEditScheduleIntervalMinutes(String(totalMins % 60));
-      setEditScheduleTime(rem.time || '09:00');
+      setEditScheduleStartTime(savedStart || fallbackNowHHMM);
+      setEditScheduleTime(rem.time || savedStart || '09:00');
       setEditScheduleIntervalDays('2');
       setEditScheduleAnchorDate(todayISO);
     } else if (rule === 'interval_days') {
       setEditScheduleCadence('interval_days');
       setEditScheduleTime(rem.time || '09:00');
+      setEditScheduleStartTime(rem.time || fallbackNowHHMM);
       setEditScheduleIntervalDays(
         String(Math.max(1, Math.round(rem.repeatIntervalDays ?? 2)))
       );
@@ -2077,6 +2101,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         rule === 'weekdays' || rule === 'weekends' ? rule : 'daily'
       );
       setEditScheduleTime(rem.time || '09:00');
+      setEditScheduleStartTime(rem.time || fallbackNowHHMM);
       setEditScheduleIntervalDays('2');
       setEditScheduleAnchorDate(todayISO);
       setEditScheduleIntervalHours('6');
@@ -2175,13 +2200,45 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         return;
       }
 
-      const shouldResetAnchor =
+      const existingAnchorMs =
+        previousMode === 'interval' ? resolveIntervalAnchorMs(rem, Date.now()) : null;
+      let anchorTimestampMs: number;
+      let startTime: string;
+      let shouldResetAnchor = false;
+
+      if (editScheduleResetTimer || editScheduleStartMode === 'now') {
+        anchorTimestampMs = Date.now();
+        startTime =
+          formatDoseTime24h(new Date(anchorTimestampMs).toISOString()) || '09:00';
+        shouldResetAnchor = true;
+      } else if (
+        editScheduleStartMode === 'custom_today' ||
         previousMode !== 'interval' ||
-        editScheduleResetTimer ||
-        typeof rem.anchorTimestampMs !== 'number';
-      const anchorTimestampMs = shouldResetAnchor
-        ? Date.now()
-        : rem.anchorTimestampMs!;
+        existingAnchorMs === null
+      ) {
+        const parsedStart = parseHHMM(editScheduleStartTime);
+        if (!parsedStart) {
+          setEditScheduleError('Pick a valid start time, or tap Now.');
+          return;
+        }
+        const customMs = parseDoseTimestampMs(editScheduleStartTime, todayISO);
+        if (customMs === null) {
+          setEditScheduleError('Enter a valid start time.');
+          return;
+        }
+        anchorTimestampMs = customMs;
+        startTime = `${String(parsedStart.hours).padStart(2, '0')}:${String(
+          parsedStart.minutes
+        ).padStart(2, '0')}`;
+        shouldResetAnchor = true;
+      } else {
+        anchorTimestampMs = existingAnchorMs;
+        startTime = parseHHMM(rem.startTime)
+          ? formatDoseTime24h(rem.startTime)
+          : formatDoseTime24h(new Date(existingAnchorMs).toISOString()) || '09:00';
+      }
+
+      const intervalHours = Math.round((totalMinutes / 60) * 100) / 100;
       const nextDueTime =
         formatDoseTime24h(
           new Date(anchorTimestampMs + totalMinutes * 60_000).toISOString()
@@ -2198,6 +2255,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         medicationKey: preservedMedKey,
         scheduleMode: 'interval',
         intervalMinutes: totalMinutes,
+        intervalHours,
+        startTime,
         anchorTimestampMs,
         time: nextDueTime,
         label: normalizedLabel,
@@ -2212,7 +2271,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         snoozedUntilMs: shouldResetAnchor ? undefined : rem.snoozedUntilMs,
         lastTriggeredMs: shouldResetAnchor ? undefined : rem.lastTriggeredMs,
       };
-      summaryText = `${intervalLabel}${editScheduleEnabled ? '' : ' · Paused'}`;
+      summaryText = `${intervalLabel} · Starts ${formatClockTime12h(startTime)}${
+        editScheduleEnabled ? '' : ' · Paused'
+      }`;
     } else {
       const parsedClock = parseHHMM(editScheduleTime);
       if (!parsedClock) {
@@ -2293,6 +2354,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         repeatIntervalDays,
         repeatAnchorDate,
         intervalMinutes: undefined,
+        intervalHours: undefined,
+        startTime: undefined,
         anchorTimestampMs: undefined,
         quantity: overrideRes.quantity,
         doseAmount: overrideRes.doseAmount,
@@ -2310,8 +2373,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     onChangeReminders(nextReminders);
     void notificationService.syncScheduledReminders(
       nextReminders,
-      discreetNotificationText,
-      savedRegimen
+      discreetNotificationText
     );
     const updatedDoseLabel = formatCompactSlotDose(
       resolveReminderEffectiveDose(updatedReminder, item)
@@ -2455,8 +2517,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     cadence: UnifiedReminderCadence,
     hoursStr: string,
     minsStr: string,
-    startMode: 'now' | 'custom_today',
-    startTime: string
+    startMode: 'preserved' | 'now' | 'custom_today',
+    startTime: string,
+    preservedAnchorMs?: number | null
   ) => {
     if (cadence !== 'interval_hours') return null;
     const h = Number.parseInt(hoursStr.trim() || '0', 10);
@@ -2465,15 +2528,30 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     const totalMins = h * 60 + m;
     if (totalMins < 1 || totalMins > 10080) return null;
     let anchor = nowMs;
-    if (startMode === 'custom_today') {
+    if (
+      startMode === 'preserved' &&
+      typeof preservedAnchorMs === 'number' &&
+      Number.isFinite(preservedAnchorMs)
+    ) {
+      anchor = preservedAnchorMs;
+    } else if (startMode === 'custom_today') {
       const parsedMs = parseDoseTimestampMs(startTime, todayISO);
       if (parsedMs === null) return null;
       anchor = parsedMs;
     }
+    const startClock =
+      formatClockTime12h(
+        startMode === 'custom_today' && parseHHMM(startTime)
+          ? startTime
+          : formatDoseTime24h(new Date(anchor).toISOString())
+      ) || formatDoseTime12h(new Date(anchor).toISOString());
     const dueMs = anchor + totalMins * 60_000;
     return {
       intervalLabel: formatIntervalDurationLabel(totalMins),
+      startClock,
       dueClock: formatDueClockLabel(dueMs, nowMs),
+      isOverdue: dueMs <= nowMs,
+      isFutureStart: anchor > nowMs + 60_000,
     };
   };
 
@@ -3942,7 +4020,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                 });
                               }}
                               aria-label={`Clear selected slot for ${item.name}`}
-                              className="min-h-[36px] px-2 rounded-md text-[11px] font-semibold text-[var(--accent-text)] shrink-0"
+                              className="min-h-[44px] px-3 rounded-md text-[11px] font-semibold text-[var(--accent-text)] shrink-0"
                             >
                               Clear
                             </button>
@@ -4727,13 +4805,111 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                                   />
                                                 </div>
                                               </div>
+                                              <div className="space-y-1.5 min-w-0">
+                                                <label
+                                                  htmlFor={`edit-interval-start-${rem.id}`}
+                                                  className="block text-[11px] font-medium text-[var(--text-muted)]"
+                                                >
+                                                  Start Time
+                                                </label>
+                                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                                  <input
+                                                    id={`edit-interval-start-${rem.id}`}
+                                                    type="time"
+                                                    aria-label={`Start time for ${rem.label}`}
+                                                    value={editScheduleStartTime}
+                                                    onChange={(e) => {
+                                                      setEditScheduleStartTime(e.target.value);
+                                                      setEditScheduleStartMode('custom_today');
+                                                      setEditScheduleResetTimer(false);
+                                                      setEditScheduleError(null);
+                                                    }}
+                                                    className="flex-1 min-w-[132px] min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
+                                                  />
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      const nowHHMM =
+                                                        formatDoseTime24h(
+                                                          new Date().toISOString()
+                                                        ) || '09:00';
+                                                      setEditScheduleStartTime(nowHHMM);
+                                                      setEditScheduleStartMode('now');
+                                                      setEditScheduleResetTimer(true);
+                                                      setEditScheduleError(null);
+                                                    }}
+                                                    className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold shrink-0 whitespace-nowrap transition-colors"
+                                                    style={
+                                                      editScheduleStartMode === 'now' ||
+                                                      editScheduleResetTimer
+                                                        ? {
+                                                            backgroundColor:
+                                                              'var(--accent-soft-bg)',
+                                                            borderColor:
+                                                              'var(--accent-primary)',
+                                                            color: 'var(--accent-text)',
+                                                          }
+                                                        : {
+                                                            backgroundColor: 'var(--bg-card)',
+                                                            borderColor:
+                                                              'var(--border-hairline)',
+                                                            color: 'var(--text-secondary)',
+                                                          }
+                                                    }
+                                                  >
+                                                    Now
+                                                  </button>
+                                                </div>
+                                                {(() => {
+                                                  const editPreview = computeIntervalPreview(
+                                                    editScheduleCadence,
+                                                    editScheduleIntervalHours,
+                                                    editScheduleIntervalMinutes,
+                                                    editScheduleResetTimer
+                                                      ? 'now'
+                                                      : editScheduleStartMode,
+                                                    editScheduleStartTime,
+                                                    mode === 'interval'
+                                                      ? resolveIntervalAnchorMs(rem, nowMs)
+                                                      : null
+                                                  );
+                                                  return editPreview ? (
+                                                    <p
+                                                      aria-live="polite"
+                                                      className="text-[11px] text-[var(--accent-text)] font-medium tabular-nums break-words"
+                                                    >
+                                                      {editPreview.intervalLabel} · Starts{' '}
+                                                      {editPreview.startClock} · Next due{' '}
+                                                      {editPreview.dueClock}
+                                                      {editPreview.isOverdue
+                                                        ? ' (overdue)'
+                                                        : editPreview.isFutureStart
+                                                          ? ' (starts later today)'
+                                                          : ''}
+                                                    </p>
+                                                  ) : null;
+                                                })()}
+                                              </div>
                                               {mode === 'interval' && (
                                                 <button
                                                   type="button"
                                                   role="switch"
                                                   aria-checked={editScheduleResetTimer}
                                                   onClick={() =>
-                                                    setEditScheduleResetTimer((prev) => !prev)
+                                                    setEditScheduleResetTimer((prev) => {
+                                                      const next = !prev;
+                                                      if (next) {
+                                                        setEditScheduleStartTime(
+                                                          formatDoseTime24h(
+                                                            new Date().toISOString()
+                                                          ) || '09:00'
+                                                        );
+                                                        setEditScheduleStartMode('now');
+                                                      } else {
+                                                        setEditScheduleStartMode('preserved');
+                                                      }
+                                                      return next;
+                                                    })
                                                   }
                                                   className="w-full min-h-[44px] px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-left transition-colors min-w-0"
                                                   style={
@@ -4846,14 +5022,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                                     setEditScheduleSlotUnit(unit);
                                                     setEditScheduleError(null);
                                                   }}
-                                                  className="min-h-[36px] px-2 rounded-lg text-[11px] font-semibold text-[var(--accent-text)]"
+                                                  className="min-h-[44px] px-2.5 rounded-lg text-[11px] font-semibold text-[var(--accent-text)] shrink-0"
                                                 >
                                                   Reset to default
                                                 </button>
                                               )}
                                             </div>
-                                            <div className="grid grid-cols-12 gap-2 min-w-0">
-                                              <div className="col-span-3 min-w-0">
+                                            <div className="flex flex-wrap items-end gap-2 min-w-0">
+                                              <div className="w-[74px] shrink-0 min-w-0">
                                                 <label
                                                   htmlFor={`edit-schedule-qty-${rem.id}`}
                                                   className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
@@ -4875,7 +5051,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                                   className="w-full min-w-0 min-h-[44px] px-2 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums"
                                                 />
                                               </div>
-                                              <div className="col-span-5 min-w-0">
+                                              <div className="flex-1 min-w-[96px]">
                                                 <label
                                                   htmlFor={`edit-schedule-dose-${rem.id}`}
                                                   className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
@@ -4895,7 +5071,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                                   className="w-full min-w-0 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold tabular-nums"
                                                 />
                                               </div>
-                                              <div className="col-span-4 min-w-0">
+                                              <div className="w-[86px] shrink-0 min-w-0">
                                                 <label
                                                   htmlFor={`edit-schedule-unit-${rem.id}`}
                                                   className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
@@ -4930,7 +5106,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                                 ),
                                               });
                                               return preview ? (
-                                                <p className="text-[11px] font-medium text-[var(--accent-text)] tabular-nums">
+                                                <p
+                                                  aria-live="polite"
+                                                  className="text-[11px] font-medium text-[var(--accent-text)] tabular-nums"
+                                                >
                                                   Slot dose: {preview}
                                                 </p>
                                               ) : null;
@@ -4942,7 +5121,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                               htmlFor={`edit-schedule-label-${rem.id}`}
                                               className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
                                             >
-                                              Private In-App Label (optional)
+                                              Private In-App Label (never shown on lock screen)
                                             </label>
                                             <input
                                               id={`edit-schedule-label-${rem.id}`}
@@ -5219,63 +5398,67 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                       />
                                     </div>
                                   </div>
-                                  <div className="space-y-1.5">
-                                    <p className="text-[11px] font-medium text-[var(--text-muted)]">
-                                      Start Timer From
-                                    </p>
-                                    <div className="grid grid-cols-2 gap-2">
-                                      {(
-                                        [
-                                          { id: 'now' as const, label: 'Start Now' },
-                                          { id: 'custom_today' as const, label: 'Custom Time Today' },
-                                        ]
-                                      ).map((startOpt) => {
-                                        const active = inlineStartMode === startOpt.id;
-                                        return (
-                                          <button
-                                            key={startOpt.id}
-                                            type="button"
-                                            aria-pressed={active}
-                                            onClick={() => {
-                                              setInlineStartMode(startOpt.id);
-                                              setInlineScheduleError(null);
-                                            }}
-                                            className="min-h-[44px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors"
-                                            style={
-                                              active
-                                                ? {
-                                                    backgroundColor: 'var(--accent-soft-bg)',
-                                                    borderColor: 'var(--accent-primary)',
-                                                    color: 'var(--accent-text)',
-                                                  }
-                                                : {
-                                                    backgroundColor: 'var(--bg-card)',
-                                                    borderColor: 'var(--border-hairline)',
-                                                    color: 'var(--text-secondary)',
-                                                  }
-                                            }
-                                          >
-                                            {startOpt.label}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                    {inlineStartMode === 'custom_today' && (
+                                  <div className="space-y-1.5 min-w-0">
+                                    <label
+                                      htmlFor={`inline-interval-start-${item.id}`}
+                                      className="block text-[11px] font-medium text-[var(--text-muted)]"
+                                    >
+                                      Start Time
+                                    </label>
+                                    <div className="flex flex-wrap items-center gap-2 min-w-0">
                                       <input
+                                        id={`inline-interval-start-${item.id}`}
                                         type="time"
-                                        aria-label={`Interval timer start time today for ${item.name}`}
+                                        aria-label={`Interval timer start time for ${item.name}`}
                                         value={inlineStartTime}
                                         onChange={(e) => {
                                           setInlineStartTime(e.target.value);
+                                          setInlineStartMode('custom_today');
                                           setInlineScheduleError(null);
                                         }}
-                                        className="w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-sm tabular-nums"
+                                        className="flex-1 min-w-[132px] min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
                                       />
-                                    )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const nowHHMM =
+                                            formatDoseTime24h(new Date().toISOString()) ||
+                                            '09:00';
+                                          setInlineStartTime(nowHHMM);
+                                          setInlineStartMode('now');
+                                          setInlineScheduleError(null);
+                                        }}
+                                        className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold shrink-0 whitespace-nowrap transition-colors"
+                                        style={
+                                          inlineStartMode === 'now'
+                                            ? {
+                                                backgroundColor: 'var(--accent-soft-bg)',
+                                                borderColor: 'var(--accent-primary)',
+                                                color: 'var(--accent-text)',
+                                              }
+                                            : {
+                                                backgroundColor: 'var(--bg-card)',
+                                                borderColor: 'var(--border-hairline)',
+                                                color: 'var(--text-secondary)',
+                                              }
+                                        }
+                                      >
+                                        Start Now
+                                      </button>
+                                    </div>
                                     {inlineIntervalPreviewStatus && (
-                                      <p className="text-[11px] text-[var(--accent-text)] font-medium tabular-nums">
-                                        {inlineIntervalPreviewStatus.intervalLabel} · Next due:{' '}
+                                      <p
+                                        aria-live="polite"
+                                        className="text-[11px] text-[var(--accent-text)] font-medium tabular-nums break-words"
+                                      >
+                                        {inlineIntervalPreviewStatus.intervalLabel} · Starts{' '}
+                                        {inlineIntervalPreviewStatus.startClock} · Next due{' '}
                                         {inlineIntervalPreviewStatus.dueClock}
+                                        {inlineIntervalPreviewStatus.isOverdue
+                                          ? ' (overdue)'
+                                          : inlineIntervalPreviewStatus.isFutureStart
+                                            ? ' (starts later today)'
+                                            : ''}
                                       </p>
                                     )}
                                   </div>
@@ -5287,8 +5470,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                 <p className="text-[11px] font-medium text-[var(--text-muted)]">
                                   Slot Qty &amp; Strength (pre-filled from default)
                                 </p>
-                                <div className="grid grid-cols-12 gap-2 min-w-0">
-                                  <div className="col-span-3 min-w-0">
+                                <div className="flex flex-wrap items-end gap-2 min-w-0">
+                                  <div className="w-[74px] shrink-0 min-w-0">
                                     <label
                                       htmlFor={`inline-schedule-qty-${item.id}`}
                                       className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
@@ -5310,7 +5493,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                       className="w-full min-w-0 min-h-[44px] px-2 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums"
                                     />
                                   </div>
-                                  <div className="col-span-5 min-w-0">
+                                  <div className="flex-1 min-w-[96px]">
                                     <label
                                       htmlFor={`inline-schedule-dose-${item.id}`}
                                       className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
@@ -5330,7 +5513,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                       className="w-full min-w-0 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs font-semibold tabular-nums"
                                     />
                                   </div>
-                                  <div className="col-span-4 min-w-0">
+                                  <div className="w-[86px] shrink-0 min-w-0">
                                     <label
                                       htmlFor={`inline-schedule-unit-${item.id}`}
                                       className="block text-[10px] font-medium text-[var(--text-muted)] mb-0.5"
@@ -5361,7 +5544,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                     quantity: parseOptionalQuantityInput(inlineSlotQuantity),
                                   });
                                   return preview ? (
-                                    <p className="text-[11px] font-medium text-[var(--accent-text)] tabular-nums">
+                                    <p
+                                      aria-live="polite"
+                                      className="text-[11px] font-medium text-[var(--accent-text)] tabular-nums"
+                                    >
                                       Slot dose: {preview}
                                     </p>
                                   ) : null;
@@ -5373,7 +5559,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                   htmlFor={`inline-schedule-label-${item.id}`}
                                   className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
                                 >
-                                  Private In-App Label (optional)
+                                  Private In-App Label (never shown on lock screen)
                                 </label>
                                 <input
                                   id={`inline-schedule-label-${item.id}`}
@@ -5784,7 +5970,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] text-[var(--text-muted)] flex items-center gap-1 min-w-0">
                         <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                        Used for generic check-ins; linked medication slots alert with exact dose
+                        Shown on lock screen — never exposes medication names or dosages
                       </span>
                       <button
                         type="button"
