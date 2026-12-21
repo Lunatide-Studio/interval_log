@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import { jsPDF } from 'jspdf';
 import { BlobWriter, TextReader, ZipWriter, configure } from '@zip.js/zip.js';
 import {
@@ -80,9 +83,48 @@ export interface SaveFileResult {
     | 'anchor_blob'
     | 'anchor_data_url';
   savedLocation?: string;
+  savedUri?: string;
   sharedFilename?: string;
   missingNativePlugins?: Array<'Filesystem' | 'Share'>;
   errorDetail?: string;
+}
+
+function isCapacitorNative(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+function isTextExport(filename: string, mimeType: string): boolean {
+  return (
+    /\.(json|csv|txt)$/i.test(filename) ||
+    /^text\//i.test(mimeType) ||
+    /^application\/json\b/i.test(mimeType)
+  );
+}
+
+export async function shareSavedFile(options: {
+  uri: string;
+  filename: string;
+  title: string;
+}): Promise<'shared' | 'cancelled' | 'failed'> {
+  if (!options.uri) return 'failed';
+  try {
+    await Share.share({
+      title: options.title,
+      url: options.uri,
+      dialogTitle: options.title,
+    });
+    return 'shared';
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/cancel|abort|dismiss/i.test(msg)) {
+      return 'cancelled';
+    }
+    return 'failed';
+  }
 }
 
 function isAndroidWebView(): boolean {
@@ -194,11 +236,84 @@ export async function saveOrShareFile(
         : 'application/json');
 
   const typedBlob = blob.type ? blob : new Blob([blob], { type: mimeType });
-  const { Filesystem, Share, status: capStatus } = getCapacitorPlugins();
+  const {
+    Filesystem: legacyFilesystem,
+    Share: legacyShare,
+    status: capStatus,
+  } = getCapacitorPlugins();
   let lastError: string | undefined;
 
   // Explicit Local Download path (never opens Share sheet)
   if (mode === 'download') {
+    if (isCapacitorNative()) {
+      try {
+        const writeOptions = isTextExport(filename, mimeType)
+          ? {
+              path: filename,
+              data: await typedBlob.text(),
+              directory: Directory.Documents,
+              encoding: Encoding.UTF8,
+              recursive: true,
+            }
+          : {
+              path: filename,
+              data: await blobToBase64(typedBlob),
+              directory: Directory.Documents,
+              recursive: true,
+            };
+
+        if (!writeOptions.data) {
+          return {
+            outcome: 'failed',
+            blobSize: typedBlob.size,
+            errorDetail: 'Failed to encode file data for device storage.',
+          };
+        }
+
+        const written = await Filesystem.writeFile(writeOptions);
+        let savedUri = written.uri;
+        if (!savedUri) {
+          try {
+            const uriRes = await Filesystem.getUri({
+              path: filename,
+              directory: Directory.Documents,
+            });
+            savedUri = uriRes.uri;
+          } catch {
+            // Leave savedUri undefined if getUri is unavailable on this platform
+          }
+        }
+        return {
+          outcome: 'downloaded',
+          blobSize: typedBlob.size,
+          method: 'capacitor_filesystem',
+          savedLocation: `Documents/${filename}`,
+          savedUri,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not implemented|unavailable|missing/i.test(msg)) {
+          const missingDownloadPlugins = getMissingNativeExportPlugins(capStatus, [
+            'Filesystem',
+          ]);
+          const missing =
+            missingDownloadPlugins.length > 0 ? missingDownloadPlugins : (['Filesystem'] as Array<'Filesystem' | 'Share'>);
+          return {
+            outcome: 'failed',
+            blobSize: typedBlob.size,
+            missingNativePlugins: missing,
+            errorDetail: formatMissingNativePluginsError(capStatus, missing),
+          };
+        }
+        return {
+          outcome: 'failed',
+          blobSize: typedBlob.size,
+          errorDetail: `Device storage save failed: ${msg}. Try using Share instead to save to Files or Drive.`,
+        };
+      }
+    }
+
+    // Fallback for legacy injected Capacitor bridges without direct ES module native state
     const missingDownloadPlugins = getMissingNativeExportPlugins(capStatus, ['Filesystem']);
     if (missingDownloadPlugins.length > 0) {
       return {
@@ -209,20 +324,23 @@ export async function saveOrShareFile(
       };
     }
 
-    if (Filesystem) {
+    if (legacyFilesystem) {
       try {
-        const base64 = await blobToBase64(typedBlob);
-        if (!base64) {
+        const data = isTextExport(filename, mimeType)
+          ? await typedBlob.text()
+          : await blobToBase64(typedBlob);
+        if (!data) {
           return {
             outcome: 'failed',
             blobSize: typedBlob.size,
             errorDetail: 'Failed to encode file data for device storage.',
           };
         }
-        await Filesystem.writeFile({
+        await legacyFilesystem.writeFile({
           path: filename,
-          data: base64,
-          directory: 'DOCUMENTS',
+          data,
+          directory: Directory.Documents,
+          ...(isTextExport(filename, mimeType) ? { encoding: Encoding.UTF8 } : {}),
         });
         return {
           outcome: 'downloaded',
@@ -251,7 +369,7 @@ export async function saveOrShareFile(
   }
 
   // 1. Native Capacitor Filesystem + Share (Android / iOS APK)
-  if (Filesystem && Share) {
+  if (legacyFilesystem && legacyShare) {
     let wroteCacheFile = false;
     try {
       const base64 = await blobToBase64(typedBlob);
@@ -262,13 +380,13 @@ export async function saveOrShareFile(
           errorDetail: 'Failed to encode file data for sharing.',
         };
       }
-      const written = await Filesystem.writeFile({
+      const written = await legacyFilesystem.writeFile({
         path: filename,
         data: base64,
         directory: 'CACHE',
       });
       wroteCacheFile = true;
-      await Share.share({
+      await legacyShare.share({
         title,
         url: written.uri,
         dialogTitle: title,
@@ -290,7 +408,7 @@ export async function saveOrShareFile(
       if (wroteCacheFile) {
         // Delay cache cleanup so Android target apps (Files, Drive, Gmail) finish reading the URI
         setTimeout(() => {
-          void Filesystem.deleteFile?.({
+          void legacyFilesystem.deleteFile?.({
             path: filename,
             directory: 'CACHE',
           }).catch(() => {});
@@ -362,7 +480,7 @@ export async function saveOrShareFile(
     };
   }
 
-  if (capStatus.isNative || Filesystem) {
+  if (capStatus.isNative || legacyFilesystem) {
     return {
       outcome: 'failed',
       blobSize: typedBlob.size,

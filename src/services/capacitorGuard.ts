@@ -3,6 +3,7 @@ export interface CapacitorFilesystemPlugin {
     path: string;
     data: string;
     directory?: string;
+    encoding?: string;
   }): Promise<{ uri: string }>;
   deleteFile?(options: {
     path: string;

@@ -1,3 +1,9 @@
+import { Capacitor } from '@capacitor/core';
+import {
+  LocalNotifications,
+  type LocalNotificationSchema,
+  type Weekday,
+} from '@capacitor/local-notifications';
 import { MedicationReminder } from '../types/health';
 import {
   computeReminderNextDueMs,
@@ -9,46 +15,60 @@ import {
 } from './clinicalAnalytics';
 
 export const DEFAULT_DISCREET_NOTIFICATION_TEXT = 'Interval Log: Daily Check-in';
+export const DISCREET_NOTIFICATION_CHANNEL_ID = 'interval_log_discreet_alerts';
+const TEST_ALERT_NOTIFICATION_ID = 900_000_001;
 
 export { computeReminderNotificationId };
 
-interface CapacitorLocalNotificationsPlugin {
-  requestPermissions(): Promise<{ display: string }>;
-  schedule(options: {
-    notifications: Array<{
-      id: number;
-      title: string;
-      body: string;
-      schedule?: {
-        on?: { hour: number; minute: number };
-        at?: Date;
-        repeats?: boolean;
-        allowWhileIdle?: boolean;
-      };
-    }>;
-  }): Promise<void>;
-  cancel(options: { notifications: Array<{ id: number }> }): Promise<void>;
-  getPending(): Promise<{ notifications: Array<{ id: number }> }>;
+// Capacitor Weekday enum values: Sunday = 1 .. Saturday = 7
+const WEEKDAY_NUMBERS: Weekday[] = [2, 3, 4, 5, 6];
+const WEEKEND_NUMBERS: Weekday[] = [1, 7];
+
+function isNativePlatform(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
 }
 
-function getCapacitorNotifications(): CapacitorLocalNotificationsPlugin | null {
-  if (typeof window === 'undefined') return null;
-  const cap = (window as unknown as {
-    Capacitor?: {
-      isNativePlatform?: () => boolean;
-      Plugins?: { LocalNotifications?: CapacitorLocalNotificationsPlugin };
-    };
-  }).Capacitor;
-
-  const isNative =
-    typeof cap?.isNativePlatform === 'function' ? cap.isNativePlatform() : false;
-  if (isNative && cap?.Plugins?.LocalNotifications) {
-    return cap.Plugins.LocalNotifications;
+function isNativeAndroid(): boolean {
+  try {
+    return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  } catch {
+    return false;
   }
-  return null;
 }
 
 let lastSyncedScheduleSignature: string | null = null;
+let channelEnsured = false;
+
+async function ensureDiscreetAndroidChannel(): Promise<void> {
+  if (!isNativeAndroid() || channelEnsured) return;
+  try {
+    await LocalNotifications.createChannel({
+      id: DISCREET_NOTIFICATION_CHANNEL_ID,
+      name: 'Discreet Check-ins',
+      description:
+        'Generic lock-screen check-in alerts without medication names or dosages.',
+      importance: 4,
+      visibility: 1,
+      vibration: true,
+    });
+    channelEnsured = true;
+  } catch {
+    // Allow retry on next call if channel creation failed transiently
+  }
+}
+
+function allocateDistinctId(baseId: number, offset: number, usedIds: Set<number>): number {
+  let candidate = Math.max(1, (baseId + offset) % 2_000_000_000);
+  while (candidate === TEST_ALERT_NOTIFICATION_ID || usedIds.has(candidate)) {
+    candidate = candidate >= 1_999_999_999 ? 1 : candidate + 1;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
 
 function isIntervalCycleAlreadyTriggered(reminder: MedicationReminder): boolean {
   if (resolveReminderScheduleMode(reminder) !== 'interval') return false;
@@ -99,11 +119,43 @@ export const notificationService = {
     return Notification.permission;
   },
 
+  async checkPermission(): Promise<'granted' | 'denied' | 'default'> {
+    if (isNativePlatform()) {
+      try {
+        const res = await LocalNotifications.checkPermissions();
+        if (res.display === 'granted') return 'granted';
+        if (res.display === 'denied') return 'denied';
+        return 'default';
+      } catch {
+        return 'denied';
+      }
+    }
+    if (this.isWebNotificationSupported()) {
+      return Notification.permission;
+    }
+    return 'denied';
+  },
+
   async requestPermission(): Promise<'granted' | 'denied' | 'default'> {
-    const nativePlugin = getCapacitorNotifications();
-    if (nativePlugin) {
-      const res = await nativePlugin.requestPermissions();
-      return res.display === 'granted' ? 'granted' : 'denied';
+    if (isNativePlatform()) {
+      try {
+        // Handles Android 13+ POST_NOTIFICATIONS runtime permission prompt
+        const current = await LocalNotifications.checkPermissions();
+        if (current.display === 'granted') {
+          await ensureDiscreetAndroidChannel();
+          return 'granted';
+        }
+        const res = await LocalNotifications.requestPermissions();
+        if (res.display === 'granted') {
+          await ensureDiscreetAndroidChannel();
+          // Clear cached signature so previously skipped reminders schedule immediately
+          lastSyncedScheduleSignature = null;
+          return 'granted';
+        }
+        return 'denied';
+      } catch {
+        return 'denied';
+      }
     }
     if (this.isWebNotificationSupported()) {
       return await Notification.requestPermission();
@@ -119,16 +171,26 @@ export const notificationService = {
     const signature = buildReminderScheduleSignature(reminders, bodyText);
     if (signature === lastSyncedScheduleSignature) return;
 
-    const nativePlugin = getCapacitorNotifications();
-    if (!nativePlugin) {
+    if (!isNativePlatform()) {
       lastSyncedScheduleSignature = signature;
       return;
     }
 
     try {
-      const pending = await nativePlugin.getPending();
-      if (pending.notifications.length > 0) {
-        await nativePlugin.cancel({ notifications: pending.notifications });
+      await ensureDiscreetAndroidChannel();
+
+      const perm = await LocalNotifications.checkPermissions();
+      if (perm.display !== 'granted') {
+        // Do not cache signature so reminders sync automatically once POST_NOTIFICATIONS is granted
+        return;
+      }
+
+      const pending = await LocalNotifications.getPending();
+      const toCancel = pending.notifications.filter(
+        (n) => n.id !== TEST_ALERT_NOTIFICATION_ID
+      );
+      if (toCancel.length > 0) {
+        await LocalNotifications.cancel({ notifications: toCancel });
       }
 
       const enabled = reminders.filter((r) => r.enabled);
@@ -138,21 +200,11 @@ export const notificationService = {
       }
 
       const nowMs = Date.now();
-      const usedIds = new Set<number>();
-      const notifications: Array<{
-        id: number;
-        title: string;
-        body: string;
-        schedule: {
-          on?: { hour: number; minute: number };
-          at?: Date;
-          repeats?: boolean;
-          allowWhileIdle?: boolean;
-        };
-      }> = [];
+      const usedIds = new Set<number>([TEST_ALERT_NOTIFICATION_ID]);
+      const notifications: LocalNotificationSchema[] = [];
 
       for (const reminder of enabled) {
-        const id = computeReminderNotificationId(reminder, usedIds);
+        const baseId = computeReminderNotificationId(reminder, usedIds);
         const mode = resolveReminderScheduleMode(reminder);
         const rule = resolveReminderRepeatRule(reminder);
         const snoozed = hasActiveReminderSnooze(reminder);
@@ -161,9 +213,10 @@ export const notificationService = {
           const parsed = parseHHMM(reminder.time);
           if (!parsed) continue;
           notifications.push({
-            id,
+            id: baseId,
             title: 'Interval Log',
             body: bodyText, // Never include medication names or conditions on lock screen
+            channelId: DISCREET_NOTIFICATION_CHANNEL_ID,
             schedule: {
               on: {
                 hour: parsed.hours,
@@ -172,6 +225,36 @@ export const notificationService = {
               repeats: true,
               allowWhileIdle: true,
             },
+          });
+          continue;
+        }
+
+        if (
+          mode === 'fixed_time' &&
+          (rule === 'weekdays' || rule === 'weekends') &&
+          !snoozed
+        ) {
+          const parsed = parseHHMM(reminder.time);
+          if (!parsed) continue;
+          const targetDays = rule === 'weekdays' ? WEEKDAY_NUMBERS : WEEKEND_NUMBERS;
+          targetDays.forEach((weekday, idx) => {
+            const notifId =
+              idx === 0 ? baseId : allocateDistinctId(baseId, idx * 97, usedIds);
+            notifications.push({
+              id: notifId,
+              title: 'Interval Log',
+              body: bodyText, // Never include medication names or conditions on lock screen
+              channelId: DISCREET_NOTIFICATION_CHANNEL_ID,
+              schedule: {
+                on: {
+                  weekday,
+                  hour: parsed.hours,
+                  minute: parsed.minutes,
+                },
+                repeats: true,
+                allowWhileIdle: true,
+              },
+            });
           });
           continue;
         }
@@ -192,9 +275,10 @@ export const notificationService = {
         }
 
         notifications.push({
-          id,
+          id: baseId,
           title: 'Interval Log',
           body: bodyText, // Never include medication names or conditions on lock screen
+          channelId: DISCREET_NOTIFICATION_CHANNEL_ID,
           schedule: {
             at: new Date(Math.max(nextDueMs, nowMs + 1000)),
             allowWhileIdle: true,
@@ -203,25 +287,57 @@ export const notificationService = {
       }
 
       if (notifications.length > 0) {
-        await nativePlugin.schedule({ notifications });
+        await LocalNotifications.schedule({ notifications });
       }
       lastSyncedScheduleSignature = signature;
     } catch {
-      // Safe fallback when running outside native container
+      // Allow retry on subsequent reminder/permission updates
     }
   },
 
-  triggerDiscreetBrowserAlert(discreetLockScreenText: string): void {
+  async triggerDiscreetBrowserAlert(
+    discreetLockScreenText: string
+  ): Promise<'native' | 'web' | 'none'> {
     const body = discreetLockScreenText.trim() || DEFAULT_DISCREET_NOTIFICATION_TEXT;
+
+    if (isNativePlatform()) {
+      try {
+        await ensureDiscreetAndroidChannel();
+        const perm = await LocalNotifications.checkPermissions();
+        if (perm.display === 'granted') {
+          await LocalNotifications.schedule({
+            notifications: [
+              {
+                id: TEST_ALERT_NOTIFICATION_ID,
+                title: 'Interval Log',
+                body, // Strictly neutral text — never expose medication names or dosages
+                channelId: DISCREET_NOTIFICATION_CHANNEL_ID,
+                schedule: {
+                  at: new Date(Date.now() + 1000),
+                  allowWhileIdle: true,
+                },
+              },
+            ],
+          });
+          return 'native';
+        }
+      } catch {
+        // Fall through to web notification fallback if native call fails
+      }
+    }
+
     if (this.isWebNotificationSupported() && Notification.permission === 'granted') {
       try {
         new Notification('Interval Log', {
           body,
           tag: 'interval-log-checkin',
         });
+        return 'web';
       } catch {
         // Ignore browser notification exceptions in restricted WebViews
       }
     }
+
+    return 'none';
   },
 };

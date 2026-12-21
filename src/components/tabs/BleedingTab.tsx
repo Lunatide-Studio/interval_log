@@ -1198,7 +1198,7 @@ export const BleedingTab: React.FC<BleedingTabProps> = ({
                 aria-checked={includeSavedRegimen && savedRegimen.length > 0}
                 disabled={savedRegimen.length === 0}
                 onClick={() => setIncludeSavedRegimen((prev) => !prev)}
-                className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-start gap-3 text-left disabled:opacity-50"
+                className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex items-start gap-3 text-left disabled:opacity-50 card-interactive"
               >
                 <span
                   className="w-5 h-5 mt-0.5 rounded-md flex items-center justify-center border shrink-0"

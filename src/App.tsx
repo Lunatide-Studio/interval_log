@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MotionConfig } from 'motion/react';
+import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react';
 import {
   BarChart3,
   Bell,
@@ -126,7 +126,9 @@ export default function App() {
 
   const [themePref, setThemePref] = useState<ThemePreference>(DEFAULT_THEME_PREFERENCE);
   const [vaultData, setVaultData] = useState<AppVaultData | null>(null);
+  const prefersReducedMotion = useReducedMotion();
   const [activeTab, setActiveTab] = useState<BottomTab>('log');
+  const [tabDirection, setTabDirection] = useState<1 | -1>(1);
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     formatLocalDateISO(new Date())
   );
@@ -765,12 +767,26 @@ export default function App() {
     [featureVisibility]
   );
 
+  const handleSelectTab = useCallback(
+    (nextTab: BottomTab) => {
+      if (nextTab === activeTab) return;
+      const prevIdx = visibleNavItems.findIndex((item) => item.id === activeTab);
+      const nextIdx = visibleNavItems.findIndex((item) => item.id === nextTab);
+      if (prevIdx !== -1 && nextIdx !== -1) {
+        setTabDirection(nextIdx > prevIdx ? 1 : -1);
+      }
+      setActiveTab(nextTab);
+    },
+    [activeTab, visibleNavItems]
+  );
+
   useEffect(() => {
     if (
       (activeTab === 'meds' && !featureVisibility.tabs.meds) ||
       (activeTab === 'insights' && !featureVisibility.tabs.insights) ||
       (activeTab === 'export' && !featureVisibility.tabs.export)
     ) {
+      setTabDirection(-1);
       setActiveTab('log');
     }
   }, [
@@ -888,7 +904,40 @@ export default function App() {
       )}
 
       {/* Main Scrollable Content */}
-      <main className="flex-1 w-full max-w-lg mx-auto px-4 pt-4 pb-nav-safe">
+      <main className="flex-1 w-full max-w-lg mx-auto px-4 pt-4 pb-nav-safe overflow-x-clip">
+        <AnimatePresence mode="wait" initial={false} custom={tabDirection}>
+          <motion.div
+            key={activeTab}
+            custom={tabDirection}
+            variants={{
+              enter: (dir: 1 | -1) =>
+                prefersReducedMotion
+                  ? { opacity: 0, x: 0 }
+                  : { opacity: 0, x: dir * 16 },
+              center: {
+                opacity: 1,
+                x: 0,
+                transition: prefersReducedMotion
+                  ? { duration: 0 }
+                  : {
+                      x: { type: 'spring', stiffness: 420, damping: 36, mass: 0.7 },
+                      opacity: { duration: 0.16, ease: 'easeOut' },
+                    },
+              },
+              exit: (dir: 1 | -1) =>
+                prefersReducedMotion
+                  ? { opacity: 0, x: 0, transition: { duration: 0 } }
+                  : {
+                      opacity: 0,
+                      x: dir * -12,
+                      transition: { duration: 0.12, ease: 'easeIn' },
+                    },
+            }}
+            initial="enter"
+            animate="center"
+            exit="exit"
+            className="min-w-0 w-full"
+          >
         {activeTab === 'log' && (
           <DailyLogView
             selectedDate={selectedDate}
@@ -1072,6 +1121,8 @@ export default function App() {
             }
           />
         )}
+          </motion.div>
+        </AnimatePresence>
       </main>
 
       {/* Initial Sign-In Navigation Walk-Through Modal */}
@@ -1104,7 +1155,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => handleSelectTab(item.id)}
                 aria-current={active ? 'page' : undefined}
                 className="min-h-[44px] py-1.5 rounded-2xl flex flex-col items-center justify-center gap-0.5 transition-colors"
                 style={

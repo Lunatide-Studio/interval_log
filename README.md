@@ -1,10 +1,16 @@
-# Interval Log (`v1.4.3`)
+# Interval Log (`v1.4.4`)
 
 A private, offline-first cycle, pelvic pain, and chronic symptom tracker designed for clinical clarity and user discretion.
 
 Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual and intermenstrual bleeding, localized pelvic pain, systemic chronic pain flares, mood shifts, and complex medication regimens—translating daily logs into structured, physician-ready summaries while keeping 100% of health data encrypted locally on the device.
 
 ## What's New
+
+### v1.4.4
+- **Per-Medication Scheduling Inside Saved Active Regimen:** Removed the orphaned standalone time picker above **Log All Daily Treatments** and ensured every `SavedRegimenItem` card always shows **Add Schedule**, **Edit**, and linked schedule chips with `>= 44px` tap targets and visible labels on narrow Android viewports.
+- **Smooth Schedule Chip Transitions:** Added smooth enter, exit, and layout animations when adding or deleting timers inside **Saved Active Regimen**.
+- **Android Lock-Screen Notifications via Capacitor:** Wired `@capacitor/local-notifications` with Android 13+ (`POST_NOTIFICATIONS`) permission handling, a discreet public lock-screen channel (`interval_log_discreet_alerts`), `allowWhileIdle: true` repeating schedules (`daily`, `weekdays`, `weekends`, plus interval/snooze alerts), and immediate native test alerts.
+- **Android Local Downloads via Capacitor Filesystem:** Routed **Download Locally** inside Capacitor Android directly to `Directory.Documents` using `@capacitor/filesystem` (UTF-8 for text/JSON/CSV, base64 for binary PDF/ZIP), showing the saved `Documents/<filename>` confirmation with an optional **Share / Open** button via `@capacitor/share` while keeping the browser `<a download>` fallback and existing Share path intact.
 
 ### v1.4.3
 - **Regimen-Integrated Reminders & Interval Timers:** Consolidated reminder schedules and interval timers directly into **Saved Active Regimen** cards—supporting multiple scheduled times and interval timers per medication under one unified cadence selection (**Daily**, **Weekdays**, **Weekends**, **Every X Days**, and **Every X Hours**), with duplicate terms like **Daily** and **Every 24h** consolidated.
@@ -15,9 +21,9 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Download & Install
 
-- **Android (Direct APK):** Download the latest release APK (`v1.4.3`) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
+- **Android (Direct APK):** Download the latest release APK (`v1.4.4`) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
 - **iPhone / iPad (Free Offline App):** Open `lunatide-studio.github.io/interval_log` in Safari, tap the **Share** button, and select **Add to Home Screen** for full-screen offline use with on-device AES-256-GCM encryption.
-- **Upgrading from v1.2.1 or earlier (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so updates install in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Vault Backup**, uninstall the old version, install `v1.4.3`, and restore your backup file.
+- **Upgrading from v1.2.1 or earlier (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so updates install in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Vault Backup**, uninstall the old version, install `v1.4.4`, and restore your backup file.
 
 ## Core Purpose & Philosophy
 
@@ -28,7 +34,7 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Release Metadata
 
-- **Current Version:** `v1.4.3`
+- **Current Version:** `v1.4.4` (`versionCode` `10404`)
 - **Package Name:** `interval-log` (`com.intervallog.app`)
 - **Repository:** [https://github.com/Lunatide-Studio/interval_log](https://github.com/Lunatide-Studio/interval_log)
 
@@ -39,3 +45,14 @@ npm install
 npm run dev
 npx tsc --noEmit && npm run build
 ```
+
+### Android APK Sync (Capacitor)
+
+When building the Android APK wrapper after updating web assets or Capacitor plugins (`@capacitor/filesystem`, `@capacitor/share`, `@capacitor/local-notifications`), ensure `android/app/build.gradle` sets `versionCode 10404` and `versionName "1.4.4"`, then run:
+
+```bash
+npm run build
+npx cap sync android
+```
+
+Android 13+ (`POST_NOTIFICATIONS`) permission is requested automatically when testing or enabling discreet lock-screen alerts. Alerts are delivered on the `interval_log_discreet_alerts` channel (`Discreet Check-ins`, default system sound, no bundled audio files) with generic text only.

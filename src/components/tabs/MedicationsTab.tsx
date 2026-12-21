@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Bell,
   Bookmark,
@@ -451,6 +452,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   onBulkLogDoses,
   visibility = DEFAULT_FEATURE_VISIBILITY.meds,
 }) => {
+  const prefersReducedMotion = useReducedMotion();
   const todayISO = formatLocalDateISO(new Date());
   const [query, setQuery] = useState('');
   const [selectedName, setSelectedName] = useState('');
@@ -486,7 +488,6 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [regimenEditIntervalDays, setRegimenEditIntervalDays] = useState('14');
   const [regimenEditCycleDays, setRegimenEditCycleDays] = useState('');
   const [regimenEditError, setRegimenEditError] = useState<string | null>(null);
-  const [regimenDailyTime, setRegimenDailyTime] = useState('');
   const [regimenLogQuantities, setRegimenLogQuantities] = useState<Record<string, string>>({});
   const [regimenLogTimes, setRegimenLogTimes] = useState<Record<string, string>>({});
   const [quickDropdownKey, setQuickDropdownKey] = useState<string>('');
@@ -497,8 +498,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [quickLogConfirmation, setQuickLogConfirmation] = useState<DoseLogConfirmation | null>(null);
 
   // Uniform accordion expansion state matching PainPelvicTab
+  const [quickLogExpanded, setQuickLogExpanded] = useState<boolean>(true);
   const [loggedDosesExpanded, setLoggedDosesExpanded] = useState<boolean>(true);
-  const [regimenExpanded, setRegimenExpanded] = useState<boolean>(reminders.length > 0);
+  const [regimenExpanded, setRegimenExpanded] = useState<boolean>(
+    savedRegimen.length > 0 || reminders.length > 0
+  );
   const [logMedExpanded, setLogMedExpanded] = useState<boolean>(false);
   const [discreetLockExpanded, setDiscreetLockExpanded] = useState<boolean>(false);
 
@@ -517,6 +521,20 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const [inlineStartTime, setInlineStartTime] = useState('');
   const [inlineLabel, setInlineLabel] = useState('');
   const [inlineScheduleError, setInlineScheduleError] = useState<string | null>(null);
+
+  // Inline Edit Schedule states for existing schedule chips
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
+  const [editScheduleCadence, setEditScheduleCadence] =
+    useState<UnifiedReminderCadence>('daily');
+  const [editScheduleTime, setEditScheduleTime] = useState('09:00');
+  const [editScheduleIntervalDays, setEditScheduleIntervalDays] = useState('2');
+  const [editScheduleAnchorDate, setEditScheduleAnchorDate] = useState(todayISO);
+  const [editScheduleIntervalHours, setEditScheduleIntervalHours] = useState('6');
+  const [editScheduleIntervalMinutes, setEditScheduleIntervalMinutes] = useState('0');
+  const [editScheduleEnabled, setEditScheduleEnabled] = useState<boolean>(true);
+  const [editScheduleLabel, setEditScheduleLabel] = useState('');
+  const [editScheduleResetTimer, setEditScheduleResetTimer] = useState<boolean>(false);
+  const [editScheduleError, setEditScheduleError] = useState<string | null>(null);
 
   // Bulk Log Doses modal states
   const [showBulkLogModal, setShowBulkLogModal] = useState(false);
@@ -948,6 +966,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       setInlineScheduleRegimenId(null);
       return;
     }
+    if (editingRegimenId !== null) {
+      cancelEditingRegimenItem();
+    }
+    if (editingScheduleId !== null) {
+      setEditingScheduleId(null);
+      setEditScheduleError(null);
+    }
+    setRegimenExpanded(true);
     setInlineScheduleRegimenId(item.id);
     setInlineLabel('');
     setInlineStartTime('');
@@ -1448,6 +1474,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       item.intervalDays && item.intervalDays > 0 ? String(item.intervalDays) : '14'
     );
     setRegimenEditCycleDays(item.cycleDays ?? '');
+    if (inlineScheduleRegimenId !== null) {
+      setInlineScheduleRegimenId(null);
+      setInlineScheduleError(null);
+    }
     setRegimenEditError(null);
     setRegimenExpanded(true);
   };
@@ -1576,7 +1606,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       return;
     }
 
-    const timestamp = buildOptionalDoseTimestamp(selectedDate, regimenDailyTime);
+    const timestamp = buildOptionalDoseTimestamp(selectedDate);
     const toAdd: LoggedMedication[] = [];
     const loggedMatchTargets: DoseTimerMatchTarget[] = [];
     for (const item of dailyItems) {
@@ -1634,16 +1664,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     }
 
     onChangeMedications([...normalizedSelectedDateMeds, ...toAdd]);
-    const formattedTime = formatDoseTime12h(timestamp);
     const confirmation = buildDoseLogConfirmation(
-      `Logged ${toAdd.length} daily treatment${toAdd.length > 1 ? 's' : ''}${
-        formattedTime ? ` at ${formattedTime}` : ''
-      } for ${selectedDate}.`,
+      `Logged ${toAdd.length} daily treatment${toAdd.length > 1 ? 's' : ''} for ${selectedDate}.`,
       loggedMatchTargets
     );
     setRegimenNotice(confirmation);
     setQuickLogConfirmation(confirmation);
-    setRegimenDailyTime('');
   };
 
   const buildValidatedReminder = (draft: {
@@ -1881,6 +1907,269 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setInlineStartTime('');
   };
 
+  const cancelEditingSchedule = () => {
+    setEditingScheduleId(null);
+    setEditScheduleResetTimer(false);
+    setEditScheduleError(null);
+  };
+
+  const startEditingSchedule = (rem: MedicationReminder, item: SavedRegimenItem) => {
+    if (editingScheduleId === rem.id) {
+      cancelEditingSchedule();
+      return;
+    }
+    if (editingRegimenId !== null) {
+      cancelEditingRegimenItem();
+    }
+    if (inlineScheduleRegimenId !== null) {
+      setInlineScheduleRegimenId(null);
+      setInlineScheduleError(null);
+    }
+    setEditScheduleError(null);
+    setEditScheduleResetTimer(false);
+    setEditingScheduleId(rem.id);
+    setEditScheduleEnabled(rem.enabled);
+
+    const mode = resolveReminderScheduleMode(rem);
+    const rule = resolveReminderRepeatRule(rem);
+    if (mode === 'interval') {
+      const totalMins = Math.max(1, Math.round(rem.intervalMinutes ?? 360));
+      setEditScheduleCadence('interval_hours');
+      setEditScheduleIntervalHours(String(Math.floor(totalMins / 60)));
+      setEditScheduleIntervalMinutes(String(totalMins % 60));
+      setEditScheduleTime(rem.time || '09:00');
+      setEditScheduleIntervalDays('2');
+      setEditScheduleAnchorDate(todayISO);
+    } else if (rule === 'interval_days') {
+      setEditScheduleCadence('interval_days');
+      setEditScheduleTime(rem.time || '09:00');
+      setEditScheduleIntervalDays(
+        String(Math.max(1, Math.round(rem.repeatIntervalDays ?? 2)))
+      );
+      setEditScheduleAnchorDate(
+        rem.repeatAnchorDate && /^\d{4}-\d{2}-\d{2}$/.test(rem.repeatAnchorDate)
+          ? rem.repeatAnchorDate
+          : todayISO
+      );
+      setEditScheduleIntervalHours('6');
+      setEditScheduleIntervalMinutes('0');
+    } else {
+      setEditScheduleCadence(
+        rule === 'weekdays' || rule === 'weekends' ? rule : 'daily'
+      );
+      setEditScheduleTime(rem.time || '09:00');
+      setEditScheduleIntervalDays('2');
+      setEditScheduleAnchorDate(todayISO);
+      setEditScheduleIntervalHours('6');
+      setEditScheduleIntervalMinutes('0');
+    }
+
+    const scheduleLabel = formatReminderRepeatRuleLabel(rem);
+    const isDefaultLabel =
+      rem.label.trim().toLowerCase() === item.name.trim().toLowerCase() ||
+      rem.label.trim().toLowerCase() ===
+        `${item.name.trim()} (${scheduleLabel})`.toLowerCase();
+    setEditScheduleLabel(isDefaultLabel ? '' : rem.label);
+  };
+
+  const handleSaveEditedSchedule = (
+    rem: MedicationReminder,
+    item: SavedRegimenItem,
+    regimenCandidateKey: string
+  ) => {
+    setEditScheduleError(null);
+    const previousMode = resolveReminderScheduleMode(rem);
+    const preservedRegimenId = rem.regimenId?.trim() || item.id;
+    const preservedMedName = rem.medicationName?.trim() || item.name.trim();
+    const preservedMedKey = rem.medicationKey?.trim() || regimenCandidateKey;
+    const linkKey = (preservedRegimenId || preservedMedKey || preservedMedName || '')
+      .trim()
+      .toLowerCase();
+
+    let updatedReminder: MedicationReminder;
+    let summaryText: string;
+
+    if (editScheduleCadence === 'interval_hours') {
+      const parsedHours = Number.parseInt(editScheduleIntervalHours.trim() || '0', 10);
+      const parsedMins = Number.parseInt(editScheduleIntervalMinutes.trim() || '0', 10);
+      if (
+        !Number.isFinite(parsedHours) ||
+        !Number.isFinite(parsedMins) ||
+        parsedHours < 0 ||
+        parsedMins < 0
+      ) {
+        setEditScheduleError('Enter valid non-negative hours and minutes.');
+        return;
+      }
+      const totalMinutes = parsedHours * 60 + parsedMins;
+      if (totalMinutes < 1 || totalMinutes > 10080) {
+        setEditScheduleError(
+          'Enter an interval between 1 minute and 7 days (168 hours).'
+        );
+        return;
+      }
+
+      const intervalLabel = formatIntervalDurationLabel(totalMinutes);
+      const normalizedLabel =
+        editScheduleLabel.trim() || `${preservedMedName} (${intervalLabel})`;
+
+      const duplicateExists = reminders.some((r) => {
+        if (r.id === rem.id) return false;
+        const existingLinkKey = (
+          r.regimenId ||
+          r.medicationKey ||
+          r.medicationName ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
+        return (
+          resolveReminderScheduleMode(r) === 'interval' &&
+          r.intervalMinutes === totalMinutes &&
+          r.label.trim().toLowerCase() === normalizedLabel.toLowerCase() &&
+          existingLinkKey === linkKey
+        );
+      });
+      if (duplicateExists) {
+        setEditScheduleError(
+          'Another interval timer with this duration and label already exists.'
+        );
+        return;
+      }
+
+      const shouldResetAnchor =
+        previousMode !== 'interval' ||
+        editScheduleResetTimer ||
+        typeof rem.anchorTimestampMs !== 'number';
+      const anchorTimestampMs = shouldResetAnchor
+        ? Date.now()
+        : rem.anchorTimestampMs!;
+      const nextDueTime =
+        formatDoseTime24h(
+          new Date(anchorTimestampMs + totalMinutes * 60_000).toISOString()
+        ) ||
+        rem.time ||
+        '09:00';
+
+      updatedReminder = {
+        ...rem,
+        id: rem.id,
+        notificationId: rem.notificationId,
+        regimenId: preservedRegimenId,
+        medicationName: preservedMedName,
+        medicationKey: preservedMedKey,
+        scheduleMode: 'interval',
+        intervalMinutes: totalMinutes,
+        anchorTimestampMs,
+        time: nextDueTime,
+        label: normalizedLabel,
+        enabled: editScheduleEnabled,
+        repeatRule: undefined,
+        repeatIntervalDays: undefined,
+        repeatAnchorDate: undefined,
+        snoozedUntilMs: shouldResetAnchor ? undefined : rem.snoozedUntilMs,
+        lastTriggeredMs: shouldResetAnchor ? undefined : rem.lastTriggeredMs,
+      };
+      summaryText = `${intervalLabel}${editScheduleEnabled ? '' : ' · Paused'}`;
+    } else {
+      const parsedClock = parseHHMM(editScheduleTime);
+      if (!parsedClock) {
+        setEditScheduleError('Choose a valid clock time.');
+        return;
+      }
+
+      let repeatIntervalDays: number | undefined;
+      let repeatAnchorDate: string | undefined;
+      if (editScheduleCadence === 'interval_days') {
+        const parsedDays = Number.parseInt(editScheduleIntervalDays.trim(), 10);
+        if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+          setEditScheduleError('Enter a day interval between 1 and 365.');
+          return;
+        }
+        repeatIntervalDays = parsedDays;
+        repeatAnchorDate = /^\d{4}-\d{2}-\d{2}$/.test(editScheduleAnchorDate)
+          ? editScheduleAnchorDate
+          : todayISO;
+      }
+
+      const resolvedRepeatRule: ReminderRepeatRule =
+        editScheduleCadence === 'interval_days' && repeatIntervalDays === 1
+          ? 'daily'
+          : editScheduleCadence;
+      if (resolvedRepeatRule === 'daily') {
+        repeatIntervalDays = undefined;
+        repeatAnchorDate = undefined;
+      }
+
+      const normalizedLabel = editScheduleLabel.trim() || preservedMedName || 'Daily Dose';
+      const time = `${String(parsedClock.hours).padStart(2, '0')}:${String(
+        parsedClock.minutes
+      ).padStart(2, '0')}`;
+
+      const duplicateExists = reminders.some((r) => {
+        if (r.id === rem.id) return false;
+        const existingLinkKey = (
+          r.regimenId ||
+          r.medicationKey ||
+          r.medicationName ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
+        return (
+          resolveReminderScheduleMode(r) === 'fixed_time' &&
+          resolveReminderRepeatRule(r) === resolvedRepeatRule &&
+          (resolvedRepeatRule !== 'interval_days' ||
+            Math.max(1, Math.round(r.repeatIntervalDays ?? 2)) === repeatIntervalDays) &&
+          r.time.trim() === time &&
+          r.label.trim().toLowerCase() === normalizedLabel.toLowerCase() &&
+          existingLinkKey === linkKey
+        );
+      });
+      if (duplicateExists) {
+        setEditScheduleError(
+          'Another reminder already exists for this time and schedule.'
+        );
+        return;
+      }
+
+      const switchedFromInterval = previousMode === 'interval';
+      updatedReminder = {
+        ...rem,
+        id: rem.id,
+        notificationId: rem.notificationId,
+        regimenId: preservedRegimenId,
+        medicationName: preservedMedName,
+        medicationKey: preservedMedKey,
+        scheduleMode: 'fixed_time',
+        time,
+        label: normalizedLabel,
+        enabled: editScheduleEnabled,
+        repeatRule: resolvedRepeatRule,
+        repeatIntervalDays,
+        repeatAnchorDate,
+        intervalMinutes: undefined,
+        anchorTimestampMs: undefined,
+        snoozedUntilMs: switchedFromInterval ? undefined : rem.snoozedUntilMs,
+        lastTriggeredMs: switchedFromInterval ? undefined : rem.lastTriggeredMs,
+      };
+      summaryText = `${time} · ${formatReminderRepeatRuleLabel(updatedReminder)}${
+        editScheduleEnabled ? '' : ' · Paused'
+      }`;
+    }
+
+    const nextReminders = reminders.map((r) => (r.id === rem.id ? updatedReminder : r));
+    onChangeReminders(nextReminders);
+    void notificationService.syncScheduledReminders(
+      nextReminders,
+      discreetNotificationText
+    );
+    setRegimenNotice({
+      message: `Updated schedule for ${item.name} (${summaryText}).`,
+    });
+    cancelEditingSchedule();
+  };
+
   const handleToggleReminder = (id: string) => {
     onChangeReminders(
       reminders.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r))
@@ -1923,19 +2212,23 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   };
 
   const handleRemoveReminder = (id: string) => {
+    if (editingScheduleId === id) {
+      cancelEditingSchedule();
+    }
     onChangeReminders(reminders.filter((r) => r.id !== id));
   };
 
   const handleTestDiscreetAlert = async () => {
+    const body = discreetNotificationText.trim() || DEFAULT_DISCREET_NOTIFICATION_TEXT;
     const perm = await notificationService.requestPermission();
-    notificationService.triggerDiscreetBrowserAlert(discreetNotificationText);
-    if (perm === 'granted') {
-      setNotifStatus(
-        `Sent discreet alert: "${discreetNotificationText.trim() || DEFAULT_DISCREET_NOTIFICATION_TEXT}"`
-      );
+    const delivery = await notificationService.triggerDiscreetBrowserAlert(body);
+    if (delivery === 'native') {
+      setNotifStatus(`Scheduled discreet Android lock-screen alert: "${body}"`);
+    } else if (perm === 'granted') {
+      setNotifStatus(`Sent discreet alert: "${body}"`);
     } else {
       setNotifStatus(
-        `In-app alert active. Lock-screen preview: "${discreetNotificationText.trim() || DEFAULT_DISCREET_NOTIFICATION_TEXT}"`
+        `In-app alert active. Lock-screen preview: "${body}"`
       );
     }
   };
@@ -2246,11 +2539,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   };
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-4 min-w-0 w-full">
       {/* 1. Quick-Log Dose (1-Tap) & Timestamped Doses */}
-      <section className="card-surface rounded-2xl p-4 space-y-3.5">
-        <div className="flex flex-wrap items-start justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <section className="card-surface rounded-2xl overflow-hidden min-w-0">
+        <button
+          type="button"
+          onClick={() => setQuickLogExpanded((prev) => !prev)}
+          aria-expanded={quickLogExpanded}
+          className="w-full min-h-[56px] px-4 py-3.5 flex items-center justify-between gap-3 text-left min-w-0"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <div
               className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0"
               style={{
@@ -2261,14 +2559,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             >
               <Zap className="w-4 h-4" />
             </div>
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)] break-words">
                   Quick-Log Dose (1-Tap)
                 </h3>
                 {normalizedSelectedDateMeds.length > 0 && (
                   <span
-                    className="px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums"
+                    className="px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums shrink-0"
                     style={{
                       backgroundColor: 'var(--accent-soft-bg)',
                       color: 'var(--accent-text)',
@@ -2279,28 +2577,37 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   </span>
                 )}
               </div>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+              <p className="text-xs text-[var(--text-muted)] mt-0.5 break-words">
                 Enter time and/or quantity if desired, then tap to log for {selectedDate}
               </p>
             </div>
           </div>
-
-          {onBulkLogDoses && (
-            <button
-              type="button"
-              onClick={openBulkLogModal}
-              className="min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center gap-1.5 shrink-0 active:scale-[0.98] transition-transform"
-              style={{
-                backgroundColor: 'var(--accent-soft-bg)',
-                color: 'var(--accent-text)',
-                border: '1px solid var(--accent-border)',
-              }}
-            >
-              <CalendarRange className="w-4 h-4 shrink-0" />
-              <span>Bulk Log Doses</span>
-            </button>
+          {quickLogExpanded ? (
+            <ChevronUp className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
+          ) : (
+            <ChevronDown className="w-5 h-5 text-[var(--text-muted)] shrink-0" />
           )}
-        </div>
+        </button>
+
+        {quickLogExpanded && (
+          <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3.5 min-w-0">
+            {onBulkLogDoses && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={openBulkLogModal}
+                  className="w-full sm:w-auto min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform"
+                  style={{
+                    backgroundColor: 'var(--accent-soft-bg)',
+                    color: 'var(--accent-text)',
+                    border: '1px solid var(--accent-border)',
+                  }}
+                >
+                  <CalendarRange className="w-4 h-4 shrink-0" />
+                  <span>Bulk Log Doses</span>
+                </button>
+              </div>
+            )}
 
         {/* Time Since Last Dose Indicator */}
         {lastTakenDose && (
@@ -2332,30 +2639,32 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
           <div
             role="status"
             aria-live="polite"
-            className="rounded-xl px-3 py-2.5 flex flex-col gap-2 border text-xs"
+            className="rounded-xl px-3 py-2.5 flex flex-col gap-2 border text-xs min-w-0 overflow-hidden"
             style={{
               backgroundColor: 'var(--accent-soft-bg)',
               borderColor: 'var(--accent-primary)',
               color: 'var(--accent-text)',
             }}
           >
-            <div className="flex items-start justify-between gap-2">
-              <div className="flex items-start gap-2 min-w-0 font-semibold">
+            <div className="flex items-start justify-between gap-2 min-w-0">
+              <div className="flex items-start gap-2 min-w-0 flex-1 font-semibold">
                 <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                <span className="leading-snug">{quickLogConfirmation.message}</span>
+                <span className="leading-snug min-w-0 break-words">
+                  {quickLogConfirmation.message}
+                </span>
               </div>
               <button
                 type="button"
                 onClick={() => setQuickLogConfirmation(null)}
                 aria-label="Dismiss confirmation"
-                className="min-h-[36px] min-w-[36px] -my-1.5 -mr-1.5 rounded-lg flex items-center justify-center text-[var(--accent-text)] opacity-75 hover:opacity-100 shrink-0"
+                className="min-h-[44px] min-w-[44px] -my-2 -mr-2 rounded-lg flex items-center justify-center text-[var(--accent-text)] opacity-75 hover:opacity-100 shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             {quickLogConfirmation.matchingTimer && (
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--accent-border)]">
-                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--accent-border)] min-w-0">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)] min-w-0 flex-1 basis-[180px] break-words">
                   Matching active timer: {quickLogConfirmation.matchingTimer.label} (
                   {quickLogConfirmation.matchingTimer.scheduleLabel}
                   {quickLogConfirmation.matchingTimer.isOverdue ? ' · overdue' : ''})
@@ -2368,11 +2677,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       'quick'
                     )
                   }
-                  className="min-h-[44px] px-3 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 active:scale-[0.98] transition-transform"
+                  className="w-full sm:w-auto max-w-full min-w-0 min-h-[44px] px-3 rounded-xl text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform"
                   style={{ backgroundColor: 'var(--accent-primary)' }}
                 >
                   <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                  <span>Restart &ldquo;{quickLogConfirmation.matchingTimer.label}&rdquo; Now</span>
+                  <span className="min-w-0 truncate">
+                    Restart &ldquo;{quickLogConfirmation.matchingTimer.label}&rdquo; Now
+                  </span>
                 </button>
               </div>
             )}
@@ -2413,7 +2724,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               return (
                 <div
                   key={cand.key}
-                  className="w-full sm:w-auto sm:flex-1 sm:min-w-[270px] rounded-xl border flex flex-col overflow-hidden"
+                  className="w-full min-w-0 max-w-full sm:w-auto sm:flex-1 sm:min-w-[260px] rounded-xl border flex flex-col overflow-hidden card-interactive"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--accent-border)',
@@ -2482,8 +2793,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       <X className="w-4 h-4" />
                     </button>
                   </div>
-                  <div className="px-2.5 py-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
+                  <div className="px-2.5 py-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] flex flex-wrap items-center justify-between gap-2 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1 sm:flex-initial">
                       <label
                         htmlFor={`quick-time-${cand.key}`}
                         className="text-[10px] font-semibold text-[var(--text-muted)] shrink-0"
@@ -2502,10 +2813,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             [cand.key]: e.target.value,
                           }))
                         }
-                        className="min-h-[36px] px-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
+                        className="min-h-[36px] min-w-0 w-full sm:w-auto max-w-full px-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
                       />
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <label
                         htmlFor={`quick-qty-${cand.key}`}
                         className="text-[10px] font-semibold text-[var(--text-muted)] select-none"
@@ -2540,12 +2851,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
         {/* Compact Dropdown Selector for Existing Medications */}
         {allExistingCandidates.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+          <div className="flex flex-wrap items-center gap-2 pt-1 min-w-0">
             <select
               aria-label="Select existing treatment to quick-log"
               value={quickDropdownKey}
               onChange={(e) => setQuickDropdownKey(e.target.value)}
-              className="flex-1 min-w-[160px] min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)]"
+              className="w-full sm:flex-1 sm:min-w-[180px] min-w-0 max-w-full min-h-[44px] px-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)] truncate"
             >
               {allExistingCandidates.map((c) => {
                 const badge = getCandidateBadgeLabel(c);
@@ -2558,11 +2869,11 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                 );
               })}
             </select>
-            <div className="flex flex-wrap items-center gap-2 shrink-0 ml-auto">
-              <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
+              <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] min-w-0 flex-1 sm:flex-initial">
                 <label
                   htmlFor="quick-dropdown-time"
-                  className="text-[11px] font-semibold text-[var(--text-muted)]"
+                  className="text-[11px] font-semibold text-[var(--text-muted)] shrink-0"
                 >
                   Time
                 </label>
@@ -2572,13 +2883,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   aria-label="Time to quick-log"
                   value={quickDropdownTime}
                   onChange={(e) => setQuickDropdownTime(e.target.value)}
-                  className="min-h-[36px] px-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
+                  className="min-h-[36px] min-w-0 w-full sm:w-auto max-w-full px-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
                 />
               </div>
-              <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+              <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] shrink-0">
                 <label
                   htmlFor="quick-dropdown-qty"
-                  className="text-[11px] font-semibold text-[var(--text-muted)]"
+                  className="text-[11px] font-semibold text-[var(--text-muted)] shrink-0"
                 >
                   Qty
                 </label>
@@ -2608,7 +2919,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   setQuickDropdownQuantity('');
                   setQuickDropdownTime('');
                 }}
-                className="min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold shrink-0 whitespace-nowrap disabled:opacity-45 active:scale-[0.98] transition-transform"
+                className="w-full sm:w-auto min-h-[44px] px-3.5 rounded-xl text-white text-xs font-semibold whitespace-nowrap disabled:opacity-45 active:scale-[0.98] transition-transform"
                 style={{ backgroundColor: 'var(--accent-primary)' }}
               >
                 Log Dose
@@ -2693,12 +3004,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       {dailyTotals.map((row) => (
                         <div
                           key={row.key}
-                          className="flex items-center justify-between gap-2 text-xs tabular-nums"
+                          className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-xs tabular-nums min-w-0"
                         >
-                          <span className="font-medium text-[var(--text-primary)] truncate">
+                          <span className="font-medium text-[var(--text-primary)] truncate min-w-0 max-w-full">
                             {row.name}
                           </span>
-                          <span className="font-semibold text-[var(--accent-text)] shrink-0">
+                          <span className="font-semibold text-[var(--accent-text)] min-w-0 break-words">
                             {row.totalDoseLabel ? `${row.totalDoseLabel} · ` : ''}
                             {row.totalQuantity !== null
                               ? `Qty ${formatQuantityNumber(row.totalQuantity)} · `
@@ -2757,12 +3068,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               return (
                 <div
                   key={m.id}
-                  className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5"
+                  className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2.5 min-w-0 overflow-hidden card-interactive"
                 >
-                  <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start justify-between gap-2 min-w-0">
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <p className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        <p className="text-sm font-semibold text-[var(--text-primary)] break-words min-w-0 max-w-full">
                           {m.name}
                         </p>
                         <span
@@ -2801,7 +3112,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             );
                           }
                         }}
-                        className="text-left text-xs text-[var(--text-muted)] tabular-nums mt-0.5 hover:text-[var(--accent-text)] transition-colors"
+                        className="text-left text-xs text-[var(--text-muted)] tabular-nums mt-0.5 hover:text-[var(--accent-text)] transition-colors break-words min-w-0 max-w-full"
                       >
                         <span className="underline decoration-dotted underline-offset-2">
                           {formattedDose ? formattedDose : 'Edit dose & qty'}
@@ -2992,14 +3303,14 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     >
                       Dose Date &amp; Time
                     </label>
-                    <div className="flex items-center gap-1.5 flex-1 min-w-[200px] justify-end">
+                    <div className="flex items-center gap-1.5 w-full sm:w-auto sm:flex-1 sm:min-w-[200px] min-w-0 justify-end">
                       <input
                         id={`dose-dt-${m.id}`}
                         type="datetime-local"
                         aria-label={`Dose date and time for ${m.name}`}
                         value={dateTimeLocal}
                         onChange={(e) => handleCustomDoseDateTimeChange(m.id, e.target.value)}
-                        className="min-h-[40px] flex-1 max-w-full px-2.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)] tabular-nums"
+                        className="min-h-[40px] flex-1 min-w-0 max-w-full px-2.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium text-[var(--text-primary)] tabular-nums"
                       />
                       {m.timestamp && (
                         <button
@@ -3088,11 +3399,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
             })}
           </div>
         )}
+          </div>
+        )}
       </section>
 
       {/* 2. Saved Active Regimen Accordion */}
       {visibility.savedRegimen && (
-        <section className="card-surface rounded-2xl overflow-hidden">
+        <section className="card-surface rounded-2xl overflow-hidden min-w-0">
         <button
           type="button"
           onClick={() => setRegimenExpanded((prev) => !prev)}
@@ -3125,7 +3438,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                 >
                   {savedRegimen.length} pinned
                 </span>
-                {visibility.reminders && nextReminderSummary && (
+                {nextReminderSummary && (
                   <span
                     className="px-2 py-0.5 rounded-lg text-[11px] font-semibold tabular-nums"
                     style={
@@ -3162,38 +3475,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
 
         {regimenExpanded && (
           <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="flex items-center gap-1.5 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
-                <label
-                  htmlFor="regimen-daily-time"
-                  className="text-[11px] font-semibold text-[var(--text-muted)] shrink-0"
-                >
-                  Time
-                </label>
-                <input
-                  id="regimen-daily-time"
-                  type="time"
-                  aria-label="Optional dose time for Log All Daily Treatments"
-                  value={regimenDailyTime}
-                  onChange={(e) => setRegimenDailyTime(e.target.value)}
-                  className="min-h-[36px] px-1 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
-                />
-                {regimenDailyTime && (
-                  <button
-                    type="button"
-                    onClick={() => setRegimenDailyTime('')}
-                    aria-label="Clear Log All Daily time"
-                    className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
+            <div>
               <button
                 type="button"
                 onClick={handleLogAllDailyRegimen}
                 disabled={dailySavedCount === 0}
-                className="flex-1 min-w-[180px] min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-45 active:scale-[0.99] transition-transform"
+                className="w-full min-h-[44px] px-4 rounded-xl text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-45 active:scale-[0.99] transition-transform"
                 style={{ backgroundColor: 'var(--accent-primary)' }}
               >
                 <Check className="w-4 h-4 shrink-0" />
@@ -3205,26 +3492,28 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
               <div
                 role="status"
                 aria-live="polite"
-                className="text-xs font-medium text-[var(--accent-text)] rounded-xl px-3 py-2.5 border space-y-2"
+                className="text-xs font-medium text-[var(--accent-text)] rounded-xl px-3 py-2.5 border space-y-2 min-w-0 overflow-hidden"
                 style={{
                   backgroundColor: 'var(--accent-soft-bg)',
                   borderColor: 'var(--accent-border)',
                 }}
               >
-                <div className="flex items-start justify-between gap-2">
-                  <p className="leading-snug">{regimenNotice.message}</p>
+                <div className="flex items-start justify-between gap-2 min-w-0">
+                  <p className="leading-snug min-w-0 flex-1 break-words">
+                    {regimenNotice.message}
+                  </p>
                   <button
                     type="button"
                     onClick={() => setRegimenNotice(null)}
                     aria-label="Dismiss regimen notice"
-                    className="min-h-[36px] min-w-[36px] -my-1.5 -mr-1.5 rounded-lg flex items-center justify-center text-[var(--accent-text)] opacity-75 hover:opacity-100 shrink-0"
+                    className="min-h-[44px] min-w-[44px] -my-2 -mr-2 rounded-lg flex items-center justify-center text-[var(--accent-text)] opacity-75 hover:opacity-100 shrink-0"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 </div>
                 {regimenNotice.matchingTimer && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--accent-border)]">
-                    <span className="text-[11px] text-[var(--text-secondary)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--accent-border)] min-w-0">
+                    <span className="text-[11px] text-[var(--text-secondary)] min-w-0 flex-1 basis-[180px] break-words">
                       Matching active timer: {regimenNotice.matchingTimer.label} (
                       {regimenNotice.matchingTimer.scheduleLabel}
                       {regimenNotice.matchingTimer.isOverdue ? ' · overdue' : ''})
@@ -3237,26 +3526,45 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                           'regimen'
                         )
                       }
-                      className="min-h-[44px] px-3 rounded-xl text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 active:scale-[0.98] transition-transform"
+                      className="w-full sm:w-auto max-w-full min-w-0 min-h-[44px] px-3 rounded-xl text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 active:scale-[0.98] transition-transform"
                       style={{ backgroundColor: 'var(--accent-primary)' }}
                     >
                       <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                      <span>Restart &ldquo;{regimenNotice.matchingTimer.label}&rdquo; Now</span>
+                      <span className="min-w-0 truncate">
+                        Restart &ldquo;{regimenNotice.matchingTimer.label}&rdquo; Now
+                      </span>
                     </button>
                   </div>
                 )}
               </div>
             )}
 
-            {savedRegimen.length === 0 ? (
-              <div className="rounded-xl p-3 bg-[var(--bg-subtle)] text-xs text-[var(--text-muted)]">
-                No pinned treatments yet. Add a medication, supplement, or infusion below and tap{' '}
-                <span className="font-semibold text-[var(--text-primary)]">Pin to Regimen</span> to
-                save it for one-tap logging.
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2">
-                {savedRegimen.map((item) => {
+            <div className="flex flex-col gap-2 min-w-0">
+              <AnimatePresence initial={false}>
+                {savedRegimen.length === 0 ? (
+                  <motion.div
+                    key="regimen-empty"
+                    layout={!prefersReducedMotion}
+                    initial={prefersReducedMotion ? false : { opacity: 0, y: -6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={
+                      prefersReducedMotion
+                        ? { opacity: 0, transition: { duration: 0 } }
+                        : { opacity: 0, y: -6, transition: { duration: 0.16, ease: 'easeIn' } }
+                    }
+                    transition={
+                      prefersReducedMotion
+                        ? { duration: 0 }
+                        : { duration: 0.2, ease: [0.22, 1, 0.36, 1] }
+                    }
+                    className="rounded-xl p-3 bg-[var(--bg-subtle)] text-xs text-[var(--text-muted)]"
+                  >
+                    No pinned treatments yet. Add a medication, supplement, or infusion below and tap{' '}
+                    <span className="font-semibold text-[var(--text-primary)]">Pin to Regimen</span> to
+                    save it for one-tap logging.
+                  </motion.div>
+                ) : (
+                  savedRegimen.map((item) => {
                   const category = resolveTreatmentCategory({
                     category: item.category,
                     regimenType: item.regimenType,
@@ -3317,54 +3625,101 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   const linkedRemindersCount = linkedReminders.length;
                   const isAddingInlineSchedule = inlineScheduleRegimenId === item.id;
                   return (
-                    <div
+                    <motion.div
                       key={item.id}
-                      className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--accent-border)] overflow-hidden"
+                      layout={!prefersReducedMotion}
+                      initial={
+                        prefersReducedMotion
+                          ? false
+                          : { opacity: 0, y: -10, scale: 0.98 }
+                      }
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={
+                        prefersReducedMotion
+                          ? { opacity: 0, transition: { duration: 0 } }
+                          : {
+                              opacity: 0,
+                              y: -8,
+                              scale: 0.97,
+                              transition: { duration: 0.18, ease: 'easeIn' },
+                            }
+                      }
+                      whileHover={
+                        prefersReducedMotion ? undefined : { y: -1.5, scale: 1.005 }
+                      }
+                      whileTap={prefersReducedMotion ? undefined : { scale: 0.994 }}
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0 }
+                          : { duration: 0.24, ease: [0.22, 1, 0.36, 1] }
+                      }
+                      className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--accent-border)] overflow-hidden min-w-0 card-elevate"
                     >
-                      <div className="p-2.5 pl-3 flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-[140px] flex-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                              {item.name}
-                            </p>
-                            <span
-                              className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
-                              style={{
-                                backgroundColor: 'var(--accent-soft-bg)',
-                                color: 'var(--accent-text)',
-                              }}
-                            >
-                              {badge}
-                            </span>
-                            {visibility.reminders && linkedRemindersCount > 0 && (
+                      <div className="p-3 space-y-2.5 min-w-0">
+                        <div className="flex items-start justify-between gap-2 min-w-0">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                              <p className="text-xs font-semibold text-[var(--text-primary)] break-words min-w-0 max-w-full">
+                                {item.name}
+                              </p>
                               <span
-                                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums inline-flex items-center gap-1"
+                                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
                                 style={{
-                                  backgroundColor: 'var(--bg-subtle)',
-                                  color: 'var(--text-secondary)',
-                                  border: '1px solid var(--border-hairline)',
+                                  backgroundColor: 'var(--accent-soft-bg)',
+                                  color: 'var(--accent-text)',
                                 }}
-                                title={`${linkedRemindersCount} scheduled ${
-                                  linkedRemindersCount === 1 ? 'reminder' : 'reminders'
-                                } linked`}
                               >
-                                <Bell className="w-2.5 h-2.5 shrink-0 text-[var(--accent-text)]" />
-                                <span>
-                                  {linkedRemindersCount}{' '}
-                                  {linkedRemindersCount === 1 ? 'schedule' : 'schedules'}
-                                </span>
+                                {badge}
                               </span>
-                            )}
+                              {linkedRemindersCount > 0 && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums inline-flex items-center gap-1 shrink-0"
+                                  style={{
+                                    backgroundColor: 'var(--bg-subtle)',
+                                    color: 'var(--text-secondary)',
+                                    border: '1px solid var(--border-hairline)',
+                                  }}
+                                  title={`${linkedRemindersCount} scheduled ${
+                                    linkedRemindersCount === 1 ? 'reminder' : 'reminders'
+                                  } linked`}
+                                >
+                                  <Bell className="w-2.5 h-2.5 shrink-0 text-[var(--accent-text)]" />
+                                  <span>
+                                    {linkedRemindersCount}{' '}
+                                    {linkedRemindersCount === 1 ? 'schedule' : 'schedules'}
+                                  </span>
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[var(--text-muted)] tabular-nums mt-0.5 break-words">
+                              {regimenDisplayDose || 'Standard'} · {cadenceLabel}
+                            </p>
                           </div>
-                          <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
-                            {regimenDisplayDose || 'Standard'} · {cadenceLabel}
-                          </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditingRegimen) cancelEditingRegimenItem();
+                              if (isAddingInlineSchedule) setInlineScheduleRegimenId(null);
+                              if (
+                                editingScheduleId &&
+                                linkedReminders.some((r) => r.id === editingScheduleId)
+                              ) {
+                                cancelEditingSchedule();
+                              }
+                              onChangeSavedRegimen(savedRegimen.filter((r) => r.id !== item.id));
+                            }}
+                            aria-label={`Unpin ${item.name} from regimen`}
+                            className="min-h-[44px] min-w-[44px] -mt-1 -mr-1 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1 shrink-0 ml-auto">
-                          <div className="flex items-center gap-1 min-h-[44px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <div className="flex items-center gap-1 min-h-[44px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] min-w-0 flex-1 sm:flex-initial">
                             <label
                               htmlFor={`regimen-log-time-${item.id}`}
-                              className="text-[10px] font-semibold text-[var(--text-muted)]"
+                              className="text-[10px] font-semibold text-[var(--text-muted)] shrink-0"
                             >
                               Time
                             </label>
@@ -3379,13 +3734,13 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                   [item.id]: e.target.value,
                                 }))
                               }
-                              className="min-h-[34px] px-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
+                              className="min-h-[36px] min-w-0 w-full sm:w-auto max-w-full px-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-medium tabular-nums text-[var(--text-primary)]"
                             />
                           </div>
-                          <div className="flex items-center gap-1 min-h-[44px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)]">
+                          <div className="flex items-center gap-1 min-h-[44px] px-2 rounded-lg bg-[var(--bg-card)] border border-[var(--border-hairline)] shrink-0">
                             <label
                               htmlFor={`regimen-log-qty-${item.id}`}
-                              className="text-[10px] font-semibold text-[var(--text-muted)]"
+                              className="text-[10px] font-semibold text-[var(--text-muted)] shrink-0"
                             >
                               Qty
                             </label>
@@ -3404,9 +3759,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                   [item.id]: e.target.value,
                                 }))
                               }
-                              className="w-12 min-h-[34px] px-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums text-[var(--text-primary)]"
+                              className="w-12 min-h-[36px] px-1 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-center tabular-nums text-[var(--text-primary)]"
                             />
                           </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--border-hairline)] min-w-0">
                           <button
                             type="button"
                             onClick={() => {
@@ -3442,48 +3800,46 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                 [item.id]: '',
                               }));
                             }}
-                            className="min-h-[44px] px-3 rounded-lg text-xs font-semibold text-white shrink-0"
+                            className="min-h-[44px] min-w-[60px] px-3.5 rounded-lg text-xs font-semibold text-white shrink-0"
                             style={{ backgroundColor: 'var(--accent-primary)' }}
                           >
                             Log
                           </button>
-                          {visibility.reminders && (
-                            <button
-                              type="button"
-                              onClick={() => handleToggleInlineRegimenSchedule(item)}
-                              aria-label={`Add schedule for ${item.name}`}
-                              aria-expanded={isAddingInlineSchedule}
-                              title={
-                                isAddingInlineSchedule
-                                  ? 'Close schedule form'
-                                  : `Add schedule for ${item.name}`
-                              }
-                              className="min-h-[44px] min-w-[44px] px-2.5 rounded-lg border flex items-center justify-center gap-1 text-xs font-semibold shrink-0 transition-colors"
-                              style={
-                                isAddingInlineSchedule
-                                  ? {
-                                      backgroundColor: 'var(--accent-soft-bg)',
-                                      borderColor: 'var(--accent-primary)',
-                                      color: 'var(--accent-text)',
-                                    }
-                                  : {
-                                      backgroundColor: 'var(--bg-card)',
-                                      borderColor: 'var(--border-hairline)',
-                                      color: 'var(--text-secondary)',
-                                    }
-                              }
-                            >
-                              <Plus className="w-3.5 h-3.5 shrink-0" />
-                              <span className="hidden sm:inline">Add Schedule</span>
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleToggleInlineRegimenSchedule(item)}
+                            aria-label={`Add schedule for ${item.name}`}
+                            aria-expanded={isAddingInlineSchedule}
+                            title={
+                              isAddingInlineSchedule
+                                ? 'Close schedule form'
+                                : `Add schedule for ${item.name}`
+                            }
+                            className="min-h-[44px] px-3 rounded-lg border flex items-center justify-center gap-1.5 text-xs font-semibold shrink-0 transition-colors"
+                            style={
+                              isAddingInlineSchedule
+                                ? {
+                                    backgroundColor: 'var(--accent-soft-bg)',
+                                    borderColor: 'var(--accent-primary)',
+                                    color: 'var(--accent-text)',
+                                  }
+                                : {
+                                    backgroundColor: 'var(--bg-card)',
+                                    borderColor: 'var(--border-hairline)',
+                                    color: 'var(--text-secondary)',
+                                  }
+                            }
+                          >
+                            <Plus className="w-3.5 h-3.5 shrink-0" />
+                            <span>Add Schedule</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => startEditingRegimenItem(item)}
                             aria-label={`Edit ${item.name} in saved regimen`}
                             aria-expanded={isEditingRegimen}
                             title={isEditingRegimen ? 'Close editor' : `Edit ${item.name}`}
-                            className="min-h-[44px] min-w-[44px] px-2.5 rounded-lg border flex items-center justify-center gap-1 text-xs font-semibold shrink-0 transition-colors"
+                            className="min-h-[44px] px-3 rounded-lg border flex items-center justify-center gap-1.5 text-xs font-semibold shrink-0 transition-colors"
                             style={
                               isEditingRegimen
                                 ? {
@@ -3499,40 +3855,80 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             }
                           >
                             <Pencil className="w-3.5 h-3.5 shrink-0" />
-                            <span className="hidden sm:inline">Edit</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isEditingRegimen) cancelEditingRegimenItem();
-                              if (isAddingInlineSchedule) setInlineScheduleRegimenId(null);
-                              onChangeSavedRegimen(savedRegimen.filter((r) => r.id !== item.id));
-                            }}
-                            aria-label={`Unpin ${item.name} from regimen`}
-                            className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Edit</span>
                           </button>
                         </div>
                       </div>
 
-                      {visibility.reminders && (linkedRemindersCount > 0 || isAddingInlineSchedule) && (
-                        <div className="px-3 pb-3 pt-2 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] space-y-2">
-                          {linkedRemindersCount > 0 && (
-                            <div className="space-y-1.5">
-                              {linkedReminders.map((rem) => {
-                                const mode = resolveReminderScheduleMode(rem);
-                                const status = getReminderCountdownStatus(rem, nowMs);
-                                const scheduleLabel = formatReminderRepeatRuleLabel(rem);
-                                const showCustomLabel =
-                                  rem.label.trim().toLowerCase() !== item.name.trim().toLowerCase() &&
-                                  rem.label.trim().toLowerCase() !==
-                                    `${item.name.trim()} (${scheduleLabel})`.toLowerCase();
-                                return (
-                                  <div
-                                    key={rem.id}
-                                    className="rounded-xl p-2.5 border space-y-2"
-                                    style={
+                      <AnimatePresence initial={false}>
+                        {(linkedRemindersCount > 0 || isAddingInlineSchedule) && (
+                          <motion.div
+                            key="regimen-schedules-panel"
+                            layout={!prefersReducedMotion}
+                            initial={prefersReducedMotion ? false : { opacity: 0, y: -6 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            exit={
+                              prefersReducedMotion
+                                ? { opacity: 0, transition: { duration: 0 } }
+                                : {
+                                    opacity: 0,
+                                    y: -4,
+                                    transition: { duration: 0.16, ease: 'easeIn' },
+                                  }
+                            }
+                            transition={
+                              prefersReducedMotion
+                                ? { duration: 0 }
+                                : { duration: 0.2, ease: [0.22, 1, 0.36, 1] }
+                            }
+                            className="px-3 pb-3 pt-2 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] space-y-2"
+                          >
+                            <div className={linkedRemindersCount > 0 ? 'space-y-1.5' : ''}>
+                              <AnimatePresence initial={false}>
+                                {linkedReminders.map((rem) => {
+                                  const mode = resolveReminderScheduleMode(rem);
+                                  const status = getReminderCountdownStatus(rem, nowMs);
+                                  const scheduleLabel = formatReminderRepeatRuleLabel(rem);
+                                  const showCustomLabel =
+                                    rem.label.trim().toLowerCase() !== item.name.trim().toLowerCase() &&
+                                    rem.label.trim().toLowerCase() !==
+                                      `${item.name.trim()} (${scheduleLabel})`.toLowerCase();
+                                  const isEditingSchedule = editingScheduleId === rem.id;
+                                  return (
+                                    <motion.div
+                                      key={rem.id}
+                                      layout={!prefersReducedMotion}
+                                      initial={
+                                        prefersReducedMotion
+                                          ? false
+                                          : { opacity: 0, y: -8, scale: 0.97 }
+                                      }
+                                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                                      exit={
+                                        prefersReducedMotion
+                                          ? { opacity: 0, transition: { duration: 0 } }
+                                          : {
+                                              opacity: 0,
+                                              y: -6,
+                                              scale: 0.96,
+                                              transition: { duration: 0.16, ease: 'easeIn' },
+                                            }
+                                      }
+                                      whileHover={
+                                        prefersReducedMotion
+                                          ? undefined
+                                          : { y: -1, scale: 1.006 }
+                                      }
+                                      whileTap={
+                                        prefersReducedMotion ? undefined : { scale: 0.992 }
+                                      }
+                                      transition={
+                                        prefersReducedMotion
+                                          ? { duration: 0 }
+                                          : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }
+                                      }
+                                      className="rounded-xl p-2.5 border space-y-2 min-w-0 overflow-hidden card-elevate"
+                                      style={
                                       status.isOverdue && rem.enabled
                                         ? {
                                             backgroundColor: 'rgba(217, 119, 6, 0.08)',
@@ -3544,35 +3940,35 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                           }
                                     }
                                   >
-                                    <div className="flex items-start justify-between gap-2">
-                                      <div className="flex items-start gap-2 min-w-0 flex-1">
-                                        <span
-                                          className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5"
-                                          style={{
-                                            backgroundColor: rem.enabled
-                                              ? 'var(--accent-soft-bg)'
-                                              : 'var(--bg-subtle)',
-                                            color: rem.enabled
-                                              ? 'var(--accent-text)'
-                                              : 'var(--text-muted)',
-                                          }}
-                                        >
-                                          {mode === 'interval' ? (
-                                            <Timer className="w-3.5 h-3.5" />
-                                          ) : (
-                                            <Clock className="w-3.5 h-3.5" />
-                                          )}
-                                        </span>
-                                        <div className="min-w-0 flex-1">
-                                          <div className="flex items-center gap-1.5 flex-wrap">
-                                            <span className="text-xs font-semibold tabular-nums text-[var(--text-primary)]">
+                                    <div className="space-y-1 min-w-0">
+                                      <div className="flex items-center justify-between gap-2 min-w-0">
+                                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                                          <span
+                                            className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0"
+                                            style={{
+                                              backgroundColor: rem.enabled
+                                                ? 'var(--accent-soft-bg)'
+                                                : 'var(--bg-subtle)',
+                                              color: rem.enabled
+                                                ? 'var(--accent-text)'
+                                                : 'var(--text-muted)',
+                                            }}
+                                          >
+                                            {mode === 'interval' ? (
+                                              <Timer className="w-3.5 h-3.5" />
+                                            ) : (
+                                              <Clock className="w-3.5 h-3.5" />
+                                            )}
+                                          </span>
+                                          <div className="flex items-center gap-1.5 flex-wrap min-w-0 flex-1">
+                                            <span className="text-xs font-semibold tabular-nums text-[var(--text-primary)] whitespace-nowrap">
                                               {mode === 'interval'
                                                 ? scheduleLabel
                                                 : `${rem.time} · ${scheduleLabel}`}
                                             </span>
                                             {status.isSnoozed && rem.enabled && (
                                               <span
-                                                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold"
+                                                className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
                                                 style={{
                                                   backgroundColor: 'rgba(2, 132, 199, 0.14)',
                                                   color: '#0369A1',
@@ -3581,115 +3977,551 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                                 Snoozed
                                               </span>
                                             )}
-                                            {showCustomLabel && (
-                                              <span className="text-[11px] text-[var(--text-secondary)] truncate">
-                                                · {rem.label}
-                                              </span>
-                                            )}
                                           </div>
-                                          <p className="text-[11px] text-[var(--text-muted)] tabular-nums truncate">
-                                            {!rem.enabled
-                                              ? 'Paused'
-                                              : status.isOverdue
-                                                ? `Due since ${status.dueClockLabel ?? 'now'}`
-                                                : `${
-                                                    status.elapsedText
-                                                      ? `Elapsed ${status.elapsedText} · `
-                                                      : ''
-                                                  }Next: ${status.dueClockLabel ?? rem.time}`}
-                                          </p>
+                                        </div>
+
+                                        <div className="shrink-0 text-right">
+                                          {!rem.enabled ? (
+                                            <span className="px-2 py-0.5 rounded-lg bg-[var(--bg-subtle)] text-[10px] font-semibold text-[var(--text-muted)]">
+                                              Paused
+                                            </span>
+                                          ) : status.isOverdue ? (
+                                            <span
+                                              className="px-2 py-0.5 rounded-lg text-[11px] font-bold tabular-nums whitespace-nowrap"
+                                              style={{
+                                                backgroundColor: 'rgba(217, 119, 6, 0.16)',
+                                                color: '#B45309',
+                                              }}
+                                            >
+                                              +{status.overdueText ?? '00:00:00'}
+                                            </span>
+                                          ) : (
+                                            <span className="text-xs font-bold tabular-nums text-[var(--accent-text)] whitespace-nowrap">
+                                              {status.hmsText ?? '00:00:00'}
+                                            </span>
+                                          )}
                                         </div>
                                       </div>
 
-                                      <div className="shrink-0 text-right">
+                                      {showCustomLabel && (
+                                        <p className="pl-9 text-[11px] text-[var(--text-secondary)] break-words min-w-0">
+                                          {rem.label}
+                                        </p>
+                                      )}
+
+                                      <div className="pl-9 text-[11px] text-[var(--text-muted)] tabular-nums flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
                                         {!rem.enabled ? (
-                                          <span className="px-2 py-0.5 rounded-lg bg-[var(--bg-subtle)] text-[10px] font-semibold text-[var(--text-muted)]">
-                                            Paused
-                                          </span>
+                                          <span>Paused</span>
                                         ) : status.isOverdue ? (
-                                          <span
-                                            className="px-2 py-0.5 rounded-lg text-[11px] font-bold tabular-nums"
-                                            style={{
-                                              backgroundColor: 'rgba(217, 119, 6, 0.16)',
-                                              color: '#B45309',
-                                            }}
-                                          >
-                                            +{status.overdueText ?? '00:00:00'}
+                                          <span className="whitespace-nowrap">
+                                            Due since {status.dueClockLabel ?? 'now'}
                                           </span>
                                         ) : (
-                                          <span className="text-xs font-bold tabular-nums text-[var(--accent-text)]">
-                                            {status.hmsText ?? '00:00:00'}
-                                          </span>
+                                          <>
+                                            {status.elapsedText && (
+                                              <>
+                                                <span className="whitespace-nowrap">
+                                                  Elapsed {status.elapsedText}
+                                                </span>
+                                                <span aria-hidden="true">·</span>
+                                              </>
+                                            )}
+                                            <span className="whitespace-nowrap">
+                                              Next: {status.dueClockLabel ?? rem.time}
+                                            </span>
+                                          </>
                                         )}
                                       </div>
                                     </div>
 
-                                    <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[var(--border-hairline)]">
-                                      {mode === 'interval' && (
-                                        <button
-                                          type="button"
-                                          onClick={() => handleRestartIntervalTimer(rem.id)}
-                                          className="min-h-[44px] px-2.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft-bg)] text-[11px] font-semibold text-[var(--accent-text)] inline-flex items-center gap-1"
+                                    <div className="space-y-1.5 pt-2 border-t border-[var(--border-hairline)] min-w-0">
+                                      {(mode === 'interval' || rem.enabled) && (
+                                        <div
+                                          className={`grid gap-1.5 min-w-0 ${
+                                            mode === 'interval' && rem.enabled
+                                              ? 'grid-cols-2'
+                                              : 'grid-cols-1'
+                                          }`}
                                         >
-                                          <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                                          <span>Restart Now</span>
-                                        </button>
-                                      )}
-                                      {rem.enabled && (
-                                        <button
-                                          type="button"
-                                          onClick={() => handleSnoozeReminder(rem.id, 15)}
-                                          className="min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-text)] inline-flex items-center gap-1"
-                                        >
-                                          <Clock className="w-3.5 h-3.5 shrink-0" />
-                                          <span>+15m Snooze</span>
-                                        </button>
+                                          {mode === 'interval' && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleRestartIntervalTimer(rem.id)}
+                                              className="w-full min-h-[44px] px-2.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft-bg)] text-[11px] font-semibold text-[var(--accent-text)] inline-flex items-center justify-center gap-1 min-w-0"
+                                            >
+                                              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                                              <span className="truncate">Restart Now</span>
+                                            </button>
+                                          )}
+                                          {rem.enabled && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleSnoozeReminder(rem.id, 15)}
+                                              className="w-full min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent-text)] inline-flex items-center justify-center gap-1 min-w-0"
+                                            >
+                                              <Clock className="w-3.5 h-3.5 shrink-0" />
+                                              <span className="truncate">+15m Snooze</span>
+                                            </button>
+                                          )}
+                                        </div>
                                       )}
                                       {status.isSnoozed && (
                                         <button
                                           type="button"
                                           onClick={() => handleClearReminderSnooze(rem.id)}
-                                          className="min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-medium text-[var(--text-muted)]"
+                                          className="w-full min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-medium text-[var(--text-muted)]"
                                         >
                                           Clear Snooze
                                         </button>
                                       )}
-                                      <button
-                                        type="button"
-                                        onClick={() => handleToggleReminder(rem.id)}
-                                        aria-label={
-                                          rem.enabled
-                                            ? `Pause schedule ${rem.label} for ${item.name}`
-                                            : `Resume schedule ${rem.label} for ${item.name}`
-                                        }
-                                        className="min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] inline-flex items-center gap-1 ml-auto"
-                                      >
-                                        {rem.enabled ? (
-                                          <>
-                                            <Pause className="w-3.5 h-3.5 shrink-0" />
-                                            <span>Pause</span>
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Play className="w-3.5 h-3.5 shrink-0" />
-                                            <span>Resume</span>
-                                          </>
-                                        )}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleRemoveReminder(rem.id)}
-                                        aria-label={`Remove schedule ${rem.label} for ${item.name}`}
-                                        className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => startEditingSchedule(rem, item)}
+                                          aria-label={`Edit schedule ${rem.label} for ${item.name}`}
+                                          aria-expanded={isEditingSchedule}
+                                          className="flex-1 min-h-[44px] px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 min-w-0 transition-colors"
+                                          style={
+                                            isEditingSchedule
+                                              ? {
+                                                  backgroundColor: 'var(--accent-soft-bg)',
+                                                  borderColor: 'var(--accent-primary)',
+                                                  color: 'var(--accent-text)',
+                                                }
+                                              : {
+                                                  backgroundColor: 'var(--bg-card)',
+                                                  borderColor: 'var(--border-hairline)',
+                                                  color: 'var(--text-secondary)',
+                                                }
+                                          }
+                                        >
+                                          <Pencil className="w-3.5 h-3.5 shrink-0" />
+                                          <span className="truncate">Edit</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleToggleReminder(rem.id)}
+                                          aria-label={
+                                            rem.enabled
+                                              ? `Pause schedule ${rem.label} for ${item.name}`
+                                              : `Resume schedule ${rem.label} for ${item.name}`
+                                          }
+                                          className="flex-1 min-h-[44px] px-2.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[11px] font-semibold text-[var(--text-secondary)] inline-flex items-center justify-center gap-1.5 min-w-0"
+                                        >
+                                          {rem.enabled ? (
+                                            <>
+                                              <Pause className="w-3.5 h-3.5 shrink-0" />
+                                              <span className="truncate">Pause</span>
+                                            </>
+                                          ) : (
+                                            <>
+                                              <Play className="w-3.5 h-3.5 shrink-0" />
+                                              <span className="truncate">Resume</span>
+                                            </>
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRemoveReminder(rem.id)}
+                                          aria-label={`Remove schedule ${rem.label} for ${item.name}`}
+                                          className="min-h-[44px] min-w-[44px] rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-red-600 shrink-0"
+                                        >
+                                          <Trash2 className="w-4 h-4" />
+                                        </button>
+                                      </div>
+
+                                      {isEditingSchedule && (
+                                        <div className="pt-2.5 border-t border-[var(--border-hairline)] space-y-2.5 min-w-0">
+                                          <div className="flex items-center justify-between gap-2 min-w-0">
+                                            <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                                              Edit Schedule
+                                            </p>
+                                            <button
+                                              type="button"
+                                              onClick={cancelEditingSchedule}
+                                              aria-label={`Close edit schedule form for ${rem.label}`}
+                                              className="min-h-[44px] min-w-[44px] -my-2 -mr-2 rounded-lg flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+                                            >
+                                              <X className="w-4 h-4" />
+                                            </button>
+                                          </div>
+
+                                          <div>
+                                            <p className="text-[11px] font-medium text-[var(--text-muted)] mb-1.5">
+                                              Repeat / Cadence
+                                            </p>
+                                            <div
+                                              className="flex flex-wrap gap-1.5 min-w-0"
+                                              role="group"
+                                              aria-label={`Edit cadence for ${rem.label}`}
+                                            >
+                                              {(
+                                                [
+                                                  { id: 'daily' as const, label: 'Daily' },
+                                                  { id: 'weekdays' as const, label: 'Weekdays' },
+                                                  { id: 'weekends' as const, label: 'Weekends' },
+                                                  {
+                                                    id: 'interval_days' as const,
+                                                    label: 'Every X Days',
+                                                  },
+                                                  {
+                                                    id: 'interval_hours' as const,
+                                                    label: 'Every X Hours',
+                                                  },
+                                                ]
+                                              ).map((cadOpt) => {
+                                                const active =
+                                                  editScheduleCadence === cadOpt.id;
+                                                return (
+                                                  <button
+                                                    key={cadOpt.id}
+                                                    type="button"
+                                                    aria-pressed={active}
+                                                    onClick={() => {
+                                                      setEditScheduleCadence(cadOpt.id);
+                                                      setEditScheduleError(null);
+                                                    }}
+                                                    className="min-h-[44px] px-2.5 rounded-xl border text-xs font-semibold transition-colors"
+                                                    style={
+                                                      active
+                                                        ? {
+                                                            backgroundColor:
+                                                              'var(--accent-primary)',
+                                                            borderColor:
+                                                              'var(--accent-primary)',
+                                                            color: '#FFFFFF',
+                                                          }
+                                                        : {
+                                                            backgroundColor:
+                                                              'var(--bg-card)',
+                                                            borderColor:
+                                                              'var(--border-hairline)',
+                                                            color:
+                                                              'var(--text-secondary)',
+                                                          }
+                                                    }
+                                                  >
+                                                    {cadOpt.label}
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          </div>
+
+                                          {editScheduleCadence !== 'interval_hours' ? (
+                                            <div className="space-y-2 min-w-0">
+                                              <div>
+                                                <label
+                                                  htmlFor={`edit-schedule-time-${rem.id}`}
+                                                  className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                                >
+                                                  Time
+                                                </label>
+                                                <input
+                                                  id={`edit-schedule-time-${rem.id}`}
+                                                  type="time"
+                                                  value={editScheduleTime}
+                                                  onChange={(e) => {
+                                                    setEditScheduleTime(e.target.value);
+                                                    setEditScheduleError(null);
+                                                  }}
+                                                  className="w-full min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm tabular-nums"
+                                                />
+                                              </div>
+                                              {editScheduleCadence === 'interval_days' && (
+                                                <div className="grid grid-cols-2 gap-2 min-w-0">
+                                                  <div className="min-w-0">
+                                                    <label
+                                                      htmlFor={`edit-schedule-days-${rem.id}`}
+                                                      className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                                    >
+                                                      Every N Days
+                                                    </label>
+                                                    <input
+                                                      id={`edit-schedule-days-${rem.id}`}
+                                                      type="number"
+                                                      min={1}
+                                                      max={365}
+                                                      inputMode="numeric"
+                                                      value={editScheduleIntervalDays}
+                                                      onChange={(e) => {
+                                                        setEditScheduleIntervalDays(
+                                                          e.target.value
+                                                        );
+                                                        setEditScheduleError(null);
+                                                      }}
+                                                      className="w-full min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                                                    />
+                                                  </div>
+                                                  <div className="min-w-0">
+                                                    <label
+                                                      htmlFor={`edit-schedule-anchor-${rem.id}`}
+                                                      className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                                    >
+                                                      Starting Date
+                                                    </label>
+                                                    <input
+                                                      id={`edit-schedule-anchor-${rem.id}`}
+                                                      type="date"
+                                                      value={editScheduleAnchorDate}
+                                                      onChange={(e) => {
+                                                        setEditScheduleAnchorDate(
+                                                          e.target.value
+                                                        );
+                                                        setEditScheduleError(null);
+                                                      }}
+                                                      className="w-full min-w-0 min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-app)] border border-[var(--border-hairline)] text-xs tabular-nums"
+                                                    />
+                                                  </div>
+                                                </div>
+                                              )}
+                                            </div>
+                                          ) : (
+                                            <div className="space-y-2 min-w-0">
+                                              <div>
+                                                <p className="text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                                                  Quick Interval Presets
+                                                </p>
+                                                <div className="flex flex-wrap gap-1.5 min-w-0">
+                                                  {[4, 6, 8, 12].map((hrs) => {
+                                                    const active =
+                                                      editScheduleIntervalHours ===
+                                                        String(hrs) &&
+                                                      (editScheduleIntervalMinutes === '0' ||
+                                                        editScheduleIntervalMinutes === '');
+                                                    return (
+                                                      <button
+                                                        key={hrs}
+                                                        type="button"
+                                                        onClick={() => {
+                                                          setEditScheduleIntervalHours(
+                                                            String(hrs)
+                                                          );
+                                                          setEditScheduleIntervalMinutes('0');
+                                                          setEditScheduleError(null);
+                                                        }}
+                                                        className="min-h-[44px] px-3 rounded-lg border text-xs font-semibold tabular-nums transition-colors"
+                                                        style={
+                                                          active
+                                                            ? {
+                                                                backgroundColor:
+                                                                  'var(--accent-soft-bg)',
+                                                                borderColor:
+                                                                  'var(--accent-primary)',
+                                                                color:
+                                                                  'var(--accent-text)',
+                                                              }
+                                                            : {
+                                                                backgroundColor:
+                                                                  'var(--bg-card)',
+                                                                borderColor:
+                                                                  'var(--border-hairline)',
+                                                                color:
+                                                                  'var(--text-secondary)',
+                                                              }
+                                                        }
+                                                      >
+                                                        {hrs}h
+                                                      </button>
+                                                    );
+                                                  })}
+                                                </div>
+                                              </div>
+                                              <div className="grid grid-cols-2 gap-2 min-w-0">
+                                                <div className="min-w-0">
+                                                  <label
+                                                    htmlFor={`edit-interval-hours-${rem.id}`}
+                                                    className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                                  >
+                                                    Hours
+                                                  </label>
+                                                  <input
+                                                    id={`edit-interval-hours-${rem.id}`}
+                                                    type="number"
+                                                    min={0}
+                                                    max={168}
+                                                    inputMode="numeric"
+                                                    value={editScheduleIntervalHours}
+                                                    onChange={(e) => {
+                                                      setEditScheduleIntervalHours(
+                                                        e.target.value
+                                                      );
+                                                      setEditScheduleError(null);
+                                                    }}
+                                                    className="w-full min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
+                                                  />
+                                                </div>
+                                                <div className="min-w-0">
+                                                  <label
+                                                    htmlFor={`edit-interval-mins-${rem.id}`}
+                                                    className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                                  >
+                                                    Minutes
+                                                  </label>
+                                                  <input
+                                                    id={`edit-interval-mins-${rem.id}`}
+                                                    type="number"
+                                                    min={0}
+                                                    max={59}
+                                                    inputMode="numeric"
+                                                    value={editScheduleIntervalMinutes}
+                                                    onChange={(e) => {
+                                                      setEditScheduleIntervalMinutes(
+                                                        e.target.value
+                                                      );
+                                                      setEditScheduleError(null);
+                                                    }}
+                                                    className="w-full min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-sm font-semibold tabular-nums"
+                                                  />
+                                                </div>
+                                              </div>
+                                              {mode === 'interval' && (
+                                                <button
+                                                  type="button"
+                                                  role="switch"
+                                                  aria-checked={editScheduleResetTimer}
+                                                  onClick={() =>
+                                                    setEditScheduleResetTimer((prev) => !prev)
+                                                  }
+                                                  className="w-full min-h-[44px] px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-left transition-colors min-w-0"
+                                                  style={
+                                                    editScheduleResetTimer
+                                                      ? {
+                                                          backgroundColor:
+                                                            'var(--accent-soft-bg)',
+                                                          borderColor:
+                                                            'var(--accent-border)',
+                                                        }
+                                                      : {
+                                                          backgroundColor:
+                                                            'var(--bg-card)',
+                                                          borderColor:
+                                                            'var(--border-hairline)',
+                                                        }
+                                                  }
+                                                >
+                                                  <span className="text-[11px] font-medium text-[var(--text-secondary)] break-words min-w-0">
+                                                    Reset countdown from now on save
+                                                  </span>
+                                                  <span
+                                                    className="w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                                                    style={{
+                                                      backgroundColor: editScheduleResetTimer
+                                                        ? 'var(--accent-primary)'
+                                                        : 'var(--bg-subtle)',
+                                                      justifyContent: editScheduleResetTimer
+                                                        ? 'flex-end'
+                                                        : 'flex-start',
+                                                    }}
+                                                  >
+                                                    <span className="w-4 h-4 rounded-full bg-white shadow-sm" />
+                                                  </span>
+                                                </button>
+                                              )}
+                                            </div>
+                                          )}
+
+                                          <button
+                                            type="button"
+                                            role="switch"
+                                            aria-checked={editScheduleEnabled}
+                                            onClick={() =>
+                                              setEditScheduleEnabled((prev) => !prev)
+                                            }
+                                            className="w-full min-h-[44px] px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 text-left transition-colors min-w-0"
+                                            style={
+                                              editScheduleEnabled
+                                                ? {
+                                                    backgroundColor:
+                                                      'var(--accent-soft-bg)',
+                                                    borderColor: 'var(--accent-border)',
+                                                  }
+                                                : {
+                                                    backgroundColor: 'var(--bg-card)',
+                                                    borderColor: 'var(--border-hairline)',
+                                                  }
+                                            }
+                                          >
+                                            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                                              Schedule {editScheduleEnabled ? 'Enabled' : 'Paused'}
+                                            </span>
+                                            <span
+                                              className="w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center"
+                                              style={{
+                                                backgroundColor: editScheduleEnabled
+                                                  ? 'var(--accent-primary)'
+                                                  : 'var(--bg-subtle)',
+                                                justifyContent: editScheduleEnabled
+                                                  ? 'flex-end'
+                                                  : 'flex-start',
+                                              }}
+                                            >
+                                              <span className="w-4 h-4 rounded-full bg-white shadow-sm" />
+                                            </span>
+                                          </button>
+
+                                          <div>
+                                            <label
+                                              htmlFor={`edit-schedule-label-${rem.id}`}
+                                              className="block text-[11px] font-medium text-[var(--text-muted)] mb-1"
+                                            >
+                                              Private In-App Label (never shown on lock screen)
+                                            </label>
+                                            <input
+                                              id={`edit-schedule-label-${rem.id}`}
+                                              type="text"
+                                              value={editScheduleLabel}
+                                              onChange={(e) => {
+                                                setEditScheduleLabel(e.target.value);
+                                                setEditScheduleError(null);
+                                              }}
+                                              placeholder={`e.g., ${item.name} (optional custom label)`}
+                                              className="w-full min-w-0 min-h-[44px] px-3 rounded-xl bg-[var(--bg-app)] border border-[var(--accent-border)] text-xs"
+                                            />
+                                          </div>
+
+                                          {editScheduleError && (
+                                            <p
+                                              role="alert"
+                                              className="text-xs font-medium text-red-600 dark:text-red-400 break-words"
+                                            >
+                                              {editScheduleError}
+                                            </p>
+                                          )}
+
+                                          <div className="flex items-center gap-2 pt-0.5 min-w-0">
+                                            <button
+                                              type="button"
+                                              onClick={cancelEditingSchedule}
+                                              className="flex-1 min-h-[44px] px-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] text-xs font-semibold text-[var(--text-secondary)]"
+                                            >
+                                              Cancel
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleSaveEditedSchedule(
+                                                  rem,
+                                                  item,
+                                                  regimenCandidateKey
+                                                )
+                                              }
+                                              className="flex-1 min-h-[44px] px-3 rounded-xl text-white text-xs font-semibold"
+                                              style={{
+                                                backgroundColor: 'var(--accent-primary)',
+                                              }}
+                                            >
+                                              Save
+                                            </button>
+                                          </div>
+                                        </div>
+                                      )}
                                     </div>
-                                  </div>
-                                );
-                              })}
+                                    </motion.div>
+                                  );
+                                })}
+                              </AnimatePresence>
                             </div>
-                          )}
 
                           {isAddingInlineSchedule && (
                             <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--accent-border)] space-y-2.5">
@@ -4026,8 +4858,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                               </div>
                             </div>
                           )}
-                        </div>
-                      )}
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
 
                       {isEditingRegimen && (
                         <div className="px-3 pb-3 pt-2.5 border-t border-[var(--border-hairline)] bg-[var(--bg-card)] space-y-3">
@@ -4177,7 +5010,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                     type="button"
                                     onClick={() => setRegimenEditRoute(routeOpt)}
                                     aria-pressed={active}
-                                    className="min-h-[38px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors"
+                                    className="min-h-[44px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors"
                                     style={
                                       active
                                         ? {
@@ -4224,7 +5057,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                       if (regimenEditError) setRegimenEditError(null);
                                     }}
                                     aria-pressed={active}
-                                    className="min-h-[38px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors"
+                                    className="min-h-[44px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors"
                                     style={
                                       active
                                         ? {
@@ -4338,14 +5171,15 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                           </div>
                         </div>
                       )}
-                    </div>
+                    </motion.div>
                   );
-                })}
-              </div>
-            )}
+                })
+                )}
+              </AnimatePresence>
+            </div>
 
             {/* Compact collapsed control for global discreet lock-screen notification text */}
-            {visibility.reminders && (
+            {(visibility.reminders || reminders.length > 0 || inlineScheduleRegimenId !== null) && (
               <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] overflow-hidden">
                 <button
                   type="button"

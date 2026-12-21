@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Activity,
   AlertCircle,
@@ -62,7 +62,15 @@ interface PlainPatternSummary {
   summary: string;
 }
 
-type InsightsCardId = 'timeline' | 'weight' | 'patterns' | 'cycles' | 'meds' | 'clinical';
+type InsightsCardId =
+  | 'cycle_pattern_overview'
+  | 'cycle_overview'
+  | 'timeline'
+  | 'weight'
+  | 'patterns'
+  | 'cycles'
+  | 'meds'
+  | 'clinical';
 type ClinicalSubSectionId = 'thresholds' | 'rescue' | 'systemic';
 
 interface InsightsCustomization {
@@ -74,6 +82,8 @@ interface InsightsCustomization {
 const INSIGHTS_PREFS_KEY = 'interval_log_insights_prefs_v1';
 
 const DEFAULT_CARD_ORDER: InsightsCardId[] = [
+  'cycle_pattern_overview',
+  'cycle_overview',
   'timeline',
   'weight',
   'patterns',
@@ -86,6 +96,14 @@ const CARD_META: Record<
   InsightsCardId,
   { title: string; description: string }
 > = {
+  cycle_pattern_overview: {
+    title: 'Cycle & Pattern Overview',
+    description: 'Avg cycle length, bleed duration, blood loss & primary pain region',
+  },
+  cycle_overview: {
+    title: 'Cycle Overview',
+    description: 'Phase progress, current cycle day & phase breakdown',
+  },
   timeline: {
     title: '90-Day Horizontal Timeline',
     description: 'Daily bleeding, pelvic pain, and mood chart',
@@ -161,14 +179,31 @@ function loadInsightsCustomization(): InsightsCustomization {
     }
     for (const id of DEFAULT_CARD_ORDER) {
       if (!seen.has(id)) {
+        if (id === 'cycle_pattern_overview') {
+          cardOrder.unshift('cycle_pattern_overview');
+          seen.add('cycle_pattern_overview');
+          continue;
+        }
+        if (id === 'cycle_overview') {
+          const overviewIdx = cardOrder.indexOf('cycle_pattern_overview');
+          if (overviewIdx !== -1) {
+            cardOrder.splice(overviewIdx + 1, 0, 'cycle_overview');
+          } else {
+            cardOrder.unshift('cycle_overview');
+          }
+          seen.add('cycle_overview');
+          continue;
+        }
         if (id === 'weight') {
           const timelineIdx = cardOrder.indexOf('timeline');
           if (timelineIdx !== -1) {
             cardOrder.splice(timelineIdx + 1, 0, 'weight');
+            seen.add('weight');
             continue;
           }
         }
         cardOrder.push(id);
+        seen.add(id);
       }
     }
 
@@ -488,9 +523,12 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   const [medsExpanded, setMedsExpanded] = useState<boolean>(false);
   const [clinicalExpanded, setClinicalExpanded] = useState<boolean>(false);
 
+  const prefersReducedMotion = useReducedMotion();
+
   const availableModalCards = useMemo(
     () =>
       customization.cardOrder.filter((cardId) => {
+        if (cardId === 'cycle_overview' && !featureVisibility.bleeding.enabled) return false;
         if (cardId === 'weight' && !weightTrackingEnabled) return false;
         if (cardId === 'meds' && !featureVisibility.tabs.meds) return false;
         if (cardId === 'cycles' && !featureVisibility.bleeding.enabled) return false;
@@ -507,6 +545,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
   const moveCard = (cardId: InsightsCardId, direction: -1 | 1) => {
     setCustomization((prev) => {
       const eligible = prev.cardOrder.filter((id) => {
+        if (id === 'cycle_overview' && !featureVisibility.bleeding.enabled) return false;
         if (id === 'weight' && !weightTrackingEnabled) return false;
         if (id === 'meds' && !featureVisibility.tabs.meds) return false;
         if (id === 'cycles' && !featureVisibility.bleeding.enabled) return false;
@@ -731,6 +770,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
 
   const visibleCards = customization.cardOrder.filter((cardId) => {
     if (customization.hiddenCards.includes(cardId)) return false;
+    if (cardId === 'cycle_overview' && !featureVisibility.bleeding.enabled) return false;
     if (cardId === 'weight' && !weightTrackingEnabled) return false;
     if (cardId === 'meds' && !featureVisibility.tabs.meds) return false;
     if (cardId === 'cycles' && !featureVisibility.bleeding.enabled) return false;
@@ -739,6 +779,359 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
 
   const renderCard = (cardId: InsightsCardId) => {
     switch (cardId) {
+      case 'cycle_pattern_overview':
+        return (
+          <section
+            key="cycle_pattern_overview"
+            className="card-surface rounded-2xl p-4 space-y-3 card-interactive"
+          >
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                Cycle &amp; Pattern Overview
+              </h2>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
+                {report.totalDaysLogged} logged days · key summary metrics
+              </p>
+            </div>
+
+            {/* Core KPI Summary Cards (2x2 Compact Grid) */}
+            <div className="grid grid-cols-2 gap-3">
+              {featureVisibility.bleeding.enabled ? (
+                <>
+                  <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] card-interactive">
+                    <p className="text-xs text-[var(--text-muted)]">Avg Cycle Length</p>
+                    <p className="text-xl font-bold tabular-nums mt-1">
+                      {report.avgCycleLengthDays !== null ? `${report.avgCycleLengthDays} d` : '—'}
+                    </p>
+                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                      {report.cycleVariationDays !== null
+                        ? `Variation ${report.cycleVariationDays} d`
+                        : `${report.completedCyclesCount} completed`}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] card-interactive">
+                    <p className="text-xs text-[var(--text-muted)]">Avg Bleed Duration</p>
+                    <p className="text-xl font-bold tabular-nums mt-1">
+                      {report.avgBleedDurationDays !== null ? `${report.avgBleedDurationDays} d` : '—'}
+                    </p>
+                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                      Max {report.maxBleedDurationDays ?? 0} d
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] card-interactive">
+                    <p className="text-xs text-[var(--text-muted)]">Avg Cycle Blood Loss</p>
+                    <p className="text-xl font-bold tabular-nums mt-1">
+                      {report.avgCycleBleedMl !== null ? `${report.avgCycleBleedMl} mL` : '—'}
+                    </p>
+                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                      Peak {report.maxCycleBleedMl ?? 0} mL
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] card-interactive">
+                    <p className="text-xs text-[var(--text-muted)]">Days Logged</p>
+                    <p className="text-xl font-bold tabular-nums mt-1">{report.totalDaysLogged}</p>
+                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                      {report.endoHighPainDaysCount} high-pain days
+                    </p>
+                  </div>
+
+                  {featureVisibility.tabs.meds && (
+                    <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] card-interactive">
+                      <p className="text-xs text-[var(--text-muted)]">As-Needed Doses</p>
+                      <p className="text-xl font-bold tabular-nums mt-1">
+                        {report.prnRescueTotalDoses}
+                      </p>
+                      <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                        {report.prnRescueDaysCount} rescue days
+                      </p>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {featureVisibility.pain.enabled ? (
+                <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] card-interactive">
+                  <p className="text-xs text-[var(--text-muted)]">Primary Pain Region</p>
+                  <p className="text-sm font-semibold mt-1 truncate">
+                    {report.topPainZones.length > 0
+                      ? PELVIC_ZONE_LABELS[report.topPainZones[0].zone]
+                      : 'None logged'}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)] mt-1 tabular-nums">
+                    {report.topPainZones.length > 0
+                      ? `${report.topPainZones[0].count} days affected`
+                      : 'No pelvic zones active'}
+                  </p>
+                </div>
+              ) : (
+                featureVisibility.bleeding.enabled && (
+                  <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] card-interactive">
+                    <p className="text-xs text-[var(--text-muted)]">Days Logged</p>
+                    <p className="text-xl font-bold tabular-nums mt-1">{report.totalDaysLogged}</p>
+                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
+                      {report.cycles.length} {report.cycles.length === 1 ? 'cycle' : 'cycles'} tracked
+                    </p>
+                  </div>
+                )
+              )}
+            </div>
+          </section>
+        );
+
+      case 'cycle_overview':
+        if (!featureVisibility.bleeding.enabled) return null;
+        return (
+          <section
+            key="cycle_overview"
+            className="card-surface rounded-2xl p-4 space-y-3 card-interactive"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                    Cycle Overview
+                  </h3>
+                  {cycleOverview.hasCycleAnchor && cycleOverview.currentPhase && activeSegment && (
+                    <span
+                      className="px-2 py-0.5 rounded-lg text-[11px] font-semibold"
+                      style={{
+                        backgroundColor: activeSegment.softBg,
+                        color: activeSegment.color,
+                      }}
+                    >
+                      {cycleOverview.currentPhase} Phase
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
+                  {cycleOverview.hasCycleAnchor
+                    ? `${cycleOverview.asOfLabel} · Day ${cycleOverview.currentCycleDay} of ~${cycleOverview.referenceCycleLen} (${
+                        cycleOverview.isEstimatedLength
+                          ? '28d baseline'
+                          : `${report.completedCyclesCount} completed cycle avg`
+                      })`
+                    : 'Log a bleeding day to anchor Cycle Day 1 and track phase progress'}
+                </p>
+              </div>
+              {cycleOverview.hasCycleAnchor && cycleOverview.currentCycleDay !== null && (
+                <span
+                  className="px-2.5 py-1 rounded-xl text-xs font-bold tabular-nums shrink-0"
+                  style={{
+                    backgroundColor: 'var(--accent-soft-bg)',
+                    color: 'var(--accent-text)',
+                    border: '1px solid var(--accent-border)',
+                  }}
+                >
+                  Day {cycleOverview.currentCycleDay}
+                </span>
+              )}
+            </div>
+
+            {/* Interactive 4-Phase Progress Bar */}
+            <div
+              className="relative pt-1"
+              onMouseLeave={() => {
+                if (pinnedPhase === null) setHoveredPhase(null);
+              }}
+            >
+              <div
+                className="w-full h-4 rounded-full overflow-hidden flex gap-0.5 bg-[var(--bg-canvas)] p-0.5 border border-[var(--border-hairline)]"
+                role="group"
+                aria-label={
+                  cycleOverview.hasCycleAnchor
+                    ? `Cycle phase progress: ${cycleOverview.currentPhase} phase, Day ${cycleOverview.currentCycleDay} of ${cycleOverview.referenceCycleLen}`
+                    : 'Cycle phase bar awaiting first bleeding day'
+                }
+              >
+                {cycleOverview.segments.map((seg) => {
+                  const isCurrent =
+                    cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
+                  const activeInspectedPhase = hoveredPhase ?? pinnedPhase;
+                  const isInspected = activeInspectedPhase === seg.phase;
+                  const widthPct = (seg.days / cycleOverview.referenceCycleLen) * 100;
+                  return (
+                    <button
+                      key={seg.phase}
+                      type="button"
+                      onPointerEnter={() => setHoveredPhase(seg.phase)}
+                      onFocus={() => setHoveredPhase(seg.phase)}
+                      onBlur={() => setHoveredPhase(null)}
+                      onClick={() =>
+                        setPinnedPhase((prev) => (prev === seg.phase ? null : seg.phase))
+                      }
+                      aria-pressed={pinnedPhase === seg.phase}
+                      aria-label={`${seg.label} phase, Cycle Days ${seg.startDay} to ${seg.endDay}${
+                        seg.calendarStart && seg.calendarEnd
+                          ? `, ${seg.calendarStart} to ${seg.calendarEnd}`
+                          : ''
+                      }`}
+                      className="h-full rounded-full transition-opacity focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--text-primary)]"
+                      style={{
+                        width: `${widthPct}%`,
+                        backgroundColor: seg.color,
+                        opacity: isInspected
+                          ? 1
+                          : cycleOverview.hasCycleAnchor
+                            ? isCurrent
+                              ? 1
+                              : 0.34
+                            : 0.25,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              {cycleOverview.hasCycleAnchor && (
+                <div
+                  className="absolute top-0 -translate-x-1/2 pointer-events-none"
+                  style={{ left: `${cycleOverview.progressPercent}%` }}
+                >
+                  <div
+                    className="w-5 h-5 rounded-full border-2 border-white shadow-sm"
+                    style={{ backgroundColor: activeSegment?.color ?? 'var(--accent-primary)' }}
+                  />
+                </div>
+              )}
+
+              {/* Floating Interactive Phase Tooltip */}
+              {(() => {
+                const inspectedPhase = hoveredPhase ?? pinnedPhase;
+                const seg = inspectedPhase
+                  ? cycleOverview.segments.find((s) => s.phase === inspectedPhase)
+                  : null;
+                if (!seg) return null;
+
+                const midDay = (seg.startDay + seg.endDay) / 2;
+                const pct = Math.min(88, Math.max(12, (midDay / cycleOverview.referenceCycleLen) * 100));
+                const alignRight = pct > 54;
+
+                const formatShortCal = (iso: string) =>
+                  parseISODateLocal(iso).toLocaleDateString(undefined, {
+                    month: 'short',
+                    day: 'numeric',
+                  });
+
+                const isCurrent =
+                  cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
+                const isCompleted =
+                  cycleOverview.hasCycleAnchor &&
+                  cycleOverview.currentCycleDay !== null &&
+                  cycleOverview.currentCycleDay > seg.endDay;
+
+                return (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="absolute top-7 z-20 w-[212px] rounded-xl border p-2.5 shadow-lg backdrop-blur-md"
+                    style={{
+                      left: alignRight
+                        ? `clamp(4px, calc(${pct.toFixed(2)}% - 212px), calc(100% - 216px))`
+                        : `clamp(4px, ${pct.toFixed(2)}%, calc(100% - 216px))`,
+                      backgroundColor: 'var(--bg-card)',
+                      borderColor: seg.color,
+                    }}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-semibold" style={{ color: seg.color }}>
+                          {seg.label} Phase
+                        </p>
+                        <p className="text-[10px] text-[var(--text-muted)] tabular-nums">
+                          Days {seg.startDay}–{seg.endDay} ({seg.days}d)
+                        </p>
+                      </div>
+                      {pinnedPhase && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPinnedPhase(null);
+                            setHoveredPhase(null);
+                          }}
+                          aria-label="Close phase tooltip"
+                          className="min-h-[26px] min-w-[26px] rounded-md flex items-center justify-center text-[var(--text-muted)]"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    {seg.calendarStart && seg.calendarEnd && (
+                      <p className="text-[11px] font-medium text-[var(--text-primary)] mt-1 tabular-nums">
+                        {formatShortCal(seg.calendarStart)} – {formatShortCal(seg.calendarEnd)}
+                      </p>
+                    )}
+                    <p className="text-[10px] text-[var(--text-secondary)] mt-0.5">
+                      {!cycleOverview.hasCycleAnchor
+                        ? 'Estimated baseline window'
+                        : isCurrent
+                          ? `Active now · Day ${cycleOverview.currentCycleDay}`
+                          : isCompleted
+                            ? 'Completed this cycle'
+                            : 'Upcoming in cycle'}
+                    </p>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Interactive Phase Labels */}
+            <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+              {cycleOverview.segments.map((seg) => {
+                const isCurrent =
+                  cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
+                const isSelected = (hoveredPhase ?? pinnedPhase) === seg.phase;
+                return (
+                  <button
+                    key={seg.phase}
+                    type="button"
+                    onPointerEnter={() => setHoveredPhase(seg.phase)}
+                    onPointerLeave={() => {
+                      if (pinnedPhase === null) setHoveredPhase(null);
+                    }}
+                    onClick={() =>
+                      setPinnedPhase((prev) => (prev === seg.phase ? null : seg.phase))
+                    }
+                    aria-pressed={pinnedPhase === seg.phase}
+                    className="min-h-[44px] rounded-lg px-2 py-1.5 border text-center transition-colors"
+                    style={
+                      isCurrent || isSelected
+                        ? {
+                            backgroundColor: seg.softBg,
+                            borderColor: seg.color,
+                          }
+                        : {
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-hairline)',
+                          }
+                    }
+                  >
+                    <div className="flex items-center justify-center gap-1">
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: seg.color }}
+                      />
+                      <span
+                        className="text-[11px] font-semibold truncate"
+                        style={{ color: isCurrent || isSelected ? seg.color : 'var(--text-secondary)' }}
+                      >
+                        {seg.label}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-[var(--text-muted)] tabular-nums mt-0.5">
+                      D{seg.startDay}–{seg.endDay}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        );
+
       case 'weight':
         if (!weightTrackingEnabled) return null;
         return (
@@ -917,7 +1310,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
 
       case 'cycles':
         return (
-          <section key="cycles" className="card-surface rounded-2xl overflow-hidden">
+          <section key="cycles" className="card-surface rounded-2xl overflow-hidden card-interactive">
             <button
               type="button"
               onClick={() => setCyclesExpanded((prev) => !prev)}
@@ -1141,7 +1534,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
 
       case 'meds':
         return (
-          <section key="meds" className="card-surface rounded-2xl overflow-hidden">
+          <section key="meds" className="card-surface rounded-2xl overflow-hidden card-interactive">
             <button
               type="button"
               onClick={() => setMedsExpanded((prev) => !prev)}
@@ -1208,7 +1601,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                         return (
                           <div
                             key={row.name}
-                            className="py-2.5 flex items-start justify-between gap-3"
+                            className="py-2.5 px-2 -mx-2 rounded-xl flex items-start justify-between gap-3 card-interactive"
                           >
                             <div className="flex items-start gap-2.5 min-w-0">
                               <span
@@ -1658,387 +2051,39 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
 
   return (
     <div className="relative max-w-lg mx-auto flex flex-col gap-4">
-      {/* Top Action Banner */}
-      <div className="card-surface rounded-2xl p-4 space-y-3">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">
-              Cycle &amp; Pattern Overview
-            </h2>
-            <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-              {report.dateRangeStart} to {report.dateRangeEnd} · {report.totalDaysLogged} logged days
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setIsCustomizeOpen(true)}
-            className="min-h-[44px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-colors"
-            style={{
-              backgroundColor: 'var(--bg-canvas)',
-              borderColor: 'var(--border-hairline)',
-              color: 'var(--text-primary)',
-            }}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
-            Customize Insights
-          </button>
-        </div>
+      {/* Top Insights Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0">
+        <p className="text-xs font-medium text-[var(--text-secondary)] tabular-nums min-w-0">
+          {report.dateRangeStart} to {report.dateRangeEnd} · {report.totalDaysLogged} logged days
+        </p>
+        <button
+          type="button"
+          onClick={() => setIsCustomizeOpen(true)}
+          className="card-surface min-h-[44px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border border-[var(--border-hairline)] text-[var(--text-primary)] transition-colors shrink-0 card-interactive"
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" />
+          Customize Insights
+        </button>
       </div>
-
-      {/* Visual Cycle Overview Card (Phase Progress Bar) — only when Bleeding is enabled */}
-      <AnimatePresence initial={false}>
-        {featureVisibility.bleeding.enabled && (
-          <motion.section
-            key="visual-cycle-overview"
-            layout="position"
-            initial={{ opacity: 0, y: 10, scale: 0.985 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -8, scale: 0.985 }}
-            transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-            className="card-surface rounded-2xl p-4 space-y-3"
-          >
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                  Cycle Overview
-                </h3>
-                {cycleOverview.hasCycleAnchor && cycleOverview.currentPhase && activeSegment && (
-                  <span
-                    className="px-2 py-0.5 rounded-lg text-[11px] font-semibold"
-                    style={{
-                      backgroundColor: activeSegment.softBg,
-                      color: activeSegment.color,
-                    }}
-                  >
-                    {cycleOverview.currentPhase} Phase
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5 tabular-nums">
-                {cycleOverview.hasCycleAnchor
-                  ? `${cycleOverview.asOfLabel} · Day ${cycleOverview.currentCycleDay} of ~${cycleOverview.referenceCycleLen} (${
-                      cycleOverview.isEstimatedLength
-                        ? '28d baseline'
-                        : `${report.completedCyclesCount} completed cycle avg`
-                    })`
-                  : 'Log a bleeding day to anchor Cycle Day 1 and track phase progress'}
-              </p>
-            </div>
-            {cycleOverview.hasCycleAnchor && cycleOverview.currentCycleDay !== null && (
-              <span
-                className="px-2.5 py-1 rounded-xl text-xs font-bold tabular-nums shrink-0"
-                style={{
-                  backgroundColor: 'var(--accent-soft-bg)',
-                  color: 'var(--accent-text)',
-                  border: '1px solid var(--accent-border)',
-                }}
-              >
-                Day {cycleOverview.currentCycleDay}
-              </span>
-            )}
-          </div>
-
-          {/* Interactive 4-Phase Progress Bar */}
-          <div
-            className="relative pt-1"
-            onMouseLeave={() => {
-              if (pinnedPhase === null) setHoveredPhase(null);
-            }}
-          >
-            <div
-              className="w-full h-4 rounded-full overflow-hidden flex gap-0.5 bg-[var(--bg-canvas)] p-0.5 border border-[var(--border-hairline)]"
-              role="group"
-              aria-label={
-                cycleOverview.hasCycleAnchor
-                  ? `Cycle phase progress: ${cycleOverview.currentPhase} phase, Day ${cycleOverview.currentCycleDay} of ${cycleOverview.referenceCycleLen}`
-                  : 'Cycle phase bar awaiting first bleeding day'
-              }
-            >
-              {cycleOverview.segments.map((seg) => {
-                const isCurrent =
-                  cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
-                const activeInspectedPhase = hoveredPhase ?? pinnedPhase;
-                const isInspected = activeInspectedPhase === seg.phase;
-                const widthPct = (seg.days / cycleOverview.referenceCycleLen) * 100;
-                return (
-                  <button
-                    key={seg.phase}
-                    type="button"
-                    onPointerEnter={() => setHoveredPhase(seg.phase)}
-                    onFocus={() => setHoveredPhase(seg.phase)}
-                    onBlur={() => setHoveredPhase(null)}
-                    onClick={() =>
-                      setPinnedPhase((prev) => (prev === seg.phase ? null : seg.phase))
-                    }
-                    aria-pressed={pinnedPhase === seg.phase}
-                    aria-label={`${seg.label} phase, Cycle Days ${seg.startDay} to ${seg.endDay}${
-                      seg.calendarStart && seg.calendarEnd
-                        ? `, ${seg.calendarStart} to ${seg.calendarEnd}`
-                        : ''
-                    }`}
-                    className="h-full rounded-full transition-opacity focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--text-primary)]"
-                    style={{
-                      width: `${widthPct}%`,
-                      backgroundColor: seg.color,
-                      opacity: isInspected
-                        ? 1
-                        : cycleOverview.hasCycleAnchor
-                          ? isCurrent
-                            ? 1
-                            : 0.34
-                          : 0.25,
-                    }}
-                  />
-                );
-              })}
-            </div>
-
-            {cycleOverview.hasCycleAnchor && (
-              <div
-                className="absolute top-0 -translate-x-1/2 pointer-events-none"
-                style={{ left: `${cycleOverview.progressPercent}%` }}
-              >
-                <div
-                  className="w-5 h-5 rounded-full border-2 border-white shadow-sm"
-                  style={{ backgroundColor: activeSegment?.color ?? 'var(--accent-primary)' }}
-                />
-              </div>
-            )}
-
-            {/* Floating Interactive Phase Tooltip */}
-            {(() => {
-              const inspectedPhase = hoveredPhase ?? pinnedPhase;
-              const seg = inspectedPhase
-                ? cycleOverview.segments.find((s) => s.phase === inspectedPhase)
-                : null;
-              if (!seg) return null;
-
-              const midDay = (seg.startDay + seg.endDay) / 2;
-              const pct = Math.min(88, Math.max(12, (midDay / cycleOverview.referenceCycleLen) * 100));
-              const alignRight = pct > 54;
-
-              const formatShortCal = (iso: string) =>
-                parseISODateLocal(iso).toLocaleDateString(undefined, {
-                  month: 'short',
-                  day: 'numeric',
-                });
-
-              const isCurrent =
-                cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
-              const isCompleted =
-                cycleOverview.hasCycleAnchor &&
-                cycleOverview.currentCycleDay !== null &&
-                cycleOverview.currentCycleDay > seg.endDay;
-
-              return (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="absolute top-7 z-20 w-[212px] rounded-xl border p-2.5 shadow-lg backdrop-blur-md"
-                  style={{
-                    left: alignRight
-                      ? `clamp(4px, calc(${pct.toFixed(2)}% - 212px), calc(100% - 216px))`
-                      : `clamp(4px, ${pct.toFixed(2)}%, calc(100% - 216px))`,
-                    backgroundColor: 'var(--bg-card)',
-                    borderColor: seg.color,
-                  }}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-[11px] font-semibold" style={{ color: seg.color }}>
-                        {seg.label} Phase
-                      </p>
-                      <p className="text-[10px] text-[var(--text-muted)] tabular-nums">
-                        Days {seg.startDay}–{seg.endDay} ({seg.days}d)
-                      </p>
-                    </div>
-                    {pinnedPhase && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPinnedPhase(null);
-                          setHoveredPhase(null);
-                        }}
-                        aria-label="Close phase tooltip"
-                        className="min-h-[26px] min-w-[26px] rounded-md flex items-center justify-center text-[var(--text-muted)]"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                  {seg.calendarStart && seg.calendarEnd && (
-                    <p className="text-[11px] font-medium text-[var(--text-primary)] mt-1 tabular-nums">
-                      {formatShortCal(seg.calendarStart)} – {formatShortCal(seg.calendarEnd)}
-                    </p>
-                  )}
-                  <p className="text-[10px] text-[var(--text-secondary)] mt-0.5">
-                    {!cycleOverview.hasCycleAnchor
-                      ? 'Estimated baseline window'
-                      : isCurrent
-                        ? `Active now · Day ${cycleOverview.currentCycleDay}`
-                        : isCompleted
-                          ? 'Completed this cycle'
-                          : 'Upcoming in cycle'}
-                  </p>
-                </div>
-              );
-            })()}
-          </div>
-
-          {/* Interactive Phase Labels */}
-          <div className="grid grid-cols-4 gap-1.5 pt-0.5">
-            {cycleOverview.segments.map((seg) => {
-              const isCurrent =
-                cycleOverview.hasCycleAnchor && cycleOverview.currentPhase === seg.phase;
-              const isSelected = (hoveredPhase ?? pinnedPhase) === seg.phase;
-              return (
-                <button
-                  key={seg.phase}
-                  type="button"
-                  onPointerEnter={() => setHoveredPhase(seg.phase)}
-                  onPointerLeave={() => {
-                    if (pinnedPhase === null) setHoveredPhase(null);
-                  }}
-                  onClick={() =>
-                    setPinnedPhase((prev) => (prev === seg.phase ? null : seg.phase))
-                  }
-                  aria-pressed={pinnedPhase === seg.phase}
-                  className="min-h-[44px] rounded-lg px-2 py-1.5 border text-center transition-colors"
-                  style={
-                    isCurrent || isSelected
-                      ? {
-                          backgroundColor: seg.softBg,
-                          borderColor: seg.color,
-                        }
-                      : {
-                          backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--border-hairline)',
-                        }
-                  }
-                >
-                  <div className="flex items-center justify-center gap-1">
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: seg.color }}
-                    />
-                    <span
-                      className="text-[11px] font-semibold truncate"
-                      style={{ color: isCurrent || isSelected ? seg.color : 'var(--text-secondary)' }}
-                    >
-                      {seg.label}
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-[var(--text-muted)] tabular-nums mt-0.5">
-                    D{seg.startDay}–{seg.endDay}
-                  </p>
-                </button>
-              );
-            })}
-          </div>
-          </motion.section>
-        )}
-      </AnimatePresence>
-
-      {/* Core KPI Summary Cards (2x2 Compact Grid) */}
-      <motion.div layout="position" className="grid grid-cols-2 gap-3">
-        {featureVisibility.bleeding.enabled ? (
-          <>
-            <div className="card-surface rounded-2xl p-3.5">
-              <p className="text-xs text-[var(--text-muted)]">Avg Cycle Length</p>
-              <p className="text-xl font-bold tabular-nums mt-1">
-                {report.avgCycleLengthDays !== null ? `${report.avgCycleLengthDays} d` : '—'}
-              </p>
-              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                {report.cycleVariationDays !== null
-                  ? `Variation ${report.cycleVariationDays} d`
-                  : `${report.completedCyclesCount} completed`}
-              </p>
-            </div>
-
-            <div className="card-surface rounded-2xl p-3.5">
-              <p className="text-xs text-[var(--text-muted)]">Avg Bleed Duration</p>
-              <p className="text-xl font-bold tabular-nums mt-1">
-                {report.avgBleedDurationDays !== null ? `${report.avgBleedDurationDays} d` : '—'}
-              </p>
-              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                Max {report.maxBleedDurationDays ?? 0} d
-              </p>
-            </div>
-
-            <div className="card-surface rounded-2xl p-3.5">
-              <p className="text-xs text-[var(--text-muted)]">Avg Cycle Blood Loss</p>
-              <p className="text-xl font-bold tabular-nums mt-1">
-                {report.avgCycleBleedMl !== null ? `${report.avgCycleBleedMl} mL` : '—'}
-              </p>
-              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                Peak {report.maxCycleBleedMl ?? 0} mL
-              </p>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="card-surface rounded-2xl p-3.5">
-              <p className="text-xs text-[var(--text-muted)]">Days Logged</p>
-              <p className="text-xl font-bold tabular-nums mt-1">{report.totalDaysLogged}</p>
-              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                {report.endoHighPainDaysCount} high-pain days
-              </p>
-            </div>
-
-            {featureVisibility.tabs.meds && (
-              <div className="card-surface rounded-2xl p-3.5">
-                <p className="text-xs text-[var(--text-muted)]">As-Needed Doses</p>
-                <p className="text-xl font-bold tabular-nums mt-1">
-                  {report.prnRescueTotalDoses}
-                </p>
-                <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                  {report.prnRescueDaysCount} rescue days
-                </p>
-              </div>
-            )}
-          </>
-        )}
-
-        {featureVisibility.pain.enabled ? (
-          <div className="card-surface rounded-2xl p-3.5">
-            <p className="text-xs text-[var(--text-muted)]">Primary Pain Region</p>
-            <p className="text-sm font-semibold mt-1 truncate">
-              {report.topPainZones.length > 0
-                ? PELVIC_ZONE_LABELS[report.topPainZones[0].zone]
-                : 'None logged'}
-            </p>
-            <p className="text-[11px] text-[var(--text-muted)] mt-1 tabular-nums">
-              {report.topPainZones.length > 0
-                ? `${report.topPainZones[0].count} days affected`
-                : 'No pelvic zones active'}
-            </p>
-          </div>
-        ) : (
-          featureVisibility.bleeding.enabled && (
-            <div className="card-surface rounded-2xl p-3.5">
-              <p className="text-xs text-[var(--text-muted)]">Days Logged</p>
-              <p className="text-xl font-bold tabular-nums mt-1">{report.totalDaysLogged}</p>
-              <p className="text-[11px] text-[var(--text-muted)] mt-0.5 tabular-nums">
-                {report.cycles.length} {report.cycles.length === 1 ? 'cycle' : 'cycles'} tracked
-              </p>
-            </div>
-          )
-        )}
-      </motion.div>
 
       {/* Customizable Main Collapsible Cards with Enter, Exit & Layout Reorder Animations */}
       <AnimatePresence initial={false} mode="popLayout">
         {visibleCards.length === 0 ? (
           <motion.div
             key="empty-insights-cards"
-            layout="position"
-            initial={{ opacity: 0, y: 10, scale: 0.985 }}
+            layout={prefersReducedMotion ? undefined : 'position'}
+            initial={prefersReducedMotion ? false : { opacity: 0, y: 10, scale: 0.985 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -8, scale: 0.985 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            exit={
+              prefersReducedMotion
+                ? { opacity: 0, transition: { duration: 0 } }
+                : { opacity: 0, y: -8, scale: 0.985 }
+            }
+            transition={
+              prefersReducedMotion
+                ? { duration: 0 }
+                : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }
+            }
             className="card-surface rounded-2xl p-5 text-center space-y-2.5"
           >
             <p className="text-xs text-[var(--text-secondary)]">
@@ -2058,11 +2103,19 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
           visibleCards.map((cardId) => (
             <motion.div
               key={cardId}
-              layout="position"
-              initial={{ opacity: 0, y: 12, scale: 0.985 }}
+              layout={prefersReducedMotion ? undefined : 'position'}
+              initial={prefersReducedMotion ? false : { opacity: 0, y: 12, scale: 0.985 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -10, scale: 0.985 }}
-              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+              exit={
+                prefersReducedMotion
+                  ? { opacity: 0, transition: { duration: 0 } }
+                  : { opacity: 0, y: -10, scale: 0.985 }
+              }
+              transition={
+                prefersReducedMotion
+                  ? { duration: 0 }
+                  : { duration: 0.24, ease: [0.22, 1, 0.36, 1] }
+              }
             >
               {renderCard(cardId)}
             </motion.div>
@@ -2109,7 +2162,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                 type="button"
                 onClick={() => setIsCustomizeOpen(false)}
                 aria-label="Close Customize Insights"
-                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-muted)]"
+                className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-muted)] shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2127,9 +2180,13 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                   return (
                     <motion.div
                       key={cardId}
-                      layout="position"
-                      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                      className="rounded-xl p-2.5 border flex items-center justify-between gap-2"
+                      layout={prefersReducedMotion ? undefined : 'position'}
+                      transition={
+                        prefersReducedMotion
+                          ? { duration: 0 }
+                          : { duration: 0.18, ease: [0.22, 1, 0.36, 1] }
+                      }
+                      className="rounded-xl p-2.5 border flex items-center justify-between gap-2 min-w-0 card-elevate"
                       style={{
                         backgroundColor: isVisible ? 'var(--bg-canvas)' : 'var(--bg-subtle)',
                         borderColor: 'var(--border-hairline)',
@@ -2150,18 +2207,18 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                           onClick={() => moveCard(cardId, -1)}
                           disabled={visIdx === 0}
                           aria-label={`Move ${meta.title} up`}
-                          className="min-h-[38px] min-w-[38px] rounded-lg border border-[var(--border-hairline)] flex items-center justify-center disabled:opacity-30"
+                          className="min-h-[44px] min-w-[44px] rounded-lg border border-[var(--border-hairline)] flex items-center justify-center disabled:opacity-30"
                         >
-                          <ArrowUp className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                          <ArrowUp className="w-4 h-4 text-[var(--text-secondary)]" />
                         </button>
                         <button
                           type="button"
                           onClick={() => moveCard(cardId, 1)}
                           disabled={visIdx === availableModalCards.length - 1}
                           aria-label={`Move ${meta.title} down`}
-                          className="min-h-[38px] min-w-[38px] rounded-lg border border-[var(--border-hairline)] flex items-center justify-center disabled:opacity-30"
+                          className="min-h-[44px] min-w-[44px] rounded-lg border border-[var(--border-hairline)] flex items-center justify-center disabled:opacity-30"
                         >
-                          <ArrowDown className="w-3.5 h-3.5 text-[var(--text-secondary)]" />
+                          <ArrowDown className="w-4 h-4 text-[var(--text-secondary)]" />
                         </button>
                         <button
                           type="button"
@@ -2169,7 +2226,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                           aria-checked={isVisible}
                           aria-label={`Toggle ${meta.title} visibility`}
                           onClick={() => toggleCardVisibility(cardId)}
-                          className="min-h-[38px] min-w-[38px] rounded-lg border flex items-center justify-center transition-colors"
+                          className="min-h-[44px] min-w-[44px] rounded-lg border flex items-center justify-center transition-colors"
                           style={
                             isVisible
                               ? {
@@ -2185,9 +2242,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
                           }
                         >
                           {isVisible ? (
-                            <Eye className="w-3.5 h-3.5" />
+                            <Eye className="w-4 h-4" />
                           ) : (
-                            <EyeOff className="w-3.5 h-3.5" />
+                            <EyeOff className="w-4 h-4" />
                           )}
                         </button>
                       </div>

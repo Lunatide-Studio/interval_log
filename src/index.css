@@ -64,6 +64,43 @@
   box-shadow: var(--card-shadow);
 }
 
+.card-interactive {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .card-interactive:hover {
+    transform: translateY(-1.5px) scale(1.006);
+    box-shadow: 0 8px 20px -6px rgba(74, 124, 89, 0.16), 0 2px 6px rgba(17, 24, 39, 0.06);
+  }
+
+  .dark .card-interactive:hover {
+    box-shadow: 0 10px 24px -6px rgba(0, 0, 0, 0.55), 0 2px 8px -2px rgba(74, 124, 89, 0.22);
+  }
+}
+
+.card-interactive:active:not(:has(input:focus, select:focus, textarea:focus)) {
+  transform: scale(0.992);
+}
+
+/* Shadow-only elevation for Motion-animated cards so CSS transform never conflicts with layout springs */
+.card-elevate {
+  transition: box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .card-elevate:hover {
+    box-shadow: 0 8px 20px -6px rgba(74, 124, 89, 0.16), 0 2px 6px rgba(17, 24, 39, 0.06);
+  }
+
+  .dark .card-elevate:hover {
+    box-shadow: 0 10px 24px -6px rgba(0, 0, 0, 0.55), 0 2px 8px -2px rgba(74, 124, 89, 0.22);
+  }
+}
+
 .pt-safe {
   padding-top: env(safe-area-inset-top, 0px);
 }

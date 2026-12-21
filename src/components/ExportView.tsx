@@ -46,6 +46,7 @@ import {
   getSafetyNoteLogs,
   parseEncryptedVaultBackup,
   saveOrShareFile,
+  shareSavedFile,
 } from '../services/exportService';
 import { getCapacitorRuntimeStatus } from '../services/capacitorGuard';
 import { decryptVault } from '../services/cryptoService';
@@ -124,6 +125,11 @@ export const ExportView: React.FC<ExportViewProps> = ({
   const [busyAction, setBusyAction] = useState<ExportBusyAction | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [statusTone, setStatusTone] = useState<'success' | 'cancelled'>('success');
+  const [lastSavedFile, setLastSavedFile] = useState<{
+    uri: string;
+    filename: string;
+    title: string;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [nativeExportDiagnostic, setNativeExportDiagnostic] = useState<string | null>(null);
   const [lastPdfExport, setLastPdfExport] = useState<LastPdfExportInfo | null>(null);
@@ -156,6 +162,11 @@ export const ExportView: React.FC<ExportViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [backupStatusMsg, setBackupStatusMsg] = useState<string | null>(null);
   const [backupStatusTone, setBackupStatusTone] = useState<'success' | 'cancelled'>('success');
+  const [lastSavedBackup, setLastSavedBackup] = useState<{
+    uri: string;
+    filename: string;
+    title: string;
+  } | null>(null);
   const [backupErrorMsg, setBackupErrorMsg] = useState<string | null>(null);
   const [backupNativeDiagnostic, setBackupNativeDiagnostic] = useState<string | null>(null);
   const [pendingBackup, setPendingBackup] = useState<PendingRestoreBackup | null>(null);
@@ -313,6 +324,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
     setErrorMsg(null);
     setNativeExportDiagnostic(null);
     setStatusMsg(null);
+    setLastSavedFile(null);
     setBusyAction(mode === 'share' ? 'pdf-share' : 'pdf-download');
     try {
       const blob = generateEncryptedPdfBlob(
@@ -352,9 +364,18 @@ export const ExportView: React.FC<ExportViewProps> = ({
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
         setStatusTone('success');
         setStatusMsg(
-          `Encrypted PDF downloaded locally (${filename}, ${sizeKb} KB)${
-            result.savedLocation ? ` to ${result.savedLocation}` : ''
+          `Saved ${filename} (${sizeKb} KB)${
+            result.savedLocation ? ` to ${result.savedLocation}` : ' locally'
           }.`
+        );
+        setLastSavedFile(
+          result.savedUri
+            ? {
+                uri: result.savedUri,
+                filename,
+                title: 'Interval Log — Encrypted Clinical Report',
+              }
+            : null
         );
         setLastPdfExport({
           password: exportPassword,
@@ -408,6 +429,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
     setErrorMsg(null);
     setNativeExportDiagnostic(null);
     setStatusMsg(null);
+    setLastSavedFile(null);
     setBusyAction(mode === 'share' ? 'csv-share' : 'csv-download');
     try {
       const blob = await generateEncryptedCsvZipBlob(report, exportPassword);
@@ -428,9 +450,18 @@ export const ExportView: React.FC<ExportViewProps> = ({
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
         setStatusTone('success');
         setStatusMsg(
-          `AES-256 encrypted CSV ZIP downloaded locally (${filename}, ${sizeKb} KB)${
-            result.savedLocation ? ` to ${result.savedLocation}` : ''
+          `Saved ${filename} (${sizeKb} KB)${
+            result.savedLocation ? ` to ${result.savedLocation}` : ' locally'
           }.`
+        );
+        setLastSavedFile(
+          result.savedUri
+            ? {
+                uri: result.savedUri,
+                filename,
+                title: 'Interval Log — Encrypted Clinical CSV (AES-256 ZIP)',
+              }
+            : null
         );
       } else if (result.outcome === 'shared') {
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
@@ -471,6 +502,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
     setBackupErrorMsg(null);
     setBackupNativeDiagnostic(null);
     setBackupStatusMsg(null);
+    setLastSavedBackup(null);
     setBusyAction(mode === 'share' ? 'backup-share' : 'backup-download');
     try {
       const envelope = await onGetEncryptedEnvelope();
@@ -485,9 +517,18 @@ export const ExportView: React.FC<ExportViewProps> = ({
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
         setBackupStatusTone('success');
         setBackupStatusMsg(
-          `Encrypted vault backup downloaded locally (${filename}, ${sizeKb} KB)${
-            result.savedLocation ? ` to ${result.savedLocation}` : ''
+          `Saved ${filename} (${sizeKb} KB)${
+            result.savedLocation ? ` to ${result.savedLocation}` : ' locally'
           }. Your PIN is required to restore it.`
+        );
+        setLastSavedBackup(
+          result.savedUri
+            ? {
+                uri: result.savedUri,
+                filename,
+                title: 'Interval Log — Encrypted Vault Backup',
+              }
+            : null
         );
       } else if (result.outcome === 'shared') {
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
@@ -716,7 +757,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
         {statusMsg && (
           <div
             role="status"
-            className="p-3 rounded-xl text-xs flex items-start gap-2"
+            className="p-3 rounded-xl text-xs space-y-2"
             style={
               statusTone === 'cancelled'
                 ? {
@@ -731,12 +772,24 @@ export const ExportView: React.FC<ExportViewProps> = ({
                   }
             }
           >
-            {statusTone === 'cancelled' ? (
-              <Info className="w-4 h-4 shrink-0 mt-0.5" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2">
+              {statusTone === 'cancelled' ? (
+                <Info className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <span className="break-words min-w-0">{statusMsg}</span>
+            </div>
+            {statusTone === 'success' && lastSavedFile && (
+              <button
+                type="button"
+                onClick={() => void shareSavedFile(lastSavedFile)}
+                className="min-h-[44px] px-3 rounded-xl border border-[var(--accent-border)] bg-[var(--bg-card)] text-xs font-semibold text-[var(--accent-text)] inline-flex items-center gap-1.5"
+              >
+                <Share2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Share / Open File</span>
+              </button>
             )}
-            <span>{statusMsg}</span>
           </div>
         )}
 
@@ -1340,7 +1393,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
         {backupStatusMsg && (
           <div
             role="status"
-            className="p-3 rounded-xl text-xs flex items-start gap-2"
+            className="p-3 rounded-xl text-xs space-y-2"
             style={
               backupStatusTone === 'cancelled'
                 ? {
@@ -1355,12 +1408,24 @@ export const ExportView: React.FC<ExportViewProps> = ({
                   }
             }
           >
-            {backupStatusTone === 'cancelled' ? (
-              <Info className="w-4 h-4 shrink-0 mt-0.5" />
-            ) : (
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2">
+              {backupStatusTone === 'cancelled' ? (
+                <Info className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <span className="break-words min-w-0">{backupStatusMsg}</span>
+            </div>
+            {backupStatusTone === 'success' && lastSavedBackup && (
+              <button
+                type="button"
+                onClick={() => void shareSavedFile(lastSavedBackup)}
+                className="min-h-[44px] px-3 rounded-xl border border-[var(--accent-border)] bg-[var(--bg-card)] text-xs font-semibold text-[var(--accent-text)] inline-flex items-center gap-1.5"
+              >
+                <Share2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Share / Open Backup</span>
+              </button>
             )}
-            <span>{backupStatusMsg}</span>
           </div>
         )}
 
