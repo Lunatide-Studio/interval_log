@@ -7,10 +7,10 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 ## What's New
 
 ### v1.5.1
-- **Gummies Support:** Added `gummy` to treatment routes, dosage units (including `gummies`), per-slot dosage overrides, regimen/reminder token matching, and `MedicationsTab` selectors, plus six gummy catalog entries (Vitamin D3, Magnesium Glycinate, Melatonin, Iron + Vitamin C, Prenatal/Multivitamin, and Ginger Nausea) while preserving backward-compatible vault normalization.
-- **Collapsible Medication Schedule Lists:** Tapping a saved regimen medication's name toggles its linked schedules (`>= 44px` accessible button with `aria-expanded` / `aria-controls`) while keeping row actions separate and displaying a compact next-due/status summary chip (staying expanded while adding or editing a schedule for that medication).
-- **Post-Pin Draft Reset:** Pinning a catalog or custom medication immediately clears draft inputs via `resetDraftMedicationInputs()` without disturbing active schedule edit drawers on other regimen items.
-- **Optional PIN-Matched `.json` Backup Encryption:** Adds an optional **Encrypt with App PIN** toggle on manual `.json` vault backups using PBKDF2 (`150,000` SHA-256 iterations) + AES-256-GCM with a fresh per-backup 16-byte salt and 12-byte IV, with auto-detected restore and wrong-PIN / tamper rejection.
+- **Gummies Medication Support:** Added `'gummy'` as a first-class route/form and dosage unit (parsing both `gummy` and `gummies`, supporting per-slot overrides and catalog defaults) alongside six gummy catalog entries while keeping `1.4.4`/`1.4.5` vault normalization backward-compatible and lock-screen notifications strictly discreet.
+- **Collapsible Medication Schedule Lists:** Each saved regimen medication name now acts as an accessible tap-to-collapse toggle (`>= 44px`, `aria-expanded`, `aria-controls`) with a compact schedule count and next-due/overdue/paused summary chip when collapsed, keeping **Edit**, **Add Schedule**, and **Unpin** as sibling controls and respecting `useReducedMotion()`.
+- **Post-Pin Draft Reset:** Pinning a catalog or custom medication via **Pin to Regimen** now immediately clears the add-medication draft inputs (name, dose/unit/quantity, time, cadence, relief, and transient route fields) without disrupting active schedule edit drawers on other items.
+- **Optional PIN-Matched AES-256-GCM `.json` Backups:** Added an **Encrypt with App PIN** toggle in **Export → Full Encrypted Vault Backup** that encrypts manual `.json` backups using a fresh per-backup random 16-byte salt and 12-byte IV (without storing the PIN or altering local vault keys), supports plain `.json` export/import, auto-detects backup format on restore, tries active-PIN decryption automatically before prompting, rejects wrong PINs or tampered payloads safely, and re-encrypts restored plain `.json` backups under the active device key.
 
 ### v1.5.0
 - **Simple Period Calendar Mode (`simple_calendar`):** Non-destructive preset selectable during onboarding and in **Settings → Modular Features & Tracking Focus**. Features a focused month calendar, a single `0–5` flow-heaviness slider (with quick-tap `0–5` buttons), and a minimal 2-button bottom bar (**Export** and **Settings** only) wired to existing exports and theme controls—without ever deleting saved pain, mood, medication, or journal records.
@@ -63,3 +63,17 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 npm install
 npm run dev
 npx tsc --noEmit && npm run build
+```
+
+### Android APK Sync (Capacitor)
+
+When building the Android APK wrapper after updating web assets or Capacitor plugins (`@capacitor/filesystem`, `@capacitor/share`, `@capacitor/local-notifications`), ensure `android/app/build.gradle` (and any CI workflow fallback) sets `versionCode 10501` and `versionName "1.5.1"`, then run:
+
+```bash
+npm run build
+npx cap sync android
+```
+
+To enforce the optional **Prevent Screenshots (Android `FLAG_SECURE`)** toggle on native Android builds, register a Capacitor plugin exposing `ScreenSecurity.setFlagSecure({ enabled })`, `FlagSecure.setEnabled({ enabled })`, or `PrivacyScreen.enable()` / `disable()`.
+
+Android 13+ (`POST_NOTIFICATIONS`) permission is requested automatically when testing or enabling discreet lock-screen alerts. Alerts are delivered on the `interval_log_discreet_alerts` channel (`Discreet Check-ins`, default system sound, no bundled audio files) with generic text only.

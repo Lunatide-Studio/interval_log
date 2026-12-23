@@ -142,9 +142,10 @@ export default function App() {
   const [activeReminderBanner, setActiveReminderBanner] = useState<string | null>(null);
   const [showWelcomeWalkthrough, setShowWelcomeWalkthrough] = useState(false);
 
-  // Decrypted key & salt held strictly in memory; wiped immediately on lock
+  // Decrypted key, salt & active PIN held strictly in memory; wiped immediately on lock
   const cryptoKeyRef = useRef<CryptoKey | null>(null);
   const saltRef = useRef<Uint8Array | null>(null);
+  const activePinRef = useRef<string | null>(null);
   const vaultDataRef = useRef<AppVaultData | null>(null);
   const themePrefRef = useRef<ThemePreference>(DEFAULT_THEME_PREFERENCE);
   const persistSeqRef = useRef<number>(0);
@@ -179,6 +180,7 @@ export default function App() {
     persistSeqRef.current += 1;
     cryptoKeyRef.current = null;
     saltRef.current = null;
+    activePinRef.current = null;
     vaultDataRef.current = null;
     setVaultData(null);
     setIsLocked(true);
@@ -427,6 +429,7 @@ export default function App() {
 
     cryptoKeyRef.current = key;
     saltRef.current = salt;
+    activePinRef.current = pin;
     vaultDataRef.current = initial;
     setVaultData(initial);
     setHasVault(true);
@@ -481,6 +484,7 @@ export default function App() {
 
       cryptoKeyRef.current = key;
       saltRef.current = salt;
+      activePinRef.current = pin;
       vaultDataRef.current = cleanedData;
       setVaultData(cleanedData);
       setIsLocked(false);
@@ -497,6 +501,7 @@ export default function App() {
     await storageService.clearEncryptedVault();
     cryptoKeyRef.current = null;
     saltRef.current = null;
+    activePinRef.current = null;
     vaultDataRef.current = null;
     const safeTheme = sanitizeThemePreference(themePrefRef.current, false);
     if (
@@ -529,6 +534,7 @@ export default function App() {
       await storageService.saveEncryptedVault(newEnvelope);
       cryptoKeyRef.current = newKey;
       saltRef.current = newSalt;
+      activePinRef.current = newPin;
       return true;
     } catch {
       return false;
@@ -550,10 +556,63 @@ export default function App() {
       return storageService.loadEncryptedVault();
     }, []);
 
+  const handleGetPinEncryptedBackupEnvelope = useCallback(
+    async (
+      overridePin?: string
+    ): Promise<{ envelope: EncryptedVaultEnvelope | null; needsPin?: boolean }> => {
+      await persistQueueRef.current.catch(() => {});
+      const latestData = vaultDataRef.current;
+      if (!latestData) return { envelope: null };
+      const pinToUse = overridePin?.trim() || activePinRef.current;
+      if (!pinToUse) {
+        return { envelope: null, needsPin: true };
+      }
+      if (overridePin?.trim()) {
+        const stored = await storageService.loadEncryptedVault();
+        if (stored) {
+          try {
+            await decryptVault(stored, pinToUse);
+            activePinRef.current = pinToUse;
+          } catch {
+            throw new Error('Incorrect App PIN.');
+          }
+        }
+      }
+      // Fresh per-backup random 16-byte salt + fresh IV via encryptVault; never mutates local vault/session keys
+      const freshSalt = generateSalt();
+      const freshKey = await deriveKeyFromPin(pinToUse, freshSalt);
+      const envelope = await encryptVault(latestData, freshKey, freshSalt);
+      return { envelope };
+    },
+    []
+  );
+
+  const handleTryDecryptBackupWithActivePin = useCallback(
+    async (
+      envelope: EncryptedVaultEnvelope
+    ): Promise<{
+      data: AppVaultData;
+      key: CryptoKey;
+      salt: Uint8Array;
+      pinUsed: string;
+    } | null> => {
+      const pin = activePinRef.current;
+      if (!pin) return null;
+      try {
+        const decrypted = await decryptVault(envelope, pin);
+        return { ...decrypted, pinUsed: pin };
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
   const handleRestoreVault = useCallback(
     async (
       envelope: EncryptedVaultEnvelope,
-      decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array }
+      decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array },
+      restoredPin?: string
     ): Promise<void> => {
       persistSeqRef.current += 1;
       inMemoryFiredIdsRef.current.clear();
@@ -583,6 +642,52 @@ export default function App() {
       }
       cryptoKeyRef.current = decrypted.key;
       saltRef.current = decrypted.salt;
+      if (restoredPin) {
+        activePinRef.current = restoredPin;
+      }
+      vaultDataRef.current = cleanedData;
+      setVaultData(cleanedData);
+      setHasVault(true);
+      setShowWelcomeWalkthrough(cleanedData.hasSeenWalkthrough !== true);
+    },
+    []
+  );
+
+  const handleRestorePlainVault = useCallback(
+    async (plainData: AppVaultData): Promise<void> => {
+      const activeKey = cryptoKeyRef.current;
+      const activeSalt = saltRef.current;
+      if (!activeKey || !activeSalt) {
+        throw new Error('Unlock vault with your PIN before restoring an unencrypted backup.');
+      }
+      persistSeqRef.current += 1;
+      inMemoryFiredIdsRef.current.clear();
+      const normalizedData = normalizeVaultSchedulesOnRead(plainData);
+      const rawReminders = Array.isArray(normalizedData.reminders)
+        ? normalizedData.reminders
+        : [];
+      const cleanedData: AppVaultData = {
+        ...normalizedData,
+        reminders: deduplicateReminders(rawReminders),
+        clinicPrepChecklist: resolveClinicPrepChecklist(
+          normalizedData.clinicPrepChecklist
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      const envelope = await encryptVault(cleanedData, activeKey, activeSalt);
+      await storageService.saveEncryptedVault(envelope);
+      const safeTheme = sanitizeThemePreference(
+        themePrefRef.current,
+        Boolean(cleanedData.isSupporterUnlocked)
+      );
+      if (
+        safeTheme.colorId !== themePrefRef.current.colorId ||
+        safeTheme.intensity !== themePrefRef.current.intensity
+      ) {
+        setThemePref(safeTheme);
+        applyThemeToDocument(safeTheme);
+        void storageService.saveThemePreference(safeTheme);
+      }
       vaultDataRef.current = cleanedData;
       setVaultData(cleanedData);
       setHasVault(true);
@@ -1151,7 +1256,10 @@ export default function App() {
               }))
             }
             onGetEncryptedEnvelope={handleGetEncryptedEnvelope}
+            onGetPinEncryptedBackupEnvelope={handleGetPinEncryptedBackupEnvelope}
+            onTryDecryptBackupWithActivePin={handleTryDecryptBackupWithActivePin}
             onRestoreVault={handleRestoreVault}
+            onRestorePlainVault={handleRestorePlainVault}
             clinicPrepChecklist={clinicPrepChecklist}
             onAddClinicPrepItem={handleAddClinicPrepItem}
             onChangeClinicPrepChecklist={(nextChecklist) =>

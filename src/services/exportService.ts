@@ -43,6 +43,7 @@ import {
   getCapacitorRuntimeStatus,
   getMissingNativeExportPlugins,
 } from './capacitorGuard';
+import { normalizeVaultSchedulesOnRead } from './storageService';
 
 export { getCapacitorRuntimeStatus };
 export type { CapacitorRuntimeStatus };
@@ -574,6 +575,129 @@ export async function exportEncryptedVaultBackupFile(
   const jsonContent = buildEncryptedVaultBackupJson(envelope);
   const blob = new Blob([jsonContent], { type: 'application/json' });
   return saveOrShareFile(blob, filename, 'Interval Log — Encrypted Vault Backup', mode);
+}
+
+export interface PlainVaultBackupPayload {
+  app: 'IntervalLog';
+  format: 'plain_vault_json';
+  version: 1;
+  encrypted: false;
+  exportedAt: string;
+  vault: AppVaultData;
+}
+
+export function buildPlainVaultBackupJson(vault: AppVaultData): string {
+  const normalizedVault = normalizeVaultSchedulesOnRead(vault);
+  const payload: PlainVaultBackupPayload = {
+    app: 'IntervalLog',
+    format: 'plain_vault_json',
+    version: 1,
+    encrypted: false,
+    exportedAt: new Date().toISOString(),
+    vault: normalizedVault,
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export async function exportPlainVaultBackupFile(
+  vault: AppVaultData,
+  filename: string,
+  mode: ExportDeliveryMode = 'auto'
+): Promise<SaveFileResult> {
+  if (!vault || typeof vault.logs !== 'object' || vault.logs === null) {
+    return {
+      outcome: 'failed',
+      blobSize: 0,
+      errorDetail: 'Vault data is empty or incomplete.',
+    };
+  }
+  const jsonContent = buildPlainVaultBackupJson(vault);
+  const blob = new Blob([jsonContent], { type: 'application/json' });
+  return saveOrShareFile(
+    blob,
+    filename,
+    'Interval Log — Vault Backup (Unencrypted JSON)',
+    mode
+  );
+}
+
+export type ParsedVaultBackupResult =
+  | { kind: 'encrypted'; envelope: EncryptedVaultEnvelope }
+  | { kind: 'plain'; data: AppVaultData }
+  | null;
+
+export function parseVaultBackup(rawJson: string): ParsedVaultBackupResult {
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown> | null;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+
+    const hasAnyEncryptedField =
+      'salt' in parsed || 'iv' in parsed || 'ciphertext' in parsed;
+    if (hasAnyEncryptedField) {
+      const envelope = parseEncryptedVaultBackup(rawJson);
+      return envelope ? { kind: 'encrypted', envelope } : null;
+    }
+
+    let candidate: Record<string, unknown> | null = null;
+    if (
+      parsed.app === 'IntervalLog' &&
+      typeof parsed.vault === 'object' &&
+      parsed.vault !== null &&
+      !Array.isArray(parsed.vault)
+    ) {
+      candidate = parsed.vault as Record<string, unknown>;
+    } else if (
+      typeof parsed.logs === 'object' &&
+      parsed.logs !== null &&
+      !Array.isArray(parsed.logs) &&
+      Array.isArray(parsed.reminders)
+    ) {
+      candidate = parsed;
+    }
+
+    if (!candidate) return null;
+
+    if (
+      typeof candidate.logs !== 'object' ||
+      candidate.logs === null ||
+      Array.isArray(candidate.logs) ||
+      !Array.isArray(candidate.reminders)
+    ) {
+      return null;
+    }
+    if (candidate.savedRegimen !== undefined && !Array.isArray(candidate.savedRegimen)) {
+      return null;
+    }
+
+    const candidateVault: AppVaultData = {
+      ...(candidate as unknown as AppVaultData),
+      version:
+        typeof candidate.version === 'number' && Number.isFinite(candidate.version)
+          ? candidate.version
+          : 1,
+      aliasIdentifier:
+        typeof candidate.aliasIdentifier === 'string' ? candidate.aliasIdentifier : '',
+      discreetNotificationText:
+        typeof candidate.discreetNotificationText === 'string' &&
+        candidate.discreetNotificationText.trim().length > 0
+          ? candidate.discreetNotificationText
+          : 'Health check-in reminder',
+      preferredWeightUnit: candidate.preferredWeightUnit === 'kg' ? 'kg' : 'lbs',
+      updatedAt:
+        typeof candidate.updatedAt === 'string' && candidate.updatedAt.trim().length > 0
+          ? candidate.updatedAt
+          : new Date().toISOString(),
+    };
+
+    return {
+      kind: 'plain',
+      data: normalizeVaultSchedulesOnRead(candidateVault),
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -200,6 +200,8 @@ const REGIMEN_REMINDER_LABEL_STOP_WORDS = new Set([
   'capsules',
   'pill',
   'pills',
+  'gummy',
+  'gummies',
   'liquid',
   'patch',
   'patches',
@@ -327,6 +329,7 @@ function getCandidateBadgeLabel(item: {
 }): string {
   if (
     item.route === 'oral_liquid' ||
+    item.route === 'gummy' ||
     item.route === 'inhaler' ||
     item.route === 'infusion' ||
     item.route === 'injection' ||
@@ -516,6 +519,10 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   );
   const [logMedExpanded, setLogMedExpanded] = useState<boolean>(false);
   const [discreetLockExpanded, setDiscreetLockExpanded] = useState<boolean>(false);
+  // Local UI-only collapse state per regimen item (never persisted in AppVaultData)
+  const [collapsedRegimenScheduleIds, setCollapsedRegimenScheduleIds] = useState<
+    Record<string, boolean>
+  >({});
 
   const [tick, setTick] = useState(0);
   const [notifStatus, setNotifStatus] = useState<string | null>(null);
@@ -995,6 +1002,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       setEditScheduleError(null);
     }
     setRegimenExpanded(true);
+    setCollapsedRegimenScheduleIds((prev) =>
+      prev[item.id] ? { ...prev, [item.id]: false } : prev
+    );
     setInlineScheduleRegimenId(item.id);
     setInlineLabel('');
     setInlineStartTime(formatDoseTime24h(new Date().toISOString()) || '09:00');
@@ -1114,11 +1124,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
   const handleSelectCategory = (nextCat: TreatmentCategory) => {
     setTreatmentCategory(nextCat);
     const defaultOralRoute: TreatmentRoute =
-      dosageUnit === 'mL' || dosageUnit === 'drops' ? 'oral_liquid' : 'oral_pill';
+      dosageUnit === 'gummy'
+        ? 'gummy'
+        : dosageUnit === 'mL' || dosageUnit === 'drops'
+          ? 'oral_liquid'
+          : 'oral_pill';
     const isOralSelected =
       treatmentRoute === 'oral' ||
       treatmentRoute === 'oral_pill' ||
-      treatmentRoute === 'oral_liquid';
+      treatmentRoute === 'oral_liquid' ||
+      treatmentRoute === 'gummy';
     if (nextCat === 'infusion') {
       if (isOralSelected) setTreatmentRoute('infusion');
       if (treatmentCadence === 'as_needed') setTreatmentCadence('interval');
@@ -1147,6 +1162,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       name: item.genericName,
       keywords: item.keywords,
     });
+    setDosageQuantity(
+      defaultOralRoute === 'gummy' && parsed.dosageUnit !== 'gummy' ? '1' : ''
+    );
     if (item.category === 'Vitamin / Supplement') {
       setTreatmentCategory('supplement');
       setTreatmentRoute(defaultOralRoute);
@@ -1305,6 +1323,23 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     [dosageQuantity]
   );
 
+  const resetDraftMedicationInputs = () => {
+    setQuery('');
+    setSelectedName('');
+    setDosageAmount('');
+    setDosageUnit('mg');
+    setDosageQuantity('');
+    setDosageTime('');
+    setTreatmentCategory('prescription');
+    setTreatmentRoute('oral_pill');
+    setTreatmentCadence('daily');
+    setIntervalHoursInput('6');
+    setIntervalDaysInput('14');
+    setCycleDaysInput('');
+    setRelief('too_soon');
+    setShowDropdown(false);
+  };
+
   const handleAddMedication = () => {
     const nameToUse = (selectedName || query).trim();
     if (!nameToUse) return;
@@ -1360,18 +1395,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         }
       )
     );
-    setQuery('');
-    setSelectedName('');
-    setDosageAmount('');
-    setDosageUnit('mg');
-    setDosageQuantity('');
-    setDosageTime('');
-    setTreatmentCategory('prescription');
-    setTreatmentRoute('oral_pill');
-    setTreatmentCadence('daily');
-    setIntervalHoursInput('6');
-    setCycleDaysInput('');
-    setRelief('too_soon');
+    resetDraftMedicationInputs();
   };
 
   const handleUpdateRelief = (id: string, nextRelief: SymptomReliefOption) => {
@@ -1472,6 +1496,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
       intervalHours?: number;
       intervalDays?: number;
       cycleDays?: string;
+      clearDraftOnPin?: boolean;
     }
   ) => {
     const trimmedName = name.trim();
@@ -1514,6 +1539,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
         onChangeHiddenQuickLogKeys(hiddenQuickLogKeys.filter((k) => k !== pinnedKey));
       }
       setRegimenExpanded(true);
+      setRegimenNotice({
+        message: `Pinned ${trimmedName}${trimmedDosage ? ` (${trimmedDosage})` : ''} to Saved Active Regimen.`,
+      });
+      if (details?.clearDraftOnPin) {
+        resetDraftMedicationInputs();
+      }
     }
   };
 
@@ -2061,6 +2092,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
     setEditScheduleStartMode('preserved');
     setEditingScheduleId(rem.id);
     setEditScheduleEnabled(rem.enabled);
+    setCollapsedRegimenScheduleIds((prev) =>
+      prev[item.id] ? { ...prev, [item.id]: false } : prev
+    );
 
     const mode = resolveReminderScheduleMode(rem);
     const rule = resolveReminderRepeatRule(rem);
@@ -3873,6 +3907,35 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                   );
                   const showSlotDoseOnChips = scheduledDailyTotal.hasAnyOverride;
                   const isAddingInlineSchedule = inlineScheduleRegimenId === item.id;
+                  const hasActiveScheduleEdit =
+                    editingScheduleId !== null &&
+                    linkedReminders.some((rem) => rem.id === editingScheduleId);
+                  const isScheduleDrawerActive =
+                    isAddingInlineSchedule || hasActiveScheduleEdit;
+                  const hasScheduleContent =
+                    linkedRemindersCount > 0 || isAddingInlineSchedule;
+                  const isSchedulesExpanded =
+                    isScheduleDrawerActive ||
+                    collapsedRegimenScheduleIds[item.id] !== true;
+                  const schedulesPanelId = `regimen-schedules-panel-${item.id}`;
+                  const collapsedScheduleChipText = (() => {
+                    if (linkedRemindersCount === 0) return null;
+                    const countText = `${linkedRemindersCount} ${
+                      linkedRemindersCount === 1 ? 'schedule' : 'schedules'
+                    }`;
+                    if (isSchedulesExpanded) return countText;
+                    const nextEnabled = linkedReminders.find((rem) => rem.enabled);
+                    if (!nextEnabled) return `${countText} · Paused`;
+                    const status = getReminderCountdownStatus(nextEnabled, nowMs);
+                    if (status.isOverdue) {
+                      return status.dueClockLabel
+                        ? `${countText} · Due ${status.dueClockLabel}`
+                        : `${countText} · Overdue`;
+                    }
+                    const nextClock =
+                      status.dueClockLabel ?? formatClockTime12h(nextEnabled.time);
+                    return `${countText} · Next ${nextClock}`;
+                  })();
                   return (
                     <motion.div
                       key={item.id}
@@ -3908,9 +3971,40 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                         <div className="flex items-start justify-between gap-2 min-w-0">
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                              <p className="text-xs font-semibold text-[var(--text-primary)] break-words min-w-0 max-w-full">
-                                {item.name}
-                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isScheduleDrawerActive) return;
+                                  setCollapsedRegimenScheduleIds((prev) => ({
+                                    ...prev,
+                                    [item.id]: prev[item.id] !== true,
+                                  }));
+                                }}
+                                aria-expanded={
+                                  hasScheduleContent ? isSchedulesExpanded : false
+                                }
+                                aria-controls={schedulesPanelId}
+                                title={
+                                  isScheduleDrawerActive
+                                    ? 'Expanded while editing or adding schedule'
+                                    : hasScheduleContent
+                                      ? isSchedulesExpanded
+                                        ? `Collapse ${item.name} schedules`
+                                        : `Expand ${item.name} schedules`
+                                      : item.name
+                                }
+                                className="min-h-[44px] px-1.5 -ml-1.5 py-1 rounded-lg inline-flex items-center gap-1.5 text-left min-w-0 max-w-full hover:bg-[var(--bg-subtle)]/70 transition-colors"
+                              >
+                                <span className="text-xs font-semibold text-[var(--text-primary)] break-words min-w-0">
+                                  {item.name}
+                                </span>
+                                {hasScheduleContent &&
+                                  (isSchedulesExpanded ? (
+                                    <ChevronUp className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                                  ))}
+                              </button>
                               <span
                                 className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0"
                                 style={{
@@ -3920,9 +4014,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                               >
                                 {badge}
                               </span>
-                              {linkedRemindersCount > 0 && (
+                              {collapsedScheduleChipText && (
                                 <span
-                                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums inline-flex items-center gap-1 shrink-0"
+                                  className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums inline-flex items-center gap-1 min-w-0 max-w-full"
                                   style={{
                                     backgroundColor: 'var(--bg-subtle)',
                                     color: 'var(--text-secondary)',
@@ -3933,9 +4027,8 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                   } linked`}
                                 >
                                   <Bell className="w-2.5 h-2.5 shrink-0 text-[var(--accent-text)]" />
-                                  <span>
-                                    {linkedRemindersCount}{' '}
-                                    {linkedRemindersCount === 1 ? 'schedule' : 'schedules'}
+                                  <span className="truncate">
+                                    {collapsedScheduleChipText}
                                   </span>
                                 </span>
                               )}
@@ -3972,6 +4065,12 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                               ) {
                                 cancelEditingSchedule();
                               }
+                              setCollapsedRegimenScheduleIds((prev) => {
+                                if (!(item.id in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[item.id];
+                                return next;
+                              });
                               onChangeSavedRegimen(savedRegimen.filter((r) => r.id !== item.id));
                             }}
                             aria-label={`Unpin ${item.name} from regimen`}
@@ -4229,8 +4328,9 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                       </div>
 
                       <AnimatePresence initial={false}>
-                        {(linkedRemindersCount > 0 || isAddingInlineSchedule) && (
+                        {hasScheduleContent && isSchedulesExpanded && (
                           <motion.div
+                            id={schedulesPanelId}
                             key="regimen-schedules-panel"
                             layout={!prefersReducedMotion}
                             initial={prefersReducedMotion ? false : { opacity: 0, y: -6 }}
@@ -5743,6 +5843,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                                 [
                                   'oral_pill',
                                   'oral_liquid',
+                                  'gummy',
                                   'inhaler',
                                   'injection',
                                   'infusion',
@@ -6175,7 +6276,16 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                     id="add-med-dose-unit"
                     aria-label="Dose unit"
                     value={dosageUnit}
-                    onChange={(e) => setDosageUnit(e.target.value as DosageUnit)}
+                    onChange={(e) => {
+                      const nextUnit = e.target.value as DosageUnit;
+                      setDosageUnit(nextUnit);
+                      if (
+                        nextUnit === 'gummy' &&
+                        (treatmentRoute === 'oral_pill' || treatmentRoute === 'oral')
+                      ) {
+                        setTreatmentRoute('gummy');
+                      }
+                    }}
                     className="w-full min-h-[44px] px-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)]"
                   >
                     {DOSAGE_UNITS.map((unit) => (
@@ -6337,6 +6447,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                         [
                           'oral_pill',
                           'oral_liquid',
+                          'gummy',
                           'inhaler',
                           'injection',
                           'infusion',
@@ -6353,7 +6464,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                             type="button"
                             onClick={() => setTreatmentRoute(routeOpt)}
                             aria-pressed={active}
-                            className="min-h-[36px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors"
+                            className="min-h-[44px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors"
                             style={
                               active
                                 ? {
@@ -6545,6 +6656,7 @@ export const MedicationsTab: React.FC<MedicationsTabProps> = ({
                         treatmentCadence === 'cyclic'
                           ? cycleDaysInput.trim() || undefined
                           : undefined,
+                      clearDraftOnPin: true,
                     }
                   )
                 }

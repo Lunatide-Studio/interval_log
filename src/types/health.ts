@@ -78,6 +78,7 @@ export type TreatmentCategory =
 export type TreatmentRoute =
   | 'oral_pill'
   | 'oral_liquid'
+  | 'gummy'
   | 'oral'
   | 'inhaler'
   | 'injection'
@@ -95,6 +96,7 @@ export type DosageUnit =
   | 'IU'
   | 'units'
   | 'patch'
+  | 'gummy'
   | 'drops'
   | 'other';
 

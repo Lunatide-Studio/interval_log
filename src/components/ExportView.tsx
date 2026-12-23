@@ -44,10 +44,11 @@ import {
   PdfLayoutDensity,
   PdfPaperSize,
   exportEncryptedVaultBackupFile,
+  exportPlainVaultBackupFile,
   generateEncryptedCsvZipBlob,
   generateEncryptedPdfBlob,
   getSafetyNoteLogs,
-  parseEncryptedVaultBackup,
+  parseVaultBackup,
   saveOrShareFile,
   shareSavedFile,
 } from '../services/exportService';
@@ -66,10 +67,23 @@ interface ExportViewProps {
   selectedDate?: string;
   onUpdateLog?: (date: string, updated: DailyLog) => void;
   onGetEncryptedEnvelope: () => Promise<EncryptedVaultEnvelope | null>;
+  onGetPinEncryptedBackupEnvelope?: (
+    overridePin?: string
+  ) => Promise<{ envelope: EncryptedVaultEnvelope | null; needsPin?: boolean }>;
+  onTryDecryptBackupWithActivePin?: (
+    envelope: EncryptedVaultEnvelope
+  ) => Promise<{
+    data: AppVaultData;
+    key: CryptoKey;
+    salt: Uint8Array;
+    pinUsed: string;
+  } | null>;
   onRestoreVault: (
     envelope: EncryptedVaultEnvelope,
-    decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array }
+    decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array },
+    restoredPin?: string
   ) => Promise<void>;
+  onRestorePlainVault?: (plainData: AppVaultData) => Promise<void>;
   clinicPrepChecklist?: ClinicPrepChecklistItem[];
   onAddClinicPrepItem?: (text: string) => boolean | void;
   onChangeClinicPrepChecklist: (items: ClinicPrepChecklistItem[]) => void;
@@ -83,12 +97,22 @@ interface PendingRestoreBackup {
   envelope: EncryptedVaultEnvelope;
 }
 
-interface VerifiedRestorePayload {
-  filename: string;
-  envelope: EncryptedVaultEnvelope;
-  decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array };
-  logCount: number;
-}
+type VerifiedRestorePayload =
+  | {
+      kind: 'encrypted';
+      filename: string;
+      envelope: EncryptedVaultEnvelope;
+      decrypted: { data: AppVaultData; key: CryptoKey; salt: Uint8Array };
+      usedPin?: string;
+      decryptedWithActivePin?: boolean;
+      logCount: number;
+    }
+  | {
+      kind: 'plain';
+      filename: string;
+      plainData: AppVaultData;
+      logCount: number;
+    };
 
 type ExportBusyAction =
   | 'pdf-download'
@@ -111,7 +135,10 @@ export const ExportView: React.FC<ExportViewProps> = ({
   selectedDate,
   onUpdateLog,
   onGetEncryptedEnvelope,
+  onGetPinEncryptedBackupEnvelope,
+  onTryDecryptBackupWithActivePin,
   onRestoreVault,
+  onRestorePlainVault,
   clinicPrepChecklist,
   onAddClinicPrepItem,
   onChangeClinicPrepChecklist,
@@ -213,8 +240,14 @@ export const ExportView: React.FC<ExportViewProps> = ({
     }
   }, [safetyEntriesCount, safetyNoteAllowed, includeSafetyNotes]);
 
-  // Encrypted Vault Backup & Restore state
+  // Encrypted / Plain .json Vault Backup & Restore state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [encryptBackupWithPin, setEncryptBackupWithPin] = useState(true);
+  const [pendingExportPinMode, setPendingExportPinMode] =
+    useState<ExportDeliveryMode | null>(null);
+  const [exportAuthPin, setExportAuthPin] = useState('');
+  const [showExportAuthPin, setShowExportAuthPin] = useState(false);
+  const [exportAuthPinError, setExportAuthPinError] = useState<string | null>(null);
   const [backupStatusMsg, setBackupStatusMsg] = useState<string | null>(null);
   const [backupStatusTone, setBackupStatusTone] = useState<'success' | 'cancelled'>('success');
   const [lastSavedBackup, setLastSavedBackup] = useState<{
@@ -396,7 +429,67 @@ export const ExportView: React.FC<ExportViewProps> = ({
     }
   };
 
-  const handleRestorePastedText = () => {
+  const beginRestoreFromRawJson = async (rawText: string, filename: string): Promise<boolean> => {
+    const parsed = parseVaultBackup(rawText);
+    if (!parsed) {
+      setBackupErrorMsg(
+        'Invalid backup format. Provide a valid Interval Log .json backup (PIN-encrypted or unencrypted vault JSON).'
+      );
+      return false;
+    }
+
+    if (parsed.kind === 'plain') {
+      if (
+        typeof parsed.data !== 'object' ||
+        parsed.data === null ||
+        typeof parsed.data.logs !== 'object' ||
+        parsed.data.logs === null
+      ) {
+        setBackupErrorMsg('Backup payload structure is invalid.');
+        return false;
+      }
+      const logCount = Object.keys(parsed.data.logs).length;
+      setVerifiedRestore({
+        kind: 'plain',
+        filename,
+        plainData: parsed.data,
+        logCount,
+      });
+      return true;
+    }
+
+    if (onTryDecryptBackupWithActivePin) {
+      const autoDecrypted = await onTryDecryptBackupWithActivePin(parsed.envelope);
+      if (
+        autoDecrypted &&
+        typeof autoDecrypted.data === 'object' &&
+        autoDecrypted.data !== null &&
+        typeof autoDecrypted.data.logs === 'object' &&
+        autoDecrypted.data.logs !== null
+      ) {
+        const logCount = Object.keys(autoDecrypted.data.logs).length;
+        setVerifiedRestore({
+          kind: 'encrypted',
+          filename,
+          envelope: parsed.envelope,
+          decrypted: {
+            data: autoDecrypted.data,
+            key: autoDecrypted.key,
+            salt: autoDecrypted.salt,
+          },
+          usedPin: autoDecrypted.pinUsed,
+          decryptedWithActivePin: true,
+          logCount,
+        });
+        return true;
+      }
+    }
+
+    setPendingBackup({ filename, envelope: parsed.envelope });
+    return true;
+  };
+
+  const handleRestorePastedText = async () => {
     setBackupErrorMsg(null);
     setBackupStatusMsg(null);
     setPinVerifyError(null);
@@ -404,16 +497,11 @@ export const ExportView: React.FC<ExportViewProps> = ({
     setShowBackupPin(false);
     setVerifiedRestore(null);
 
-    const envelope = parseEncryptedVaultBackup(pastedBackupText);
-    if (!envelope) {
-      setBackupErrorMsg(
-        'Invalid backup text. Paste the full Interval Log JSON backup containing salt, iv, and ciphertext.'
-      );
-      return;
+    const accepted = await beginRestoreFromRawJson(pastedBackupText, 'pasted-backup.json');
+    if (accepted) {
+      setShowPasteRestore(false);
+      setPastedBackupText('');
     }
-    setPendingBackup({ filename: 'pasted-backup.json', envelope });
-    setShowPasteRestore(false);
-    setPastedBackupText('');
   };
 
   const resolveMissingPluginDiagnostic = (
@@ -615,35 +703,68 @@ export const ExportView: React.FC<ExportViewProps> = ({
     }
   };
 
-  const handleExportVaultBackup = async (mode: ExportDeliveryMode) => {
+  const handleExportVaultBackup = async (
+    mode: ExportDeliveryMode,
+    overridePin?: string
+  ) => {
     setBackupErrorMsg(null);
     setBackupNativeDiagnostic(null);
     setBackupStatusMsg(null);
+    setExportAuthPinError(null);
     setLastSavedBackup(null);
     setBusyAction(mode === 'share' ? 'backup-share' : 'backup-download');
     try {
-      const envelope = await onGetEncryptedEnvelope();
-      if (!envelope) {
-        setBackupErrorMsg('No encrypted vault found in local storage.');
-        return;
+      const dateStamp = formatLocalDateISO(new Date());
+      let filename: string;
+      let title: string;
+      let result;
+
+      if (encryptBackupWithPin) {
+        let envelope: EncryptedVaultEnvelope | null = null;
+        if (onGetPinEncryptedBackupEnvelope) {
+          const res = await onGetPinEncryptedBackupEnvelope(overridePin);
+          if (res.needsPin) {
+            setPendingExportPinMode(mode);
+            return;
+          }
+          envelope = res.envelope;
+        } else {
+          envelope = await onGetEncryptedEnvelope();
+        }
+        if (!envelope) {
+          setBackupErrorMsg('No encrypted vault found in local storage.');
+          return;
+        }
+        setPendingExportPinMode(null);
+        setExportAuthPin('');
+        setShowExportAuthPin(false);
+        filename = `interval-log-backup-${dateStamp}.json`;
+        title = 'Interval Log — Encrypted Vault Backup';
+        result = await exportEncryptedVaultBackupFile(envelope, filename, mode);
+      } else {
+        filename = `interval-log-plain-backup-${dateStamp}.json`;
+        title = 'Interval Log — Vault Backup (Unencrypted JSON)';
+        result = await exportPlainVaultBackupFile(vault, filename, mode);
       }
-      const filename = `interval-log-backup-${formatLocalDateISO(new Date())}.json`;
-      const result = await exportEncryptedVaultBackupFile(envelope, filename, mode);
 
       if (result.outcome === 'downloaded') {
         const sizeKb = Math.max(1, Math.round(result.blobSize / 1024));
         setBackupStatusTone('success');
         setBackupStatusMsg(
-          `Saved ${filename} (${sizeKb} KB)${
-            result.savedLocation ? ` to ${result.savedLocation}` : ' locally'
-          }. Your PIN is required to restore it.`
+          encryptBackupWithPin
+            ? `Saved ${filename} (${sizeKb} KB)${
+                result.savedLocation ? ` to ${result.savedLocation}` : ' locally'
+              }. Encrypted with your active App PIN — restoring it requires that PIN.`
+            : `Saved unencrypted ${filename} (${sizeKb} KB)${
+                result.savedLocation ? ` to ${result.savedLocation}` : ' locally'
+              }. Handle carefully since this JSON file is not encrypted.`
         );
         setLastSavedBackup(
           result.savedUri
             ? {
                 uri: result.savedUri,
                 filename,
-                title: 'Interval Log — Encrypted Vault Backup',
+                title,
               }
             : null
         );
@@ -652,7 +773,9 @@ export const ExportView: React.FC<ExportViewProps> = ({
         const sharedName = result.sharedFilename ?? filename;
         setBackupStatusTone('success');
         setBackupStatusMsg(
-          `Encrypted vault backup shared (${sharedName}, ${sizeKb} KB). Your PIN is required to restore it.`
+          encryptBackupWithPin
+            ? `Encrypted vault backup shared (${sharedName}, ${sizeKb} KB). Restoring it requires the App PIN active at export time.`
+            : `Unencrypted vault backup shared (${sharedName}, ${sizeKb} KB). Handle carefully.`
         );
       } else if (result.outcome === 'cancelled') {
         setBackupStatusTone('cancelled');
@@ -664,21 +787,38 @@ export const ExportView: React.FC<ExportViewProps> = ({
         );
       } else {
         setBackupErrorMsg(
-          result.errorDetail || 'Could not save or share the encrypted vault backup.'
+          result.errorDetail || 'Could not save or share the vault backup.'
         );
         setBackupNativeDiagnostic(
           resolveMissingPluginDiagnostic(result.missingNativePlugins)
         );
       }
     } catch (err) {
-      setBackupErrorMsg(
-        err instanceof Error
-          ? `Backup export error: ${err.message}`
-          : 'Could not export encrypted vault backup.'
-      );
+      if (pendingExportPinMode) {
+        setExportAuthPinError(
+          err instanceof Error ? err.message : 'Incorrect App PIN.'
+        );
+      } else {
+        setBackupErrorMsg(
+          err instanceof Error
+            ? `Backup export error: ${err.message}`
+            : 'Could not export vault backup.'
+        );
+      }
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleConfirmExportWithPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingExportPinMode) return;
+    const trimmed = exportAuthPin.trim();
+    if (trimmed.length < 4) {
+      setExportAuthPinError('Enter your active App PIN to encrypt this backup.');
+      return;
+    }
+    await handleExportVaultBackup(pendingExportPinMode, trimmed);
   };
 
   const handleBackupFileSelected = async (
@@ -697,14 +837,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
 
     try {
       const rawText = await file.text();
-      const envelope = parseEncryptedVaultBackup(rawText);
-      if (!envelope) {
-        setBackupErrorMsg(
-          'Invalid backup file. Please select an Interval Log .json backup containing salt, iv, and ciphertext.'
-        );
-        return;
-      }
-      setPendingBackup({ filename: file.name, envelope });
+      await beginRestoreFromRawJson(rawText, file.name);
     } catch {
       setBackupErrorMsg('Could not read the selected backup file.');
     }
@@ -717,7 +850,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
 
     const trimmedPin = backupPin.trim();
     if (trimmedPin.length < 4) {
-      setPinVerifyError('Enter the PIN that was used to create this backup.');
+      setPinVerifyError('Enter the PIN that was active when this backup was exported.');
       return;
     }
 
@@ -735,16 +868,19 @@ export const ExportView: React.FC<ExportViewProps> = ({
       }
       const logCount = Object.keys(decrypted.data.logs).length;
       setVerifiedRestore({
+        kind: 'encrypted',
         filename: pendingBackup.filename,
         envelope: pendingBackup.envelope,
         decrypted,
+        usedPin: trimmedPin,
+        decryptedWithActivePin: false,
         logCount,
       });
       setPendingBackup(null);
       setBackupPin('');
     } catch {
       setPinVerifyError(
-        'Incorrect PIN for this backup file, or the backup file is corrupted.'
+        'Incorrect PIN for this backup file, or the backup file was modified or corrupted.'
       );
     } finally {
       setIsVerifyingPin(false);
@@ -755,7 +891,18 @@ export const ExportView: React.FC<ExportViewProps> = ({
     if (!verifiedRestore) return;
     setIsApplyingRestore(true);
     try {
-      await onRestoreVault(verifiedRestore.envelope, verifiedRestore.decrypted);
+      if (verifiedRestore.kind === 'plain') {
+        if (!onRestorePlainVault) {
+          throw new Error('Plain backup restore handler is unavailable.');
+        }
+        await onRestorePlainVault(verifiedRestore.plainData);
+      } else {
+        await onRestoreVault(
+          verifiedRestore.envelope,
+          verifiedRestore.decrypted,
+          verifiedRestore.usedPin
+        );
+      }
       const countText = `${verifiedRestore.logCount} daily log${
         verifiedRestore.logCount === 1 ? '' : 's'
       }`;
@@ -764,9 +911,13 @@ export const ExportView: React.FC<ExportViewProps> = ({
       setBackupStatusMsg(
         `Backup restored (${countText}). Local encrypted storage has been updated.`
       );
-      setRestoreToast(`Encrypted backup restored (${countText}).`);
-    } catch {
-      setBackupErrorMsg('Failed to save the restored backup to local storage.');
+      setRestoreToast(`Vault backup restored (${countText}).`);
+    } catch (err) {
+      setBackupErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Failed to save the restored backup to local storage.'
+      );
       setVerifiedRestore(null);
     } finally {
       setIsApplyingRestore(false);
@@ -1861,10 +2012,50 @@ export const ExportView: React.FC<ExportViewProps> = ({
         {backupExpanded && (
           <div className="px-4 pb-4 pt-3 border-t border-[var(--border-hairline)] space-y-4">
             <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-              Transfer or restore your complete offline health vault across devices. The exported{' '}
-              <span className="font-mono">.json</span> file preserves your AES-GCM encrypted payload
-              and remains unreadable without your PIN.
+              Transfer or restore your complete offline health vault across devices via{' '}
+              <span className="font-mono">.json</span> backup files.
             </p>
+
+            {/* Optional PIN-Matched Encryption Toggle */}
+            <div className="rounded-xl p-3 bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">
+                    Encrypt with App PIN
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                    {encryptBackupWithPin
+                      ? 'Exports AES-256-GCM encrypted .json using a fresh per-backup salt derived from your active App PIN.'
+                      : 'Exports unencrypted plain .json (readable without a PIN).'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={encryptBackupWithPin}
+                  aria-label="Encrypt with App PIN"
+                  onClick={() => setEncryptBackupWithPin((prev) => !prev)}
+                  className="min-h-[44px] min-w-[56px] px-1.5 flex items-center justify-center shrink-0"
+                >
+                  <span
+                    className="w-11 h-6 rounded-full p-0.5 transition-colors flex items-center"
+                    style={{
+                      backgroundColor: encryptBackupWithPin
+                        ? 'var(--accent-primary)'
+                        : 'var(--border-hairline)',
+                      justifyContent: encryptBackupWithPin ? 'flex-end' : 'flex-start',
+                    }}
+                  >
+                    <span className="w-5 h-5 rounded-full bg-white shadow-xs block" />
+                  </span>
+                </button>
+              </div>
+              <p className="text-[11px] text-[var(--text-muted)] leading-relaxed pt-1 border-t border-[var(--border-hairline)]">
+                {encryptBackupWithPin
+                  ? 'Note: Restoring a PIN-encrypted backup requires the App PIN that was active when that backup was exported.'
+                  : 'Warning: Anyone with this plain .json file can read your health logs without a PIN. If restored later, records are re-encrypted under your active device PIN.'}
+              </p>
+            </div>
 
             {backupErrorMsg && (
               <div className="space-y-1" role="alert">
@@ -1931,7 +2122,9 @@ export const ExportView: React.FC<ExportViewProps> = ({
                   <span>
                     {busyAction === 'backup-download'
                       ? 'Downloading Backup...'
-                      : 'Download Locally'}
+                      : encryptBackupWithPin
+                        ? 'Download Encrypted (.json)'
+                        : 'Download Plain (.json)'}
                   </span>
                 </button>
 
@@ -1974,7 +2167,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
                 >
                   {showPasteRestore
                     ? 'Hide pasted backup box'
-                    : 'Or paste encrypted backup text'}
+                    : 'Or paste backup JSON text'}
                 </button>
 
                 {showPasteRestore && (
@@ -1982,14 +2175,14 @@ export const ExportView: React.FC<ExportViewProps> = ({
                     <textarea
                       value={pastedBackupText}
                       onChange={(e) => setPastedBackupText(e.target.value)}
-                      placeholder='Paste your Interval Log backup JSON text here...'
-                      aria-label="Paste encrypted backup JSON text"
+                      placeholder='Paste your Interval Log backup JSON text here (encrypted or plain)...'
+                      aria-label="Paste backup JSON text"
                       rows={4}
                       className="w-full p-2.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-hairline)] font-mono text-[11px] text-[var(--text-primary)]"
                     />
                     <button
                       type="button"
-                      onClick={handleRestorePastedText}
+                      onClick={() => void handleRestorePastedText()}
                       disabled={!pastedBackupText.trim()}
                       className="w-full min-h-[44px] px-4 rounded-xl text-xs font-semibold text-white disabled:opacity-50"
                       style={{ backgroundColor: 'var(--accent-primary)' }}
@@ -2065,6 +2258,96 @@ export const ExportView: React.FC<ExportViewProps> = ({
         )}
       </section>
 
+      {/* Optional Export PIN Verification Modal (Fallback if session PIN unavailable) */}
+      {pendingExportPinMode && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="export-pin-title"
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={(e) => void handleConfirmExportWithPin(e)}
+            className="card-surface w-full max-w-sm rounded-2xl p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                style={{
+                  backgroundColor: 'var(--accent-soft-bg)',
+                  color: 'var(--accent-text)',
+                  border: '1px solid var(--accent-border)',
+                }}
+              >
+                <Lock className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3
+                  id="export-pin-title"
+                  className="text-sm font-semibold text-[var(--text-primary)]"
+                >
+                  Confirm App PIN for Backup
+                </h3>
+                <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                  Enter your active App PIN to encrypt this backup with a fresh salt.
+                </p>
+              </div>
+            </div>
+
+            <div className="relative flex items-center">
+              <input
+                type={showExportAuthPin ? 'text' : 'password'}
+                inputMode="numeric"
+                autoFocus
+                value={exportAuthPin}
+                onChange={(e) => setExportAuthPin(e.target.value)}
+                placeholder="Active App PIN"
+                aria-label="Active App PIN"
+                className="w-full min-h-[46px] pl-3.5 pr-12 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm"
+              />
+              <button
+                type="button"
+                onClick={() => setShowExportAuthPin((s) => !s)}
+                aria-label={showExportAuthPin ? 'Hide PIN' : 'Show PIN'}
+                className="min-h-[44px] min-w-[44px] absolute right-0.5 flex items-center justify-center text-[var(--text-muted)]"
+              >
+                {showExportAuthPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+
+            {exportAuthPinError && (
+              <p className="text-xs font-medium text-red-600 dark:text-red-400" role="alert">
+                {exportAuthPinError}
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => {
+                  setPendingExportPinMode(null);
+                  setExportAuthPin('');
+                  setExportAuthPinError(null);
+                  setShowExportAuthPin(false);
+                }}
+                className="min-h-[44px] px-4 rounded-xl text-xs font-semibold bg-[var(--bg-subtle)] border border-[var(--border-hairline)] text-[var(--text-secondary)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyAction !== null}
+                className="min-h-[44px] px-4 rounded-xl text-xs font-semibold text-white disabled:opacity-50"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                {busyAction !== null ? 'Encrypting...' : 'Encrypt & Export'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Step 1 Modal: Verify Backup PIN before Overwriting Storage */}
       {pendingBackup && (
         <div
@@ -2096,11 +2379,11 @@ export const ExportView: React.FC<ExportViewProps> = ({
                   Enter Backup PIN
                 </h3>
                 <p className="text-xs text-[var(--text-muted)] mt-0.5 break-all">
-                  Enter the PIN that was used to create{' '}
+                  Enter the PIN that was active when{' '}
                   <span className="font-mono text-[var(--text-secondary)]">
                     {pendingBackup.filename}
-                  </span>
-                  .
+                  </span>{' '}
+                  was exported.
                 </p>
               </div>
             </div>
@@ -2182,10 +2465,15 @@ export const ExportView: React.FC<ExportViewProps> = ({
                   Replace Local Records?
                 </h3>
                 <p className="text-xs text-[var(--text-secondary)] mt-1 leading-relaxed">
-                  This will replace your current local records with the restored backup. Continue?
+                  {verifiedRestore.kind === 'plain'
+                    ? 'This will replace your current local records with the unencrypted JSON backup and encrypt them under your active device PIN. Continue?'
+                    : verifiedRestore.decryptedWithActivePin
+                      ? 'Encrypted backup verified with your active App PIN. Replacing local records cannot be undone. Continue?'
+                      : 'This will replace your current local records with the restored backup. Continue?'}
                 </p>
                 <p className="text-[11px] text-[var(--text-muted)] mt-2 tabular-nums">
-                  Verified backup: {verifiedRestore.logCount} daily log
+                  Verified {verifiedRestore.kind === 'plain' ? 'plain JSON' : 'encrypted'} backup:{' '}
+                  {verifiedRestore.logCount} daily log
                   {verifiedRestore.logCount === 1 ? '' : 's'} ({verifiedRestore.filename})
                 </p>
               </div>

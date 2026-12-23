@@ -6,6 +6,7 @@ import {
   SavedRegimenItem,
   ScheduledDoseSlot,
   ThemePreference,
+  TreatmentRoute,
 } from '../types/health';
 import { DEFAULT_THEME_PREFERENCE } from '../data/themes';
 
@@ -17,7 +18,22 @@ const VALID_DOSAGE_UNITS = new Set<DosageUnit>([
   'IU',
   'units',
   'patch',
+  'gummy',
   'drops',
+  'other',
+]);
+
+const VALID_TREATMENT_ROUTES = new Set<TreatmentRoute>([
+  'oral_pill',
+  'oral_liquid',
+  'gummy',
+  'oral',
+  'inhaler',
+  'injection',
+  'infusion',
+  'patch',
+  'topical',
+  'suppository',
   'other',
 ]);
 
@@ -34,7 +50,31 @@ function sanitizeOptionalString(raw: unknown): string | undefined {
 
 function sanitizeOptionalDosageUnit(raw: unknown): DosageUnit | undefined {
   if (typeof raw !== 'string') return undefined;
-  return VALID_DOSAGE_UNITS.has(raw as DosageUnit) ? (raw as DosageUnit) : undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (VALID_DOSAGE_UNITS.has(trimmed as DosageUnit)) return trimmed as DosageUnit;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'gummy' || lower === 'gummies') return 'gummy';
+  if (lower === 'ml') return 'mL';
+  if (lower === 'iu') return 'IU';
+  if (lower === 'patches') return 'patch';
+  if (lower === 'drop') return 'drops';
+  if (lower === 'unit') return 'units';
+  return undefined;
+}
+
+function sanitizeOptionalTreatmentRoute(raw: unknown): TreatmentRoute | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (VALID_TREATMENT_ROUTES.has(trimmed as TreatmentRoute)) {
+    return trimmed as TreatmentRoute;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'gummy' || lower === 'gummies' || lower === 'oral_gummy' || lower === 'chewable_gummy') {
+    return 'gummy';
+  }
+  return 'other';
 }
 
 /**
@@ -229,18 +269,47 @@ export function normalizeVaultSchedulesOnRead(data: AppVaultData): AppVaultData 
   let regimenChanged = false;
   const savedRegimen = rawRegimen?.map((item) => {
     if (!item || typeof item !== 'object') return item;
-    if (!Array.isArray(item.scheduleSlots)) return item;
-    const hasStringSlot = item.scheduleSlots.some((s) => typeof s === 'string');
-    if (!hasStringSlot) return item;
-    regimenChanged = true;
-    const normalizedSlots: ScheduledDoseSlot[] = [];
-    for (const raw of item.scheduleSlots) {
-      const slot = normalizeScheduledDoseSlot(raw);
-      if (slot) normalizedSlots.push(slot);
+
+    const normalizedRoute =
+      item.route !== undefined ? sanitizeOptionalTreatmentRoute(item.route) : undefined;
+    const normalizedUnit =
+      item.dosageUnit !== undefined ? sanitizeOptionalDosageUnit(item.dosageUnit) : undefined;
+    const routeChanged = item.route !== undefined && normalizedRoute !== item.route;
+    const unitChanged =
+      item.dosageUnit !== undefined &&
+      normalizedUnit !== undefined &&
+      normalizedUnit !== item.dosageUnit;
+
+    let nextSlots = item.scheduleSlots;
+    let slotsChanged = false;
+    if (Array.isArray(item.scheduleSlots)) {
+      const hasStringSlot = item.scheduleSlots.some((s) => typeof s === 'string');
+      const hasAliasSlotUnit = item.scheduleSlots.some(
+        (s) =>
+          typeof s === 'object' &&
+          s !== null &&
+          s.doseUnit !== undefined &&
+          sanitizeOptionalDosageUnit(s.doseUnit) !== undefined &&
+          sanitizeOptionalDosageUnit(s.doseUnit) !== s.doseUnit
+      );
+      if (hasStringSlot || hasAliasSlotUnit) {
+        slotsChanged = true;
+        const normalizedSlots: ScheduledDoseSlot[] = [];
+        for (const raw of item.scheduleSlots) {
+          const slot = normalizeScheduledDoseSlot(raw);
+          if (slot) normalizedSlots.push(slot);
+        }
+        nextSlots = normalizedSlots;
+      }
     }
+
+    if (!routeChanged && !unitChanged && !slotsChanged) return item;
+    regimenChanged = true;
     return {
       ...item,
-      scheduleSlots: normalizedSlots,
+      ...(routeChanged ? { route: normalizedRoute } : {}),
+      ...(unitChanged ? { dosageUnit: normalizedUnit } : {}),
+      ...(slotsChanged ? { scheduleSlots: nextSlots } : {}),
     };
   });
 

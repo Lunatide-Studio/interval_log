@@ -115,6 +115,7 @@ export const TREATMENT_CATEGORY_LABELS: Record<TreatmentCategory, string> = {
 export const TREATMENT_ROUTE_LABELS: Record<TreatmentRoute, string> = {
   oral_pill: 'Oral (Pill)',
   oral_liquid: 'Oral (Liquid)',
+  gummy: 'Gummy',
   oral: 'Oral (Pill / Liquid)',
   inhaler: 'Inhaler / Nebulizer',
   injection: 'Injection',
@@ -128,6 +129,7 @@ export const TREATMENT_ROUTE_LABELS: Record<TreatmentRoute, string> = {
 export const TREATMENT_ROUTE_SHORT_LABELS: Record<TreatmentRoute, string> = {
   oral_pill: 'Pill',
   oral_liquid: 'Liquid',
+  gummy: 'Gummy',
   oral: 'Oral',
   inhaler: 'Inhaler / Neb',
   injection: 'Injection',
@@ -155,6 +157,7 @@ export const DOSAGE_UNITS: DosageUnit[] = [
   'IU',
   'units',
   'patch',
+  'gummy',
   'drops',
   'other',
 ];
@@ -388,7 +391,7 @@ export function parseDosageAmountAndUnit(rawDosage: string): {
 } {
   const trimmed = (rawDosage || '').trim();
   if (!trimmed) return { dosageAmount: '', dosageUnit: 'mg' };
-  const match = /^([0-9]+(?:[.,/][0-9]+)?(?:\s*-\s*[0-9]+(?:[.,][0-9]+)?)?)\s*(mg|mcg|g|ml|iu|units?|patch(?:es)?|drops?)?/i.exec(
+  const match = /^([0-9]+(?:[.,/][0-9]+)?(?:\s*-\s*[0-9]+(?:[.,][0-9]+)?)?)\s*(mg|mcg|gumm(?:y|ies)|g|ml|iu|units?|patch(?:es)?|drops?)?/i.exec(
     trimmed
   );
   if (!match) {
@@ -403,6 +406,7 @@ export function parseDosageAmountAndUnit(rawDosage: string): {
   if (unitRaw === 'iu') return { dosageAmount: amount, dosageUnit: 'IU' };
   if (unitRaw.startsWith('unit')) return { dosageAmount: amount, dosageUnit: 'units' };
   if (unitRaw.startsWith('patch')) return { dosageAmount: amount, dosageUnit: 'patch' };
+  if (unitRaw.startsWith('gumm')) return { dosageAmount: amount, dosageUnit: 'gummy' };
   if (unitRaw.startsWith('drop')) return { dosageAmount: amount, dosageUnit: 'drops' };
   return { dosageAmount: trimmed, dosageUnit: 'other' };
 }
@@ -794,16 +798,53 @@ export function resolveTreatmentCategory(item: {
   return 'prescription';
 }
 
+const VALID_TREATMENT_ROUTES_SET = new Set<TreatmentRoute>([
+  'oral_pill',
+  'oral_liquid',
+  'gummy',
+  'oral',
+  'inhaler',
+  'injection',
+  'infusion',
+  'patch',
+  'topical',
+  'suppository',
+  'other',
+]);
+
 export function resolveTreatmentRoute(item: {
-  route?: TreatmentRoute;
+  route?: TreatmentRoute | string;
   category?: TreatmentCategory;
   dosageUnit?: DosageUnit;
   name?: string;
   keywords?: string[];
 }): TreatmentRoute {
-  if (item.route) return item.route;
+  if (typeof item.route === 'string') {
+    const trimmedRoute = item.route.trim();
+    if (trimmedRoute) {
+      if (VALID_TREATMENT_ROUTES_SET.has(trimmedRoute as TreatmentRoute)) {
+        return trimmedRoute as TreatmentRoute;
+      }
+      const lowerRoute = trimmedRoute.toLowerCase();
+      if (
+        lowerRoute === 'gummy' ||
+        lowerRoute === 'gummies' ||
+        lowerRoute === 'oral_gummy' ||
+        lowerRoute === 'chewable_gummy'
+      ) {
+        return 'gummy';
+      }
+      return 'other';
+    }
+  }
   if (item.category === 'infusion') return 'infusion';
   const combinedText = `${item.name ?? ''} ${(item.keywords ?? []).join(' ')}`.toLowerCase();
+  if (
+    item.dosageUnit === 'gummy' ||
+    /\b(gummy|gummies|chewable gummy)\b/.test(combinedText)
+  ) {
+    return 'gummy';
+  }
   if (
     item.dosageUnit === 'mL' ||
     item.dosageUnit === 'drops' ||
@@ -1661,6 +1702,8 @@ const TIMER_MATCH_STOP_WORDS = new Set([
   'capsules',
   'pill',
   'pills',
+  'gummy',
+  'gummies',
   'liquid',
   'patch',
   'patches',
