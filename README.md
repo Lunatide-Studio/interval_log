@@ -1,10 +1,16 @@
-# Interval Log (`v1.5.0`)
+# Interval Log (`v1.5.1`)
 
 A private, offline-first cycle, pelvic pain, and chronic symptom tracker designed for clinical clarity and user discretion.
 
 Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual and intermenstrual bleeding, localized pelvic pain, systemic chronic pain flares, mood shifts, and complex medication regimens—translating daily logs into structured, physician-ready summaries while keeping 100% of health data encrypted locally on the device.
 
 ## What's New
+
+### v1.5.1
+- **Gummies Support:** Added `gummy` to treatment routes, dosage units (including `gummies`), per-slot dosage overrides, regimen/reminder token matching, and `MedicationsTab` selectors, plus six gummy catalog entries (Vitamin D3, Magnesium Glycinate, Melatonin, Iron + Vitamin C, Prenatal/Multivitamin, and Ginger Nausea) while preserving backward-compatible vault normalization.
+- **Collapsible Medication Schedule Lists:** Tapping a saved regimen medication's name toggles its linked schedules (`>= 44px` accessible button with `aria-expanded` / `aria-controls`) while keeping row actions separate and displaying a compact next-due/status summary chip (staying expanded while adding or editing a schedule for that medication).
+- **Post-Pin Draft Reset:** Pinning a catalog or custom medication immediately clears draft inputs via `resetDraftMedicationInputs()` without disturbing active schedule edit drawers on other regimen items.
+- **Optional PIN-Matched `.json` Backup Encryption:** Adds an optional **Encrypt with App PIN** toggle on manual `.json` vault backups using PBKDF2 (`150,000` SHA-256 iterations) + AES-256-GCM with a fresh per-backup 16-byte salt and 12-byte IV, with auto-detected restore and wrong-PIN / tamper rejection.
 
 ### v1.5.0
 - **Simple Period Calendar Mode (`simple_calendar`):** Non-destructive preset selectable during onboarding and in **Settings → Modular Features & Tracking Focus**. Features a focused month calendar, a single `0–5` flow-heaviness slider (with quick-tap `0–5` buttons), and a minimal 2-button bottom bar (**Export** and **Settings** only) wired to existing exports and theme controls—without ever deleting saved pain, mood, medication, or journal records.
@@ -34,9 +40,9 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Download & Install
 
-- **Android (Direct APK):** Download the latest release APK (`v1.5.0`) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
+- **Android (Direct APK):** Download the latest release APK (`v1.5.1`) from [GitHub Releases](https://github.com/Lunatide-Studio/interval_log/releases) and tap to install.
 - **iPhone / iPad (Free Offline App):** Open `lunatide-studio.github.io/interval_log` in Safari, tap the **Share** button, and select **Add to Home Screen** for full-screen offline use with on-device AES-256-GCM encryption.
-- **Upgrading from v1.2.1 or earlier (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so updates install in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Vault Backup**, uninstall the old version, install `v1.5.0`, and restore your backup file.
+- **Upgrading from v1.2.1 or earlier (One-Time Note):** Starting in v1.3.0+, Android releases are signed with our permanent Lunatide Studio release certificate so updates install in-place. Before upgrading from v1.2.1 or earlier, open **Export**, save an **Encrypted Vault Backup**, uninstall the old version, install `v1.5.1`, and restore your backup file.
 
 ## Core Purpose & Philosophy
 
@@ -47,7 +53,7 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 
 ## Release Metadata
 
-- **Current Version:** `v1.5.0` (`versionCode` `10500`)
+- **Current Version:** `v1.5.1` (`versionCode` `10501`)
 - **Package Name:** `interval-log` (`com.intervallog.app`)
 - **Repository:** [https://github.com/Lunatide-Studio/interval_log](https://github.com/Lunatide-Studio/interval_log)
 
@@ -57,17 +63,3 @@ Crafted by **Lunatide Studio**, Interval Log helps individuals track menstrual a
 npm install
 npm run dev
 npx tsc --noEmit && npm run build
-```
-
-### Android APK Sync (Capacitor)
-
-When building the Android APK wrapper after updating web assets or Capacitor plugins (`@capacitor/filesystem`, `@capacitor/share`, `@capacitor/local-notifications`), ensure `android/app/build.gradle` (and any CI workflow fallback) sets `versionCode 10500` and `versionName "1.5.0"`, then run:
-
-```bash
-npm run build
-npx cap sync android
-```
-
-To enforce the optional **Prevent Screenshots (Android `FLAG_SECURE`)** toggle on native Android builds, register a Capacitor plugin exposing `ScreenSecurity.setFlagSecure({ enabled })`, `FlagSecure.setEnabled({ enabled })`, or `PrivacyScreen.enable()` / `disable()`.
-
-Android 13+ (`POST_NOTIFICATIONS`) permission is requested automatically when testing or enabling discreet lock-screen alerts. Alerts are delivered on the `interval_log_discreet_alerts` channel (`Discreet Check-ins`, default system sound, no bundled audio files) with generic text only.
